@@ -47,6 +47,9 @@ K = golden.golden_inputs(15)["cell"].K_per_cm
 #: The fields slice 2 added; every other SigmaReport field is HEAD's.
 NEW_FIELDS = {"regime_b_mode", "regime_b_detail", "regime_b_sigma", "regime_cx_source",
               "regime_film_R_ohm", "regime_film_basis"}
+#: The keep-legacy fields (``regime_b_keep_legacy_spec.md`` §2.1): the displaced report,
+#: and the in-memory estimates. Pinned by their own tests below, not by HEAD identity.
+KEEP_LEGACY_FIELDS = {"unrouted", "regime_b_estimates"}
 
 #: Synthetic two-feature spectra the classifier routes to B, one per outcome, with truth.
 #: ``lower`` is the first in-band grid point: U/no_cpe_drop, whose pair disagrees.
@@ -68,8 +71,8 @@ def _same(x, y) -> bool:
 
 def _head_fields(report) -> dict:
     """Every HEAD field of the report, plus what the engine decided beside σ."""
-    s = dataclasses.asdict(report.sigma)
-    return dict({k: v for k, v in s.items() if k not in NEW_FIELDS},
+    s = {f.name: getattr(report.sigma, f.name) for f in dataclasses.fields(report.sigma)}
+    return dict({k: v for k, v in s.items() if k not in NEW_FIELDS | KEEP_LEGACY_FIELDS},
                 fitter=report.fitter, issues=list(report.quality.issues),
                 verdict=str(report.quality.verdict))
 
@@ -252,6 +255,112 @@ def test_engine_regime_b_c_and_a_spectra_never_routed():
     assert s.regime_film_basis == BASIS_FILM_RB and s.regime_film_R_ohm == s.R_reported_ohm
 
 
+# ── Keep the report the route replaced (regime_b_keep_legacy_spec.md §2.1) ────────
+#
+# ``unrouted`` is the no-route report; operator Q1 (2026-10-04) extends it to route A.
+
+
+def _sigma_diff(a, b, *, skip=frozenset()) -> set:
+    """Fields of two SigmaReports that differ (NaN equal to NaN), in-memory ones skipped."""
+    names = {f.name for f in dataclasses.fields(a)} - KEEP_LEGACY_FIELDS - set(skip)
+    return {k for k in names if not _same(getattr(a, k), getattr(b, k))}
+
+
+def _a_spectrum():
+    corpus = dict((n, Z) for n, _, Z in golden.synthetic_corpus())
+    return syn.as_eis(syn.RIG_F, corpus["synth_A_inband_0"])
+
+
+def _run_a(flags: rr.RegimeSettings):
+    key = ("synth_A_inband_0", flags)
+    if key not in _CACHE:
+        _CACHE[key] = analyze_spectrum(_a_spectrum(), **golden.golden_inputs(15),
+                                       regime=flags, cell_capacitance=tf.C_CELL)
+    return _CACHE[key]
+
+
+def test_regime_report_b_value_taken_unrouted_equals_flag_off_report():
+    on, off = _run("value", ON).sigma, _run("value", B_OFF).sigma
+    assert on.regime_active and on.R_basis == REGIME_B_FILM_ARC     # the route was taken
+    assert on.unrouted is not None and on.unrouted.unrouted is None
+    assert _sigma_diff(on.unrouted, off) == set()
+    assert on.unrouted.R_basis != REGIME_B_FILM_ARC and not on.unrouted.regime_active
+
+
+def test_regime_report_b_upper_bound_taken_unrouted_keeps_loss_at_numerator_ceiling():
+    on, off = _run("upper", ON).sigma, _run("upper", B_OFF).sigma
+    assert on.upper_bound_basis == REGIME_B_NO_ARC
+    u = on.unrouted
+    assert (u.mode, u.upper_bound_basis) == ("bound", "loss_at_numerator")
+    assert (u.upper_bound, u.upper_bound_f_hz) == (off.upper_bound, off.upper_bound_f_hz)
+    assert _sigma_diff(u, off) == set()
+
+
+def test_regime_report_b_lower_bound_taken_unrouted_keeps_R_basis_and_rho():
+    on, off = _run("lower", ON).sigma, _run("lower", B_OFF).sigma
+    assert on.R_basis == REGIME_B_ARC_LOWER and math.isnan(on.rho)  # the route drops ρ
+    u = on.unrouted
+    assert u.R_basis == off.R_basis and _same(u.rho, off.rho) and u.rho == u.rho
+    assert _sigma_diff(u, off) == set()
+
+
+def test_regime_report_b_unavailable_unrouted_none():
+    s = _run("value", ON, c_cell=None).sigma
+    assert s.regime_b_mode == rb.UNAVAILABLE and not s.regime_active
+    assert s.unrouted is None
+
+
+@pytest.mark.parametrize("name", sorted(SYNTH))
+@pytest.mark.parametrize("flags", [FLAG_OFF, FLAG_OFF_B_ON, B_OFF],
+                         ids=["off", "off_b_on", "b_off"])
+def test_regime_report_flag_off_no_route_unrouted_none(name, flags):
+    """No route replaces a B/U report unless regime_b is live: HEAD's report, no copy."""
+    s = _run(name, flags).sigma
+    assert not s.regime_active and s.unrouted is None
+    assert s.regime_b_estimates is None          # in-memory only where the route is live
+
+
+def test_regime_report_route_a_taken_unrouted_equals_unrouted_report():
+    """Q1: route A replaces today's report under ``regime_aware`` alone. Its ``unrouted``
+    is the ``regime_aware``-off report field for field, but for the one stamp that must
+    differ — ``regime_aware``, which names the flag state the report was analysed in."""
+    aware, off = _run_a(B_OFF).sigma, _run_a(FLAG_OFF).sigma
+    assert aware.regime_active and aware.R_basis == REGIME_A_FIT_RB
+    assert not off.regime_active and off.unrouted is None
+    assert aware.unrouted is not None
+    assert _sigma_diff(aware.unrouted, off) == {"regime_aware"}
+    assert (aware.unrouted.regime_aware, off.regime_aware) == (True, False)
+
+
+def test_regime_report_c_spectrum_regime_b_on_unrouted_none():
+    corpus = dict((n, Z) for n, _, Z in golden.synthetic_corpus())
+    c = analyze_spectrum(syn.as_eis(syn.RIG_F, corpus["synth_C_0"]),
+                         **golden.golden_inputs(15), regime=ON, cell_capacitance=tf.C_CELL)
+    assert c.sigma.regime == "C" and c.sigma.unrouted is None
+
+
+def test_analyze_spectrum_regime_aware_stamp_reaches_unrouted():
+    for report in (_run("value", ON), _run_a(B_OFF)):
+        assert report.sigma.regime_aware is True
+        assert report.sigma.unrouted.regime_aware is True
+
+
+@pytest.mark.parametrize("name", sorted(SYNTH))
+def test_analyze_spectrum_b_taken_ok_equal_across_flag_states(name):
+    """The flag-off verdict and issues are not kept (spec §2.1); ``ok`` must not move."""
+    on, off = _run(name, ON), _run(name, B_OFF)
+    assert on.sigma.regime_active
+    assert on.ok == off.ok
+
+
+def test_sigma_report_regime_b_estimates_excluded_from_equality():
+    s = _run("value", ON).sigma
+    assert s.regime_b_estimates is not None          # the route's estimates ride along
+    bare = dataclasses.replace(s, regime_b_estimates=None)
+    assert bare == s and hash(bare) == hash(s)
+    assert dataclasses.replace(s, unrouted=None) != s   # unrouted IS compared
+
+
 # ── Stored wells (spec §5.1) — read-only, skipped when absent ──────────────────────
 
 RUNS = Path(r"C:\Users\Osuji\softae_data\runs")
@@ -371,3 +480,13 @@ def test_engine_regime_b_stored_b_off_matches_engine_without_b_route(stored, run
     if (rung, ch) == ("3b", 7):
         assert stored[(rung, ch)].sigma.regime == "C"
         assert _diff(stored[(rung, ch)], off) == set()
+
+
+def test_engine_regime_b_stored_taken_routes_all_keep_unrouted(stored):
+    """§3.2 counter for the keep-legacy record: on real wells every taken route (B, and
+    route A on the board-2 A films) carries ``unrouted``, and no untaken one does."""
+    taken = [r.sigma for r in stored.values() if r.sigma.regime_active]
+    untaken = [r.sigma for r in stored.values() if not r.sigma.regime_active]
+    assert sum(s.regime != "A" for s in taken) >= 11 and sum(s.regime == "A" for s in taken) >= 2
+    assert all(s.unrouted is not None and not s.unrouted.regime_active for s in taken)
+    assert all(s.unrouted is None for s in untaken)

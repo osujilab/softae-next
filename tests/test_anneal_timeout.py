@@ -7,9 +7,22 @@ import pytest
 from softae.core.deposition_recipe import (
     ANNEAL_RAMP_ALLOWANCE_S,
     ANNEAL_TIMEOUT_MARGIN,
+    anneal_approach_allowance_s,
     anneal_timeout_s,
 )
+from softae.drivers.async_temp_controller import (
+    ANNEAL_APPROACH_TIMEOUT_S,
+    ANNEAL_DESCENT_TIMEOUT_S,
+)
 from softae.workflows.workflow_model import WorkflowStep
+
+#: The approach allowance a step with no declared ceilings carries: the driver's
+#: longer default, since which one applies is only known once PV is read.
+DEFAULT_APPROACH = max(ANNEAL_APPROACH_TIMEOUT_S, ANNEAL_DESCENT_TIMEOUT_S)
+
+
+def _floor(hold: float, approach: float = DEFAULT_APPROACH) -> float:
+    return hold * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S + approach
 
 
 class TestDerivedTimeout:
@@ -18,7 +31,7 @@ class TestDerivedTimeout:
         four_hours = 4 * 3600.0
         out = anneal_timeout_s({"hold_time_s": four_hours}, 600.0)
         assert out > four_hours                      # would have died at 600 s
-        assert out == four_hours * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S
+        assert out == _floor(four_hours)
 
     def test_generous_declared_ceiling_is_never_reduced(self):
         assert anneal_timeout_s({"hold_time_s": 60.0}, 99_999.0) == 99_999.0
@@ -33,9 +46,39 @@ class TestDerivedTimeout:
         assert anneal_timeout_s(params, 600.0) == 600.0
 
     def test_none_declared_still_derives_a_floor(self):
-        assert anneal_timeout_s({"hold_time_s": 100.0}, None) == (
-            100.0 * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S
-        )
+        assert anneal_timeout_s({"hold_time_s": 100.0}, None) == _floor(100.0)
+
+
+class TestApproachAllowance:
+    """The step ceiling must outlast the driver's own approach wait.
+
+    A ceiling that fires first raises ``StepTimeoutError``, which the executor
+    treats as recoverable: the channel is replayed and re-annealed while the
+    cancelled call's thread is still waiting on the heater.
+    """
+
+    def test_anneal_timeout_s_floor_includes_descent_allowance(self):
+        three_hours = 3 * 3600.0
+        out = anneal_timeout_s({"hold_time_s": 600.0, "descent_timeout_s": three_hours},
+                               600.0)
+        assert out == _floor(600.0, three_hours)
+        # Longer than hold + slack + the whole descent: it cannot cut the descent short.
+        assert out > 600.0 + ANNEAL_RAMP_ALLOWANCE_S + three_hours
+
+    def test_anneal_timeout_s_default_floor_covers_driver_default_descent(self):
+        """Undeclared, the driver still waits up to its default descent ceiling."""
+        out = anneal_timeout_s({"hold_time_s": 600.0}, 600.0)
+        assert out >= 600.0 + ANNEAL_DESCENT_TIMEOUT_S
+
+    def test_anneal_timeout_s_declared_long_approach_wins_over_descent(self):
+        params = {"hold_time_s": 60.0, "approach_timeout_s": 20_000.0,
+                  "descent_timeout_s": 100.0}
+        assert anneal_timeout_s(params, None) == _floor(60.0, 20_000.0)
+
+    @pytest.mark.parametrize("bad", ["abc", None, -5.0, float("nan")])
+    def test_anneal_approach_allowance_unparseable_value_counts_as_default(self, bad):
+        """Never zero: a shrunken allowance re-opens the replay-while-waiting hazard."""
+        assert anneal_approach_allowance_s({"descent_timeout_s": bad}) == DEFAULT_APPROACH
 
 
 class TestWithTimeout:

@@ -106,6 +106,13 @@ def anneal_timeout_s(params: dict[str, Any], declared: float | None) -> float | 
 
     Returns the larger of the declared ceiling and the derived floor, so an
     explicitly generous task timeout is never reduced.
+
+    The floor also carries the driver's **approach ceiling**
+    (:func:`anneal_approach_allowance_s`). The driver now bounds its own approach and
+    refuses with a ``SafetyError`` when it runs out; a step ceiling shorter than that
+    would fire first, as a ``StepTimeoutError``, which is *recoverable*, so the
+    channel would be replayed and re-annealed while the cancelled call's thread was
+    still waiting on the heater.
     """
     try:
         hold = float(params.get("hold_time_s") or 0.0)
@@ -113,8 +120,34 @@ def anneal_timeout_s(params: dict[str, Any], declared: float | None) -> float | 
         return declared
     if hold <= 0:
         return declared
-    floor = hold * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S
+    floor = (hold * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S
+             + anneal_approach_allowance_s(params))
     return max(float(declared or 0.0), floor)
+
+
+def anneal_approach_allowance_s(params: dict[str, Any]) -> float:
+    """The longest approach wait the anneal driver may make for these params.
+
+    The larger of ``approach_timeout_s`` and ``descent_timeout_s``, each the
+    declared value or the driver's default. Both, not the one the run will use:
+    which applies is read from PV when the anneal starts, and nothing at compile
+    time knows that PV. An unparseable value counts as its default — never as zero,
+    which would shrink the ceiling below the wait it exists to cover.
+    """
+    from softae.drivers.async_temp_controller import (
+        ANNEAL_APPROACH_TIMEOUT_S,
+        ANNEAL_DESCENT_TIMEOUT_S,
+    )
+
+    ceilings = []
+    for key, default in (("approach_timeout_s", ANNEAL_APPROACH_TIMEOUT_S),
+                         ("descent_timeout_s", ANNEAL_DESCENT_TIMEOUT_S)):
+        try:
+            value = float(params.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        ceilings.append(value if value >= 0 else default)
+    return max(ceilings)
 
 
 def warn_if_resting_at_the_cure_temperature(

@@ -331,6 +331,8 @@ expected maturity emits `method_below_maturity` and continues.
 | `softae-env` | Hold the chamber at a humidity and measure nothing | [§18](#18-softae-env) |
 | `softae-eis-timing` | Time EIS acquisition grids | `python -m softae.tools.eis_timing --help` |
 | `softae-eis-validate` | Validate the adaptive-acquisition path | [§19](#19-softae-eis-validate) |
+| `python -m softae.tools.c_cell` | Measure, preview and record the cell capacitance per channel group (module form only) | [§14](#regime-b-film-arc-route-eis-regime_b) |
+| `python -m softae.tools.regime_b_replay` | Replay stored spectra with `regime_b` off and on; read-only (module form only) | [§14](#regime-b-film-arc-route-eis-regime_b) |
 
 `softae` is an additional `gui_scripts` launcher for the GUI.
 
@@ -574,7 +576,11 @@ reconnecting instruments; both `softae-campaign` and the GUI re-confirm it befor
 the stage.
 
 **Faults, consumables, purge, alerts.** A failing trial is retried; a systematic-looking fault parks
-the run, keeping its checkpoint. Only a value is told to the optimizer, never a `0.0` stand-in;
+the run, keeping its checkpoint. **A safety refusal is never retried:** a limit or reservoir hard
+stop, a rig that was never armed, an anneal that never reached its band, or a run plan that cannot
+compile parks the run on the first attempt, even when it is raised inside a workflow step. The
+executor neither re-runs the step nor replays the channel (that would cast and anneal again), and
+the park reason names the refusal first and the step it came from second. Only a value is told to the optimizer, never a `0.0` stand-in;
 a well that was measured but gave only a bound is recorded and not told, and what counts as
 *measured* for the park rule is in [§14](#regime-aware-sigma-and-bounds). Stock levels are
 tracked in a ledger and projected before a run alongside projected duration and waste accrual; undeclared stock is "unknown", never "empty". `[purge]` ships `actuate = false`,
@@ -844,6 +850,17 @@ typed `y`. A block means the spec and the bench declaration contradict each othe
 with one solution and assigned another in the file — which is precisely the case that used to load
 clean and cast the wrong chemistry. Fix the spec or re-declare the loadout.
 
+**A missing calibration is also a block.** If `[eis.fixture] fixture_id` names a fixture (anything
+but `default`, the uncommissioned state) and no calibration loads for it, the digest names the
+absolute path it looked in and blocks the launch: every channel would be corrected with configured
+estimates instead of the commissioned constants, and σ was measured moving by up to 41× (slice-1 spec D4). Restore the file or fix the fixture name. **The calibration directory is
+`calibration/eis` beside the config file**, whatever directory you launch from. It used to be
+relative to the current directory, so a launch from elsewhere silently fitted uncorrected. If the
+config's location is unknowable the lookup falls back to the current directory and logs
+`eis_calibration_dir_cwd_fallback` at WARNING; a named fixture whose file is absent logs
+`eis_calibration_configured_but_absent` at WARNING. The digest also warns when `[eis] regime_aware`
+is off ([§14](#regime-aware-sigma-and-bounds)).
+
 Without `--project` there is no store, so the digest reports board occupancy as **unchecked** rather
 than clean. *Unknown* is never printed as *fine*.
 
@@ -999,6 +1016,15 @@ scope = "per_batch"
   `rh_setpoint_pct` does not mean 0 %RH. Tolerances and approach timeouts default to the
   *ascending* allowance (1 800 s); set them explicitly wherever the approach is passive, since this
   stage has no active cooling. `check` reports that as an advisory, never a refusal.
+- **An anneal that cannot reach its target parks; it does not start the hold off-target.** After any
+  ramp the driver waits for the temperature to enter the tolerance band: **900 s when heating**, **10 800 s
+  when the target is below the starting temperature** (the rig has no active cooling, so the two
+  are deliberately different; the longer figure is the example budgets' cool-down and is
+  unmeasured). On a timeout it raises a safety refusal before the hold, so off-target time is
+  never counted as cure; the setpoint is still restored, and the run parks on the first attempt.
+  The anneal task's parameters may set `approach_timeout_s` and `descent_timeout_s`. The compiled
+  step's own ceiling is raised by the longer of the two so it cannot fire first and be retried.
+  An abort during the approach is not a timeout and proceeds as before.
 - **`conditions` on an ANNEAL phase is the rest state after the hold**, not the cure. The
   conditions setpoint is written first, the anneal ramps to the task's target, and on the way out
   it restores what conditions left. **Equal values are the trap**: `temp_setpoint_C = 85.0` beside
@@ -1280,9 +1306,9 @@ Every gated spectrum is first classified by shape; the classification is always 
 | Regime | Shape | σ route |
 |---|---|---|
 | **A** | Bulk arc (or a compressed plateau), then the electrode's CPE spike | Flag on: the regime-A route below. Flag off: today's route |
-| **B** | HF feature, a capacitive valley, then a closed LF arc (rung 3b; board-2 PAA wells) | Today's route; no value until regime-B slice 2 *(coming soon)* |
-| **C** | Genuinely open arc; the −60° gate applies here | Today's route |
-| **U** | *Bad data* (`incoherent`, `too_many_nonphysical`, `too_few_points`, `a_too_many_nonphysical`, `phase_incoherent`; e.g. the empty well, jagged phase) or *unrecognised shape* (`non_monotone`, `floor_phase_ambiguous`, `no_cpe_drop`). An unknown reason counts as bad data | Today's route. Bad-data U is unmeasured; unrecognised-shape U is treated like B/C |
+| **B** | HF feature, a capacitive valley, then a closed LF arc (rung 3b; board-2 PAA wells) | Today's route; its value is recorded and **withheld**. The film-arc route ([below](#regime-b-film-arc-route-eis-regime_b)) is built but **off** |
+| **C** | Genuinely open arc; the −60° gate applies here | Today's route. A value on the `sum` basis is withheld |
+| **U** | *Bad data* (`incoherent`, `too_many_nonphysical`, `too_few_points`, `a_too_many_nonphysical`, `phase_incoherent`; e.g. the empty well, jagged phase) or *unrecognised shape* (`non_monotone`, `floor_phase_ambiguous`, `no_cpe_drop`). An unknown reason counts as bad data | Today's route. Bad-data U is unmeasured; unrecognised-shape U counts as measured and its value is withheld |
 
 The regime-A route reports the film only, σ = K/R_b with every series element excluded, from a
 small fit checked against a model-free partner (R_foot − R_HF) within ×1.5. The result is one of
@@ -1290,7 +1316,7 @@ three claims:
 
 | Kind | Means | Admitted (may become the objective) |
 |---|---|---|
-| `value` | σ resolved in band; the pair agrees and the arc spans ≥ 1.5 dec | Yes, unless the spectrum is bad-data U |
+| `value` | σ resolved in band; the pair agrees and the arc spans ≥ 1.5 dec | Only if it passes the gates, is not B or U, and its basis is allowlisted ([below](#what-reaches-the-optimiser)) |
 | `upper_bound` | σ ≤ the stated number. Route A's comes with its other side, so it is an interval [K/R_foot, K/R_b,min] | Route A's (`regime_a_passive`) only. Today's loss-ceiling bounds are recorded, never admitted: on A films they sit 0.5–3.5 dec below the truth |
 | `lower_bound` | σ ≥ K/R_foot (basis `regime_a_foot_lower`): a compressed plateau, where R_s and R_b cannot be separated in band | Yes (route A only) |
 
@@ -1304,12 +1330,43 @@ them back.
 | Outcome per well | Park counter | Alert |
 |---|---|---|
 | Value told | Resets | — |
-| Measured, not told: any bound, or an A/B/C or unrecognised-shape-U spectrum with no admitted σ | Resets; the well is labelled feasible | 3 in a row → one `bound_streak` alert. **Never parks** |
+| Measured, not told: any bound, a withheld value, or an A/B/C or unrecognised-shape-U spectrum with no admitted σ | Resets; the well is labelled feasible | 3 in a row → one `bound_streak` alert. **Never parks** |
 | Unmeasured: acquisition failure, unreadable report, bad-data U | Counts | 3 in a row → park |
 
 A bad-data-U spectrum is unmeasured even when today's route extracts a *value* from it: the value
 is recorded, never admitted or told, in either flag state. An unrecognised-shape U is handled like
-B/C: a today's-route value is admitted and told, and a bound counts as measured but is not admitted.
+B: it counts as measured, and its value is recorded and withheld.
+
+#### What reaches the optimiser
+
+*Operator rulings 2026-10-02 and 2026-11-17. Uncommitted as of 2026-11-17 for the basis rule and
+the flag-off behaviour; the B/U withholding itself landed in `f8b08b7`.* A σ **value** is told only
+when **all** of these hold, in **both** states of `[eis] regime_aware`:
+
+| Test | Withheld when | Reason token |
+|---|---|---|
+| Regime | The spectrum is B or U (either family). The one exception is a taken regime-B film-arc value | `withheld_regime` |
+| Basis | `R_basis` is not one of `split_bulk` (the fit's bulk resistance), `regime_a_fit_rb` (route A's film resistance) or `regime_b_film_arc` (route B's). `sum` and `sum_unqualified` are R_series + R_bulk, reported when the split is degenerate, so the series element sits inside the number σ divides by | `withheld_basis` |
+| Gates | The report did not pass the gates | `withheld_gates` |
+
+It is an **allowlist**: a new or unknown basis is withheld until someone files it. A withheld value
+is never demoted to a bound; it is recorded with its label, and it stays *classified*, so it counts
+as measured and does not move the park counter. With the flag **off** no bound is admitted and
+nothing new is classified, but the withholding above is unchanged. (This replaces the earlier
+reading that switching the flag off re-admitted B and U values.) The reason token is in memory and
+in the `result_untold` event; it is not a `doe_parameters` column.
+
+#### The `"unrouted"` record
+
+When a regime route (A, or B under `[eis] regime_b`) replaces what the engine would have stated, the
+displaced statement is kept rather than lost. `SigmaReport.unrouted` carries it, and the campaign
+writes it into `doe_parameters.observation_json` under one extra key, `"unrouted"`: the displaced
+kind, number, basis, film resistance, whether it would be told under today's rules, and the report
+fields behind it (mode, value, bound and its frequency, `R_basis`, ρ, `cross_check_pct`,
+`rel_uncertainty`, `provisional`). The key is **present only when a route replaced the report**;
+every other row keeps the fixed shape. Nothing decides on it. When several replicates are averaged
+into one told mean, their records are not persisted and a `objective_unrouted_not_recorded` warning
+says so.
 
 **Reading a route-A report.** `regime_route_detail` names why the route chose its claim
 (`resolved_in_band`, `pair_disagrees`, `plateau_headroom_bound`, …); it reads `pair_unavailable`
@@ -1330,15 +1387,84 @@ compressed A row. Read `sigma_kind` for the claim.
 - `[eis] regime_aware = true` must be a TOML **boolean**. The string `"true"` stays off and logs
   `eis_regime_aware_unparseable`.
 - **To turn it off**, set `regime_aware = false` or remove the key. Every regime-A spectrum then
-  takes today's route, and no bound is admitted.
+  takes today's route, no bound is admitted, and the regime-B route does not run even with
+  `regime_b` on. **B, U and non-allowlisted-basis values are still withheld**
+  ([above](#what-reaches-the-optimiser)). Final-Check shows a WARN while the flag is off.
 - **Restart the GUI after any edit.** The config is cached per process, and a hand edit is
   invisible to a running GUI.
 - A campaign reads the flag **once**, at build, and logs `campaign_regime_settings
   regime_aware=True` (event `regime_settings`); `False` there means the run is unarmed. Check that
-  line at launch: Final-Check shows only the config digest, which moves when the key changes.
+  line at launch: Final-Check shows the config digest, which moves when the key changes, and warns
+  while the flag is off.
 - The flag is **global**. On regime-A spectra it changes the Analysis and HT tabs, router
   auto-fit, the temperature sweep, equilibration and `eis_validate`. The Manual tab (which stores
   the fit with no cell) and the campaign's settle (legacy engine) are unaffected.
+
+### Regime-B film-arc route (`[eis] regime_b`)
+
+***Built, tested and OFF. Do not arm it.*** *Landed in `3090af2`, `646543f` and `fd643cf`
+(2026-10-04). The 2026-11-17 ruling keeps it off until the ceiling conflict below is understood.*
+
+A regime-B spectrum has a high-frequency series element (about 1e5 Ω on every film measured so far,
+insulators included, so it is not the film), a film arc, and a blocking double layer. The route
+identifies the film arc by its capacitance, which must equal the cell's own measured capacitance
+(**C_cell**), and states σ from that arc's resistance. With no C_cell for the channel there is **no
+value**, never a default: the configured `[eis.instrument] c_cell_F` is 3–6× the measured one.
+Outcomes are a value, a lower bound, an upper bound, or unavailable, with a detail token that says
+which.
+
+| Setting | Effect |
+|---|---|
+| `[eis] regime_b` absent or not `true` | **Off** (the shipped state: `softae_config.toml` has no such key). Nothing in the engine or the campaign moves |
+| `[eis] regime_b = true` | The route runs, but **only with `regime_aware = true` as well**. A told film-arc value is admitted (basis `regime_b_film_arc`); the settle can track the film arc (`film_arc` basis) and refuses a window that mixes σ bases. The displaced statement is kept in the `"unrouted"` record |
+
+**Why it is off.** Replaying the rung 3b and 3c spectra offline, the route raises the number of told
+values from 5 to 104, but 39 of 99 new values sit 1.0–5.7× above the engine's own σ ceiling for the
+same spectrum. The ruling out of a series element as the cause (`evidence_regime_b/arming/ceiling_r_test.md`)
+leaves a stray capacitance in parallel with the cell, or a two-arc model that misdescribes the
+spectrum near the loss minimum, both untested.
+
+**The C_cell table.** `cell_capacitance` in the DataStore is append-only: a new accepted value for a
+(board, channel group) supersedes the old one and keeps it, so successive rows are a drift record.
+A channel row, when one exists, beats its group row. Board 2 has rows for wells 1–8, 9–16 and
+17–24 (none for 25–32), accepted `operator-delegated:afl-session`; the operator has yet to
+countersign them. A campaign checkpoint records the row ids its values were told under, and a
+resume warns (never refuses) if one has since been superseded.
+
+**`python -m softae.tools.c_cell`** measures C_cell from insulating films. Preview is the default
+and read-only (the store opens `mode=ro`): every spectrum is listed with its value and each rule it
+failed, then each group's C_cell with its sources and spread. A group with no qualifying spectrum
+shows *unavailable*.
+
+| Flag | Meaning |
+|---|---|
+| `--board N` | **Required.** The board the reads were taken on; your statement, since measurements do not record one. Each read is checked against the board's `electrode_occupancy` |
+| `--run ID` | A run id; repeatable. Takes each channel's latest read in the run |
+| `--measurement N` | An exact measurement id; repeatable |
+| `--channels "1-8,20"` | Restrict the channels |
+| `--all-reads` | Every read per channel, not only the latest |
+| `--project DIR` | Data project directory (default from config) |
+| `--write` | Append the groups. Needs `--accepted-by` and a typed `yes` |
+| `--accepted-by NAME` | Operator initials, with `--write` |
+
+Only `role='sample'` rows are used, so a commissioning capacitor cannot pass as an insulator.
+
+**`python -m softae.tools.regime_b_replay`** runs stored spectra through the engine twice, with
+`regime_aware` on both times: *before* with `regime_b` off, *after* with it on. It writes nothing
+anywhere (the store opens `mode=ro`; the table goes to stdout). One row per spectrum shows what each
+run states (mode, σ, basis), the route's outcome and detail, the C_x source and the film resistance;
+`*` marks a row whose stated claim changes.
+
+| Flag | Meaning |
+|---|---|
+| `--run ID`, `--measurement N`, `--channels`, `--all-reads`, `--project` | As for `c_cell` |
+| `--board N` | Board whose C_cell rows to use (default: the one `electrode_occupancy` names for the runs) |
+| `--c-cell LO-HI=F` or `CH=F` | Override C_cell for a group or a channel; repeatable; a channel beats a group, and either beats the store |
+| `--thickness-um X` | Film thickness for K (default: the newest stored fit geometry for the measurement) |
+| `--wide` | Add columns for the "told value above the legacy ceiling" question: C_f/C_cell, n_f, the pair ratio, and the before-run's loss ceiling, its frequency, tan δ there, the floor and ε it used |
+| `-v` / `--verbose` | Keep the engine's logs |
+
+Example: `python -m softae.tools.regime_b_replay --run 20261002T053100Z_rung3c_paa_bench --wide`.
 
 ---
 

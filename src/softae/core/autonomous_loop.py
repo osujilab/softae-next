@@ -120,6 +120,17 @@ def cast_channel(step: Any) -> int | None:
         return None
 
 
+def _hard_fault_cause(exc: BaseException) -> BaseException | None:
+    """The park-immediately refusal *exc* is, or directly wraps; else ``None``.
+
+    The definition lives in :mod:`softae.core.hard_fault`, shared with the
+    executor, which refuses to retry or replay the same classes.
+    """
+    from softae.core.hard_fault import hard_fault_cause
+
+    return hard_fault_cause(exc)
+
+
 # ---------------------------------------------------------------------------
 # Convergence criteria
 # ---------------------------------------------------------------------------
@@ -900,7 +911,7 @@ class AutonomousLoop:
             except Exception as exc:
                 logger.error("trial_error", iteration=self._iteration, error=str(exc))
                 if self._is_hard_fault(exc):
-                    self._park(f"hard fault: {type(exc).__name__}: {exc}")
+                    self._park_hard_fault(exc)
                     break
                 if self._note_trial_failure(f"execute: {type(exc).__name__}",
                                             why=str(exc)[:300]):
@@ -1233,7 +1244,7 @@ class AutonomousLoop:
         except Exception as exc:
             logger.error("trial_error", iteration=self._iteration, error=str(exc))
             if self._is_hard_fault(exc):
-                self._park(f"hard fault: {type(exc).__name__}: {exc}")
+                self._park_hard_fault(exc)
                 return False
             # A whole round failed to execute; count it once and move on unless
             # the failures look systematic. Every well in the round was still
@@ -1450,7 +1461,7 @@ class AutonomousLoop:
         except Exception as exc:
             logger.error("trial_error", iteration=self._iteration, error=str(exc))
             if self._is_hard_fault(exc):
-                self._park(f"hard fault: {type(exc).__name__}: {exc}")
+                self._park_hard_fault(exc)
                 return False
             # The allocator already spent these wells (allocate() runs before the
             # cast), so the budget and the resume point must account for them
@@ -1530,12 +1541,20 @@ class AutonomousLoop:
         suggestions and wells on a workflow that can never compile.  These park
         immediately without consuming the retry budget.
         """
-        from softae.core.deposition_recipe import PlanCompileError
-        from softae.core.hardware_safety import HardwareNotArmedError
-        from softae.errors import SafetyError
+        return _hard_fault_cause(exc) is not None
 
-        return isinstance(exc, (SafetyError, HardwareNotArmedError,
-                                PlanCompileError))
+    def _park_hard_fault(self, exc: BaseException) -> None:
+        """Park on a hard fault, naming the refusal rather than its wrapper.
+
+        Raised inside a workflow step, the refusal arrives as a ``WorkflowError``
+        whose own message is "Step '<name>' failed ...": the operator needs the
+        refusal's class first, and the step it came from second.
+        """
+        cause = _hard_fault_cause(exc) or exc
+        reason = f"hard fault: {type(cause).__name__}: {cause}"
+        if cause is not exc:
+            reason += f" (via {type(exc).__name__}: {exc})"
+        self._park(reason)
 
     def _park(self, reason: str) -> None:
         """Enter the terminal parked state, recording *why*.

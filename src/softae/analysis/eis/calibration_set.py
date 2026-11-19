@@ -498,14 +498,45 @@ class CalibrationSet:
 
 # ── Persistence ──────────────────────────────────────────────────────────────
 
+def _calibration_dir() -> Path:
+    """``<config file's directory>/calibration/eis``, absolute.
+
+    Anchored at the config, as :func:`softae.config.loader.data_root` anchors
+    ``./data``, because the config is found from any cwd (it falls back to the repo
+    root) while a bare ``Path("calibration")`` was not: a launch from another directory
+    read the configured fixture's file as absent and fitted uncorrected.
+
+    The cwd is the fallback only when the config's location is unknowable, and only
+    for the two ways the loader says so: ``FileNotFoundError`` (no config anywhere,
+    ``data_root``'s case) and ``AssertionError`` (``config_path()``'s own guard, met
+    when something replaced ``loader.load`` so no path was recorded; ~25 tests do).
+    Anything else propagates: a broad silent fallback is how the cwd-relative read
+    this replaces went unnoticed. Either fallback is logged at WARNING with the
+    exception type, because a cwd-anchored lookup is the defect's shape even when
+    it is the only answer available.
+    """
+    from softae.config import loader
+
+    try:
+        return loader.config_path().resolve().parent / "calibration" / "eis"
+    except (FileNotFoundError, AssertionError) as exc:
+        anchor = Path.cwd()
+        logger.warning("eis_calibration_dir_cwd_fallback", error=type(exc).__name__,
+                       cwd=str(anchor),
+                       msg="the config's location is unknown, so the calibration "
+                           "directory is anchored at the cwd")
+        return anchor / "calibration" / "eis"
+
+
 def calibration_path(fixture_id: str, *, root: Path | None = None) -> Path:
     """Where a fixture's canonical calibration lives.
 
     Version-controlled beside the code, because framework §8.5 requires commissioning
     data to travel with the software and be re-validated after a hardware change. The
-    database keeps history; *this* file is what a checkout reproduces.
+    database keeps history; *this* file is what a checkout reproduces. The default
+    directory is :func:`_calibration_dir`, beside the config, never the cwd.
     """
-    base = root if root is not None else Path("calibration") / "eis"
+    base = root if root is not None else _calibration_dir()
     return base / f"{fixture_id}.toml"
 
 
@@ -533,11 +564,21 @@ def load_calibration(
     ``None`` is a legitimate state, not an error: the envelope then falls back to
     ``[eis.instrument]``'s estimates *with their ``measured = False`` flags intact*,
     which is exactly how an uncalibrated rig should behave.
+
+    It is legitimate only for the ``default`` fixture, the uncommissioned state. A
+    *named* fixture whose file is absent was configured to be applied and is not, so
+    that is logged at WARNING with the absolute path that was looked in.
     """
     target = path if path is not None else calibration_path(fixture_id, root=root)
     if not target.exists():
-        logger.info("eis_calibration_absent", path=str(target),
-                    msg="falling back to configured estimates, flagged unmeasured")
+        if fixture_id != "default":
+            logger.warning("eis_calibration_configured_but_absent", fixture=fixture_id,
+                           path=str(target.resolve()),
+                           msg="a configured fixture has no calibration file; falling "
+                               "back to configured estimates, flagged unmeasured")
+        else:
+            logger.info("eis_calibration_absent", path=str(target),
+                        msg="falling back to configured estimates, flagged unmeasured")
         return None
     try:
         import tomllib

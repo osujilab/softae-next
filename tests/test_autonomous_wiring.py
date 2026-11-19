@@ -2439,6 +2439,17 @@ def test_settle_round_fits_needs_no_thickness_to_produce_a_rate():
         assert fit.sigma_mode == "unavailable"
 
 
+def _told_number(objective):
+    """What the loop tells for an extractor result: a float as is; for an admitted value
+    observation carrying ``unrouted`` (route A displaced a report, operator Q1), its
+    ``reported``. Any other observation tells nothing and fails here."""
+    if not hasattr(objective, "counts_as_measured"):
+        return objective
+    assert objective.kind == "value" and objective.admitted, objective
+    assert objective.unrouted is not None, objective
+    return objective.reported
+
+
 def test_sigma_from_eis_raw_still_resolves_the_configured_engine(monkeypatch):
     """The objective is untouched by Design A — the one thing that must not move.
 
@@ -2473,8 +2484,8 @@ def test_sigma_from_eis_raw_still_resolves_the_configured_engine(monkeypatch):
 
     monkeypatch.setattr(eis_engine, "analyze_spectrum", analyze_spy)
 
-    sigma = wiring._sigma_from_eis_raw(_regime_a_film_raw(), channel=7,
-                                       thickness_um=_SETTLE_THICKNESS_UM)
+    sigma = _told_number(wiring._sigma_from_eis_raw(_regime_a_film_raw(), channel=7,
+                                                    thickness_um=_SETTLE_THICKNESS_UM))
 
     assert called == []
     assert len(seen) == 1
@@ -2519,9 +2530,11 @@ def test_sigma_from_eis_raw_still_resolves_the_configured_engine(monkeypatch):
     for name in ("gated", "legacy"):
         monkeypatch.setattr("softae.analysis.eis.engine.eis_settings",
                             lambda *a, _n=name, **k: eis_settings({"engine": _n}))
-        told[name] = wiring._sigma_from_eis_raw(_regime_a_film_raw(), channel=7,
-                                                thickness_um=_SETTLE_THICKNESS_UM)
-    assert told["gated"] is not None and told["legacy"] is not None
+        told[name] = _told_number(wiring._sigma_from_eis_raw(
+            _regime_a_film_raw(), channel=7, thickness_um=_SETTLE_THICKNESS_UM))
+    # Floats, not observations: `approx` of an observation is strict equality, so the
+    # inequality below would pass vacuously against one.
+    assert isinstance(told["gated"], float) and isinstance(told["legacy"], float)
     # rel=1e-6, not 1e-12: the patched settings carry only `engine`, and the shipped
     # config's other `[eis]` keys move the number by ~3e-8 — far below the 3.3 % gap.
     assert told[configured] == pytest.approx(sigma, rel=1e-6)
@@ -4068,10 +4081,11 @@ def _stub_temp_controller(sp: float = 25.0, pv: float = 25.0):
 
 
 def test_temp_wait_timeout_is_reported_and_still_returns():
-    """Recording only: the wait's behaviour (return, no raise) is unchanged."""
+    """Recording only: the wait still returns and never raises. Since the trust wave
+    (``trust_wave_spec.md`` §1) the return says the band was missed: ``False``."""
     tc, seen = _stub_temp_controller(sp=25.0, pv=28.0)
 
-    assert tc.wait(within=2.0, timeout=0) is None
+    assert tc.wait(within=2.0, timeout=0) is False
 
     assert [k for k, _ in seen] == ["temp_wait_timeout"]
     payload = seen[0][1]
@@ -4086,9 +4100,13 @@ def test_temp_wait_reached_is_reported():
 
 
 def test_temp_wait_with_no_hook_is_unchanged():
+    """No hook changes nothing: the same timed-out wait returns the same ``False`` it
+    returns with one (``wait`` returns ``bool`` since ``trust_wave_spec.md`` §1)."""
     tc, _ = _stub_temp_controller(sp=25.0, pv=28.0)
     tc.on_event = None
-    assert tc.wait(within=2.0, timeout=0) is None
+    assert tc.wait(within=2.0, timeout=0) is False
+    hooked, _ = _stub_temp_controller(sp=25.0, pv=28.0)
+    assert hooked.wait(within=2.0, timeout=0) is False
 
 
 def test_anneal_reports_start_hold_and_restore_in_order(monkeypatch):

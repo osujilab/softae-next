@@ -11,6 +11,13 @@ import threading
 import time as _time
 from typing import Any, Callable
 
+from softae.drivers.async_temp_controller import (
+    ANNEAL_APPROACH_TIMEOUT_S,
+    ANNEAL_DESCENT_TIMEOUT_S,
+    anneal_direction,
+    approach_timed_out,
+    approach_timeout_for,
+)
 from softae.drivers.contracts import validate_temp_setpoint
 from softae.drivers.temp_ramp import (
     ProgressNotifier,
@@ -45,6 +52,11 @@ class MockTempController(BaseInstrument):
         # Mirrors AsyncTempController._sp_write_lock: a ramp re-checks cancel
         # and writes under it, so a park that cancels then writes lands last.
         self._sp_write_lock = threading.RLock()
+        #: Test hook: when ``True``, :meth:`wait` never arrives. PV stays where it
+        #: is and the wait returns ``False``, as a real approach that ran out its
+        #: ceiling does, so :meth:`anneal`'s refusal is reachable on a mock rig.
+        #: Applies to every wait, the phase-conditions approach included.
+        self.never_arrives: bool = False
 
     async def connect(self) -> None:
         logger.info("mock_temp_connect", port=self.config.get("port", "SIM"))
@@ -81,15 +93,24 @@ class MockTempController(BaseInstrument):
         if print_flag:
             logger.info("mock_temp_setpoint", old=old, new=T_SP)
 
-    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> None:
-        """Block until PV is within *within* °C of setpoint (instant in mock)."""
+    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> bool:
+        """Block until PV is within *within* °C of setpoint (instant in mock).
+
+        Returns ``True`` when reached, ``False`` on an abort or under
+        :attr:`never_arrives`, as the real driver's ``wait`` does; never raises.
+        """
         if self._stop_wait.is_set():
             logger.info("mock_temp_wait_aborted")
-            return
+            return False
+        if self.never_arrives:
+            logger.warning("mock_temp_wait_timeout", sp=self._sp, pv=self._pv,
+                           timeout=timeout)
+            return False
         # In mock, just snap PV to setpoint
         self._pv = self._sp + random.gauss(0, within * 0.3)
         self._pv_surf = self._pv - 0.5
         logger.debug("mock_temp_wait_done", pv=self._pv)
+        return True
 
     def ramp_linear(
         self,
@@ -151,6 +172,8 @@ class MockTempController(BaseInstrument):
         hold_time_s: float,
         ramp_rate_C_per_min: float | None = None,
         tolerance: float = 1.0,
+        approach_timeout_s: float = ANNEAL_APPROACH_TIMEOUT_S,
+        descent_timeout_s: float = ANNEAL_DESCENT_TIMEOUT_S,
         **legacy: Any,
     ) -> None:
         """Ramp to *target_temp_C*, hold for *hold_time_s*, then restore the original setpoint.
@@ -167,18 +190,35 @@ class MockTempController(BaseInstrument):
             ``ramp_rate`` key (°C/s) is refused, as on the real driver.
         tolerance:
             Acceptable deviation from target before the hold begins (°C).
+        approach_timeout_s, descent_timeout_s:
+            As on the real driver. The mock never waits them out; they name the
+            ceiling in the refusal :attr:`never_arrives` produces.
+
+        Raises :class:`~softae.errors.SafetyError` before the hold when the approach
+        does not arrive (and was not aborted), restoring the setpoint, as the real
+        driver does.
         """
         refuse_unknown_anneal_kwargs(legacy)
         original_sp = self.get_sp()
-        logger.info("anneal_start", target=target_temp_C, hold_time=hold_time_s, original_sp=original_sp)
+        direction = anneal_direction(target_temp_C, self.get_pv(), tolerance)
+        logger.info("anneal_start", target=target_temp_C, hold_time=hold_time_s,
+                    original_sp=original_sp, direction=direction)
         try:
             if ramp_rate_C_per_min is not None and ramp_rate_C_per_min > 0:
                 t_span = ramp_span_s(original_sp, target_temp_C, ramp_rate_C_per_min)
                 self.ramp_linear(original_sp, target_temp_C, t_span, None, print_flag=0)
             else:
                 self.write_sp(target_temp_C, print_flag=0)
-            self.wait(within=tolerance)
-            logger.info("anneal_hold_start", target=target_temp_C, duration_s=hold_time_s)
+            timeout = approach_timeout_for(direction, approach_timeout_s, descent_timeout_s)
+            if self.wait(within=tolerance, timeout=timeout) is False \
+                    and not self._stop_wait.is_set():
+                pv = self.get_pv()
+                logger.error("anneal_approach_timed_out", target=target_temp_C, pv=pv,
+                             direction=direction, waited_s=timeout)
+                raise approach_timed_out(instrument=self.name, target_C=target_temp_C,
+                                         pv_C=pv, waited_s=timeout, direction=direction)
+            logger.info("anneal_hold_start", target=target_temp_C, duration_s=hold_time_s,
+                        direction=direction)
             # The mock hold is instant *by design* — a faithful one would make
             # every campaign test wait out real anneal times. This is the one
             # place the mock deliberately does not mirror the real driver, which

@@ -743,6 +743,7 @@ def _regime_b_sigma(verdict: Any, today: SigmaReport, *, cell: CellConstant | No
         regime_cx_source=est.fit.cx_source if est.fit is not None else "",
         regime_film_R_ohm=est.R_fit if film else nan,
         regime_film_basis=BASIS_FILM_ARC if film else BASIS_FILM_UNIDENTIFIED,
+        regime_b_estimates=est,
     )
     log = dict(kind=out.kind, detail=out.detail, sigma=stated, **est.shadow_fields())
     if out.kind == rb.UNAVAILABLE:
@@ -865,7 +866,8 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
     additive regime fields set, so every pre-slice field is today's exactly — and with
     ``route_b`` off, every pre-slice-2 field is too: the B route then writes only its own
     additive fields. Any failure returns *today* untouched — on the A route too, which is
-    then the flag-off answer. A B route that is *unavailable* leaves today's report.
+    then the flag-off answer. A B route that is *unavailable* leaves today's report. A
+    taken route's report carries the one it replaced as ``unrouted``; no other does.
     """
     from dataclasses import replace
 
@@ -883,17 +885,26 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
                 verdict, today, cell=a_kwargs.get("cell"), c_cell=c_cell,
                 R_engine=a_kwargs.get("R_engine", float("nan")))
         shadow = dict(regime=verdict.label, regime_reason=verdict.reason, **b_shadow)
+        if not route_b:
+            # In-memory estimates ride only where the B route is live (the replay's
+            # *after*): ``dataclasses.asdict`` ignores ``compare=False``, so carrying
+            # them with regime_b off would move every asdict view of today's report.
+            shadow.pop("regime_b_estimates", None)
         if a_sigma is not None:
             shadow.update({k: getattr(a_sigma, k) for k in (
                 "regime_reason", "regime_mode", "regime_sigma", "regime_sigma_lower",
                 "regime_R_foot_ohm", "regime_route_detail", "regime_film_R_ohm",
                 "regime_film_basis")})
+        # The no-route statement. A taken route keeps it as ``unrouted`` (keep-legacy
+        # spec §2.1; operator Q1 extends it to route A), so arming loses no claim.
+        unrouted = replace(today, **shadow)
         if route_a and a_sigma is not None:
-            chosen, taken_ceiling = replace(a_sigma, regime_active=True), a_ceiling
+            chosen = replace(a_sigma, regime_active=True, unrouted=unrouted)
+            taken_ceiling = a_ceiling
         elif route_b and b_sigma is not None:
-            chosen, taken_ceiling = b_sigma, b_ceiling
+            chosen, taken_ceiling = replace(b_sigma, unrouted=unrouted), b_ceiling
         else:
-            chosen, taken_ceiling = replace(today, **shadow), ceiling
+            chosen, taken_ceiling = unrouted, ceiling
         log_shadow(getattr(eis_result, "channel", None), verdict, chosen, today,
                    today_arc_gate=arc_open, b_fields=b_log, **log)
     except Exception as exc:  # noqa: BLE001 - the shadow must never cost a spectrum
@@ -1353,7 +1364,9 @@ def analyze_spectrum(
                         "row reports a ceiling on sigma and never a fitted value")
     # The flag state this report was analysed under, for observation.py: with it off
     # the campaign decision must be the pre-regime rule, and only this field can say so.
-    sigma = _replace(sigma, regime_aware=bool(reg_cfg.enabled))
+    aware = bool(reg_cfg.enabled)
+    sigma = _replace(sigma, regime_aware=aware, unrouted=(
+        None if sigma.unrouted is None else _replace(sigma.unrouted, regime_aware=aware)))
 
     # Front 2 — how well determined is the answer? These read the fit from ctx and
     # never remove points: by the time a fit exists the data has been admitted.

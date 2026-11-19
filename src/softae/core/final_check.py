@@ -344,6 +344,48 @@ def _board_section(spec: Any, data_store: Any) -> Section:
 
 # ── 5. Environment & calibration ─────────────────────────────────────────────
 
+#: Severity of a configured (non-``default``) fixture whose calibration does not load.
+#: BLOCK by operator ruling Q4 (2026-11-17, ``trust_wave_spec.md`` §6): σ moves by up to
+#: the commissioned floor ratio, so a campaign must not start on the configured
+#: estimates believing it has the constants. ``default`` (uncommissioned) is not checked.
+_CALIBRATION_ABSENT_SEVERITY = BLOCK
+
+#: Shown when ``[eis] regime_aware`` is off. What the flag still governs, since the
+#: B / U / non-allowlisted withholding no longer depends on it (operator ruling
+#: 2026-11-17): the routes, read in ``engine.analyze_spectrum`` from
+#: ``RegimeSettings.enabled`` and ``.b_route``.
+_REGIME_AWARE_OFF = (
+    "[eis] regime_aware is OFF: no regime route is taken and no bound is admitted. "
+    "A blocking-electrode (regime A) spectrum loses route A and reports the "
+    "single-arc answer as before the routes, and the regime-B route does not run "
+    "even with [eis] regime_b on. Regime B, U and non-allowlisted sigma values are "
+    "still withheld from the optimiser."
+)
+
+
+def _calibration_findings(fixture: str, calibration: Any) -> list[Finding]:
+    """A configured fixture that loaded nothing, named with the path looked in."""
+    if fixture == "default" or calibration is not None:
+        return []
+    from softae.analysis.eis.calibration import calibration_path
+
+    where = _try(lambda: str(calibration_path(fixture).resolve()), "unresolvable")
+    return [Finding(
+        _CALIBRATION_ABSENT_SEVERITY,
+        f"[eis.fixture] fixture_id = '{fixture}', but no calibration loads from "
+        f"{where}: every channel is corrected with configured estimates, not the "
+        f"commissioned constants.")]
+
+
+def _regime_findings(config: Mapping[str, Any] | None) -> list[Finding]:
+    from softae.analysis.eis.regime_route import regime_settings
+
+    regime = _try(lambda: regime_settings(dict(config) if config else None))
+    if regime is None or regime.enabled:
+        return []
+    return [Finding(WARN, _REGIME_AWARE_OFF)]
+
+
 def _environment_section(spec: Any, data_store: Any,
                          config: Mapping[str, Any] | None) -> Section:
     from softae.analysis.eis.calibration import describe_or_absent, resolve_calibration
@@ -369,7 +411,7 @@ def _environment_section(spec: Any, data_store: Any,
          or "none of the declared channels"),
         ("purge", getattr(purge, "describe", lambda: "unavailable")()),
     ]
-    findings: list[Finding] = []
+    findings = _calibration_findings(fixture, calibration) + _regime_findings(config)
     if uncalibrated and engine != "legacy":
         findings.append(Finding(
             WARN, f"Channels {uncalibrated} have no measured calibration and the "

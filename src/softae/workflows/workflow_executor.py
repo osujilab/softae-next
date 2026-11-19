@@ -780,9 +780,16 @@ class WorkflowExecutor:
         :class:`CommunicationError`; a step that blew its ``timeout_s`` raises
         :class:`StepTimeoutError`. Both are wrapped in a ``WorkflowError`` by
         :meth:`_run_step`, so we look through ``__cause__`` as well.
+
+        A hard fault (:mod:`softae.core.hard_fault`) is never recoverable, and is
+        tested first so the message match below cannot promote one: a refusal whose
+        text happens to quote a timeout must still stop the channel, not replay it.
         """
+        from softae.core.hard_fault import is_hard_fault
         from softae.errors import CommunicationError, StepTimeoutError
 
+        if is_hard_fault(error):
+            return None
         for e in (error, getattr(error, "__cause__", None)):
             if isinstance(e, (CommunicationError, StepTimeoutError)):
                 return e
@@ -877,9 +884,8 @@ class WorkflowExecutor:
     async def _hold_for_operator(self, channel: str, consecutive: int) -> None:
         """Pause and ask, rather than park — the operator is the better classifier.
 
-        Deliberately **not** an automatic park. ``_is_hard_fault`` recognises only
-        ``SafetyError`` and ``HardwareNotArmedError``, and a wedged stage is
-        neither; an operator standing at the rig can see in one glance what no
+        Deliberately **not** an automatic park. A wedged stage is not a hard
+        fault (:mod:`softae.core.hard_fault`): an operator standing at the rig can see in one glance what no
         exception class encodes. Taking that decision away from them would be a
         downgrade, so this stops the motion and hands them the question.
 
@@ -984,7 +990,16 @@ class WorkflowExecutor:
         index: int,
         total: int,
     ) -> None:
-        """Execute a single step with retries, timeout, and logging."""
+        """Execute a single step with retries, timeout, and logging.
+
+        A hard fault (:mod:`softae.core.hard_fault`) is never retried, whatever the
+        step's ``retry``: the refusal will be there on the next attempt, and for a
+        reservoir hard stop or an anneal that never reached its band the next
+        attempt is itself the hazard. It is raised at once, wrapped as any other
+        failure is, so the loop parks on the first attempt rather than the second.
+        """
+        from softae.core.hard_fault import is_hard_fault
+
         if self.on_step_start:
             self.on_step_start(step, index, total)
 
@@ -998,8 +1013,10 @@ class WorkflowExecutor:
 
         last_error: Exception | None = None
         attempts = 1 + step.retry
+        made = 0
 
         for attempt in range(attempts):
+            made = attempt + 1
             t0 = time.monotonic()
             # Launched alongside the step when it declares itself co-runnable.
             # Joined in the `finally` below on EVERY exit — success, timeout,
@@ -1066,12 +1083,18 @@ class WorkflowExecutor:
                     )
             finally:
                 await self._close_purge_window(purge_task, step)
+            if is_hard_fault(last_error):
+                if made < attempts:
+                    logger.error("step_hard_fault_not_retried", step=step.name,
+                                 error=f"{type(last_error).__name__}: {last_error}",
+                                 retries_declined=attempts - made)
+                break
 
-        # All retries exhausted
+        # All retries exhausted, or a hard fault declined them.
         if self.on_step_error:
             self.on_step_error(step, index, total, last_error)
         raise WorkflowError(
-            f"Step '{step.name}' failed after {attempts} attempt(s): {last_error}"
+            f"Step '{step.name}' failed after {made} attempt(s): {last_error}"
         ) from last_error
 
     # ── Waste accrual (P5.4) ─────────────────────────────────────────────

@@ -158,11 +158,15 @@ def test_sigma_observation_b_value_recorded_not_admitted_but_measured():
 
 @pytest.mark.parametrize("regime, reason", [("B", "valley_then_rise"),
                                             *(("U", r) for r in ob.U_SHAPE_REASONS)])
-def test_sigma_observation_withheld_value_flag_off_told_as_pre_5234d37(regime, reason):
-    """Flag off is the clean rollback: the same B / shape-U value is told, unclassified."""
+def test_sigma_observation_withheld_value_flag_off_recorded_not_admitted_but_measured(
+        regime, reason):
+    """Q3 option B (2026-11-17): flag off no longer re-admits a B / shape-U value. The
+    number the old rule told is recorded, never told, and — classified exactly as with the
+    flag on — the read is measured (no park). Was: told, unclassified (2026-10-01)."""
     report = _unstamped_report(**{**U_VALUE, "regime": regime, "regime_reason": reason})
     o = ob.sigma_observation(report)
-    assert o.kind == ob.VALUE and o.admitted and not o.classified
+    assert o.kind == ob.VALUE and not o.admitted and o.withheld == ob.WITHHELD_REGIME
+    assert o.classified and o.counts_as_measured
     assert o.reported == _pre_5234d37_told(report) == 1.8e-4
 
 
@@ -279,11 +283,13 @@ def test_sigma_observation_b_route_upper_bound_never_admitted_even_as_route_a_ba
 @pytest.mark.parametrize("state", [B_ROUTE_VALUE, B_ROUTE_LOWER, B_ROUTE_UPPER,
                                    B_ROUTE_UNAVAILABLE],
                          ids=["value", "lower", "upper", "unavailable"])
-def test_sigma_observation_b_route_flag_off_pre_regime_rule(state):
-    """Flag off is the rollback: no bound admitted, nothing classified; a value told."""
+def test_sigma_observation_b_route_flag_off_bounds_rolled_back_withholding_kept(state):
+    """Flag off rolls back bound admission and classification of every bound; a value is
+    told only where the withholding rule allows it (Q3 option B) — here the film-arc value
+    — and a withheld one keeps its classification (the unavailable route's B sum value)."""
     o = ob.sigma_observation(_unstamped_report(**state))
-    assert not o.classified
-    assert o.admitted is (o.kind == ob.VALUE)
+    assert o.admitted is (o.kind == ob.VALUE and o.basis == REGIME_B_FILM_ARC)
+    assert o.classified is (o.kind == ob.VALUE and not o.admitted)
 
 
 def test_sigma_observation_not_ok_recorded_not_admitted():
@@ -396,10 +402,11 @@ def test_sigma_observation_engine_compressed_a_lower_only_with_flag_on():
 
 
 @pytest.mark.parametrize("flag", [False, True], ids=["flag_off", "flag_on"])
-def test_sigma_observation_engine_jagged_u_value_not_admitted(flag):
+def test_sigma_observation_engine_jagged_u_value_not_admitted_either_flag(flag):
     """§3.2 for F3: real data reaches it. Q5 (``142833Z`` ch25) classifies U, yet today's
     route still states a value (~1.8e-4 S/cm, arming review §5.2) — in both flag states.
-    Refused flag on (F3); told flag off, exactly as before ``5234d37`` (rollback ruling)."""
+    Refused in both since Q3 option B (2026-11-17; was: told flag off), and bad data, so
+    unclassified: the read counts toward a park either way."""
     from softae.analysis.eis.engine import analyze_spectrum
     from softae.analysis.eis.regime_route import RegimeSettings
     from softae.analysis.eis_data import EISResult
@@ -414,15 +421,16 @@ def test_sigma_observation_engine_jagged_u_value_not_admitted(flag):
     assert report.sigma.regime_reason == "phase_incoherent"        # bad data: Q5 refused
     o = ob.sigma_observation(report)
     assert o.kind == ob.VALUE and o.reported is not None
-    assert o.admitted is (not flag) and o.counts_as_measured is (not flag)
-    assert not o.classified
+    assert not o.admitted and o.withheld == ob.WITHHELD_REGIME
+    assert not o.classified and not o.counts_as_measured
 
 
 @pytest.mark.parametrize("flag", [False, True], ids=["flag_off", "flag_on"])
-def test_sigma_observation_mock_rig_floor_phase_ambiguous_value_told_only_flag_off(flag):
+def test_sigma_observation_mock_rig_floor_phase_ambiguous_value_withheld_either_flag(flag):
     """The mock rig's default spectrum is unrecognised-shape U. Through the campaign's
-    own raw -> report hop its value is told flag off (rollback) and withheld flag on
-    (ruling 2026-10-02) — but measured either way, so a mock-rig campaign never parks."""
+    own raw -> report hop its value is withheld in both flag states (ruling 2026-10-02,
+    flag-independent since Q3 option B; was: told flag off) — and measured either way,
+    so a mock-rig campaign never parks."""
     from softae.analysis.eis.regime_route import RegimeSettings
     from softae.core.autonomous_wiring import _spectrum_report_from_raw
     from softae.drivers.mock_espico import _synthetic_eis
@@ -434,16 +442,16 @@ def test_sigma_observation_mock_rig_floor_phase_ambiguous_value_told_only_flag_o
     assert (s.regime, s.regime_reason, s.mode) == ("U", "floor_phase_ambiguous", "value")
     o = ob.sigma_observation(report)
     assert o.kind == ob.VALUE and o.reported is not None and o.counts_as_measured
-    assert o.admitted is (not flag)
-    assert o.classified is flag                 # flag off: nothing is classified
+    assert not o.admitted and o.withheld == ob.WITHHELD_REGIME
+    assert o.classified                         # a withheld value keeps its label
 
 
 @pytest.mark.parametrize("flag", [False, True], ids=["flag_off", "flag_on"])
-def test_sigma_observation_engine_b_value_withheld_flag_on_a_value_admitted(flag):
+def test_sigma_observation_engine_b_value_withheld_either_flag_a_value_admitted(flag):
     """§3.2 for the 2026-10-02 ruling: engine-built reports reach both sides. A Step-1 B
-    spectrum states a value in both flag states (the report is identical); flag on it is
-    recorded untold but measured, flag off it is told by the pre-``5234d37`` rule. A
-    Step-1 A spectrum's value is told in both."""
+    spectrum states a value in both flag states (the report is identical); it is recorded
+    untold but measured in both (Q3 option B; was: told flag off), and the number recorded
+    is the one the pre-``5234d37`` rule told. A Step-1 A spectrum's value is told in both."""
     from softae.analysis.eis.engine import analyze_spectrum
     from softae.analysis.eis.regime_route import RegimeSettings
     from tests import eis_regime_synthetic as syn
@@ -458,9 +466,8 @@ def test_sigma_observation_engine_b_value_withheld_flag_on_a_value_admitted(flag
     b_report, b = observe(syn.step1_regime_b)
     assert (b_report.sigma.regime, b_report.sigma.mode) == ("B", "value")
     assert b.kind == ob.VALUE and b.reported is not None and b.counts_as_measured
-    assert b.admitted is (not flag)
-    if not flag:
-        assert b.reported == _pre_5234d37_told(b_report)
+    assert not b.admitted and b.classified
+    assert b.reported == _pre_5234d37_told(b_report)
 
     a_report, a = observe(syn.step1_regime_a)
     assert (a_report.sigma.regime, a_report.sigma.mode) == ("A", "value")
@@ -491,7 +498,8 @@ def test_sigma_observation_engine_paa_non_monotone_bound_counts_as_measured(flag
     assert o.classified is flag and o.counts_as_measured is flag
 
 
-# ── Flag off is a clean rollback to the pre-5234d37 decision (operator ruling 2026-10-01) ──
+# ── Flag off: the pre-5234d37 decision (ruling 2026-10-01) minus the withholding, which ──
+# ── Q3 option B (2026-11-17) keeps in both flag states ──────────────────────────────────
 
 
 def _pre_5234d37_told(report) -> float | None:
@@ -536,6 +544,30 @@ def _old_decision(report) -> tuple[float | None, bool]:
     return told, told is None
 
 
+#: The withholding rule restated from the rulings, not imported, so the module under test
+#: cannot grade itself: regimes whose value never tells (2026-10-02) and the value bases
+#: that may tell (2026-11-17, Q2).
+_RULED_WITHHELD_REGIMES = ("B", "U")
+_RULED_TELLABLE_BASES = ("split_bulk", "regime_a_fit_rb", "regime_b_film_arc")
+
+
+def _ruled_flag_off_decision(report) -> tuple[float | None, bool]:
+    """The flag-off decision since Q3 option B (2026-11-17): the pre-``5234d37`` rule,
+    except that a finite stated value the withholding rule refuses — B or U (bar a taken
+    film-arc route), or a basis off the allowlist — is never told, and counts toward a
+    park exactly when its label does not classify. Bounds and nothing-stateable keep the
+    old rule (the flag still rolls those back)."""
+    s = report.sigma
+    if s.mode != "value" or ob._positive(s.value) is None:
+        return _old_decision(report)
+    film_arc = bool(s.regime_active) and s.R_basis == "regime_b_film_arc"
+    withheld = ((s.regime in _RULED_WITHHELD_REGIMES and not film_arc)
+                or s.R_basis not in _RULED_TELLABLE_BASES)
+    if not withheld:
+        return _old_decision(report)
+    return None, not ob.is_classified(s.regime, s.regime_reason)
+
+
 #: Flag-off reports as the engine leaves them: classifier labels set (the shadow runs in
 #: both flag states), ``regime_active`` False, and no ``regime_aware`` stamp.
 FLAG_OFF_CASES = {
@@ -560,15 +592,37 @@ FLAG_OFF_CASES = {
                                 regime_reason="floor_phase_ambiguous"),
     **{f"value_b_{tag}": dict(U_VALUE, regime="B", value=v)
        for tag, v in (("nan", NAN), ("inf", math.inf), ("zero", 0.0), ("neg", -1e-4))},
+    # The basis rule (Q2), which flag off no longer rolls back (Q3 option B).
+    **{f"value_c_{basis}": dict(U_VALUE, regime="C", regime_reason="no_plateau",
+                                R_basis=basis)
+       for basis in ("sum", "sum_unqualified", "a_basis_nobody_filed")},
+    "value_unclassified_sum": dict(U_VALUE, regime="", R_basis="sum"),
 }
 
 
 @pytest.mark.parametrize("ok", [True, False], ids=["ok", "not_ok"])
 @pytest.mark.parametrize("name", sorted(FLAG_OFF_CASES))
-def test_sigma_observation_flag_off_constructed_matches_pre_5234d37_decision(name, ok):
-    """No stamp = ``regime_aware`` False, the field's default: the old rule, every kind."""
+def test_sigma_observation_flag_off_constructed_matches_ruled_decision(name, ok):
+    """No stamp = ``regime_aware`` False, the field's default: the old rule for every
+    kind, bar the withholding that Q3 option B keeps in both flag states. (Was: the old
+    rule exactly, which told every finite value.)"""
     report = _unstamped_report(ok=ok, **FLAG_OFF_CASES[name])
-    assert _flag_off_decision(report) == _old_decision(report)
+    assert _flag_off_decision(report) == _ruled_flag_off_decision(report)
+
+
+def test_sigma_observation_flag_off_constructed_cases_reach_both_sides_of_the_ruling():
+    """The comparison above is not vacuous: the cases include values the old rule told
+    and the ruled one withholds (B, U, C-sum), and values both still tell (A, C split)."""
+    moved = kept = 0
+    for name, state in FLAG_OFF_CASES.items():
+        report = _unstamped_report(**state)
+        if _old_decision(report)[0] is None:
+            continue
+        if _ruled_flag_off_decision(report)[0] is None:
+            moved += 1
+        else:
+            kept += 1
+    assert moved >= 6 and kept >= 2, (moved, kept)
 
 
 def _flag_off_corpus():
@@ -586,14 +640,17 @@ def _flag_off_corpus():
         yield name, eis, False
 
 
-def test_sigma_observation_flag_off_engine_corpus_matches_pre_5234d37_decision():
-    """§3.2: the rollback holds on reports the production path builds, flag off.
+def test_sigma_observation_flag_off_engine_corpus_matches_ruled_decision():
+    """§3.2: the flag-off decision holds on reports the production path builds.
 
-    Also asserts the branches the defect lived on are actually visited by the synthetic
-    half (always present; ``tests/data/`` is gitignored): an old-route bound on a
-    classified regime (C), a classified unavailable (C) and a U — so a green here is not
-    a green over a population that never reached them. Flag off, a Step-1 A spectrum
-    reports today's route, so the A-route bound/unavailable never appear (by design).
+    The ruled decision is the pre-``5234d37`` rule plus the withholding Q3 option B keeps
+    (was: the old rule exactly). Also asserts the branches are actually visited by the
+    synthetic half (always present; ``tests/data/`` is gitignored): an old-route bound on
+    a classified regime (C), a classified unavailable (C), a U, and a B value — the one the
+    ruling moved — so a green here is not a green over a population that never reached
+    them. Flag off, a Step-1 A spectrum reports today's route, so the A-route
+    bound/unavailable never appear (by design). No synthetic spectrum states a C value on
+    the sum basis; ``test_admission_basis.py`` reads rung 3c's real one.
     """
     from softae.analysis.eis.engine import analyze_spectrum
     from softae.analysis.eis.regime_route import RegimeSettings
@@ -605,10 +662,55 @@ def test_sigma_observation_flag_off_engine_corpus_matches_pre_5234d37_decision()
                                   regime=RegimeSettings(enabled=False))
         if synthetic:
             visited.add((report.sigma.regime, report.sigma.mode))
-        now, old = _flag_off_decision(report), _old_decision(report)
-        if now != old:
+        now, ruled = _flag_off_decision(report), _ruled_flag_off_decision(report)
+        if now != ruled:
             mismatches.append((name, report.sigma.regime, report.sigma.regime_reason,
-                               report.sigma.mode, now, old))
+                               report.sigma.mode, now, ruled))
     assert {("A", "value"), ("B", "value"), ("C", "bound"), ("C", "unavailable"),
             ("U", "bound")} <= visited, visited
     assert mismatches == []
+
+
+# ── The displaced statement (regime_b_keep_legacy_spec.md §2.2; operator Q1, Q2) ────
+
+#: Today's B value (withheld under the regime rules), and the B route's film-arc value
+#: built over it the way ``engine._regime_report`` builds a taken route's report.
+B_TODAY = dict(mode="value", value=5.7e-4, R_reported_ohm=9.1e4, R_basis="sum",
+               rho=0.98, cross_check_pct=86.0, rel_uncertainty=0.05, regime="B",
+               regime_reason="valley_then_rise", fit_implied_sigma=5.7e-4)
+B_ROUTED = dict(B_TODAY, value=3.1e-6, R_reported_ohm=1.7e7, R_basis=REGIME_B_FILM_ARC,
+                rho=NAN, regime_mode="value", regime_sigma=3.1e-6, regime_active=True)
+
+
+def _routed_report(**over) -> SpectrumReport:
+    today = SigmaReport(**{**B_TODAY, "regime_aware": True})
+    return _report(**{**B_ROUTED, **over, "unrouted": today})
+
+
+def test_sigma_observation_b_taken_unrouted_record_matches_flag_off_observation():
+    routed = _routed_report()
+    off = _report(**B_TODAY)
+    o, o_off = ob.sigma_observation(routed), ob.sigma_observation(off)
+    assert (o.kind, o.basis, o.admitted) == (ob.VALUE, REGIME_B_FILM_ARC, True)
+    assert o_off.unrouted is None and not o_off.admitted             # today: withheld
+    record = dict(o.unrouted)
+    assert list(record) == list(ob.UNROUTED_OBSERVATION_FIELDS + ob.UNROUTED_REPORT_FIELDS)
+    for f in ob.UNROUTED_OBSERVATION_FIELDS:
+        assert record[f] == getattr(o_off, f), f
+    for f in ob.UNROUTED_REPORT_FIELDS:
+        want = getattr(off.sigma, f)
+        assert record[f] == want or (want != want and record[f] != record[f]), f
+    hash(o)                                                          # stays hashable
+
+
+def test_sigma_observation_no_unrouted_record_none():
+    assert ob.sigma_observation(_report(**A_VALUE)).unrouted is None
+    assert ob.sigma_observation(_report(**B_TODAY)).unrouted is None
+
+
+def test_sigma_observation_unrouted_unreadable_record_none_routed_observation_stands():
+    """A record that cannot be read costs the record, never the routed observation."""
+    report = _report(**{**B_ROUTED, "unrouted": SimpleNamespace(mode="value")})
+    o = ob.sigma_observation(report)
+    assert o.unrouted is None
+    assert (o.kind, o.basis, o.admitted) == (ob.VALUE, REGIME_B_FILM_ARC, True)

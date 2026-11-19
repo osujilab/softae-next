@@ -25,6 +25,7 @@ Configuration (``softae_config.toml``)::
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 import time
 from typing import Any, Callable
@@ -39,10 +40,52 @@ from softae.drivers.temp_ramp import (
     refuse_unknown_anneal_kwargs,
     run_ramp,
 )
-from softae.errors import CommunicationError, ConnectionError_
+from softae.errors import CommunicationError, ConnectionError_, SafetyError
 from softae.server.base_instrument import BaseInstrument, InstrumentState
 
 logger = structlog.get_logger(__name__)
+
+#: How long an anneal waits for PV to reach its band when heating toward it. The heater
+#: is the active direction and this runs *after* any ramp, so failing to arrive is a
+#: fault, and the anneal refuses rather than count off-target time as cure (ruling Q1,
+#: 2026-11-17: park).
+ANNEAL_APPROACH_TIMEOUT_S = 900.0
+#: The same ceiling when the target is below the starting PV. The rig is heater-only
+#: with no active cooling, so a descent is passive and slow and the two ceilings are
+#: deliberately asymmetric. 10 800 s is the example budgets' cool-down, unmeasured.
+ANNEAL_DESCENT_TIMEOUT_S = 10_800.0
+
+ASCENDING, DESCENDING, IN_BAND = "ascending", "descending", "in_band"
+
+
+def anneal_direction(target_C: float, pv_C: float, tolerance: float) -> str:
+    """Which way the anneal's approach runs from *pv_C*, read once at the start.
+
+    An unreadable (non-finite) PV reads as :data:`ASCENDING`, the shorter ceiling: a
+    controller that cannot say where it is gets the stricter wait, never the longer one.
+    """
+    if not math.isfinite(pv_C) or target_C > pv_C + tolerance:
+        return ASCENDING
+    return DESCENDING if target_C < pv_C - tolerance else IN_BAND
+
+
+def approach_timeout_for(direction: str, approach_timeout_s: float,
+                         descent_timeout_s: float) -> float:
+    """The wait ceiling for *direction*: the descent's only for a descent."""
+    return descent_timeout_s if direction == DESCENDING else approach_timeout_s
+
+
+def approach_timed_out(*, instrument: str, target_C: float, pv_C: float | None,
+                       waited_s: float, direction: str) -> SafetyError:
+    """The refusal an anneal raises when its approach wait gave up, before the hold."""
+    where = "unreadable" if pv_C is None else f"{pv_C:.1f} °C"
+    return SafetyError(
+        f"anneal approach timed out: PV {where} vs target {target_C:.1f} °C after "
+        f"{waited_s:.0f} s ({direction}); the hold was not started, so no off-target "
+        f"time was counted as cure",
+        instrument=instrument, requested=float(target_C),
+        limit=None if pv_C is None else float(pv_C),
+    )
 
 
 class AsyncTempController(BaseInstrument):
@@ -207,7 +250,7 @@ class AsyncTempController(BaseInstrument):
         if print_flag:
             logger.info("temp_setpoint_changed", old=cur_sp, new=T_SP)
 
-    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> None:
+    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> bool:
         """Block until PV is within *within* °C of the setpoint.
 
         Parameters
@@ -219,10 +262,13 @@ class AsyncTempController(BaseInstrument):
         timeout : float
             Maximum wait (seconds). ``None`` → infinite.
 
-        A timeout still **returns** (no raise; that is a separate operator
-        ruling) — but it is now reported through :attr:`on_event` as
-        ``temp_wait_timeout``, beside ``temp_wait_reached`` and
-        ``temp_wait_aborted``, so the outcome outlives the process log.
+        Returns ``True`` when the band was reached and ``False`` on a timeout or an
+        abort; a caller that must tell those two apart reads ``_stop_wait``. Still
+        **never raises** on either (that is a separate operator ruling): what a
+        missed band means is the caller's to decide, and :meth:`anneal` decides it
+        is a fault. Every outcome is also reported through :attr:`on_event` as
+        ``temp_wait_reached`` / ``temp_wait_timeout`` / ``temp_wait_aborted``, so
+        it outlives the process log.
         """
         t0 = time.time()
         deadline = None if timeout is None else t0 + timeout
@@ -236,12 +282,12 @@ class AsyncTempController(BaseInstrument):
                 sp = self.get_sp()
                 logger.info("temp_wait_aborted", sp=sp)
                 _outcome("temp_wait_aborted", sp, None)  # PV not read: aborting
-                return
+                return False
             if deadline is not None and time.time() >= deadline:
                 sp, pv = self.get_sp(), self.get_pv()
                 logger.warning("temp_wait_timeout", timeout=timeout, sp=sp, pv=pv)
                 _outcome("temp_wait_timeout", sp, pv)
-                return
+                return False
             time.sleep(5)
 
         if equilibration_time > 0:
@@ -251,6 +297,7 @@ class AsyncTempController(BaseInstrument):
         sp, pv = self.get_sp(), self.get_pv()
         logger.info("temp_ready", pv=pv, sp=sp)
         _outcome("temp_wait_reached", sp, pv)
+        return True
 
     def _note(self, event_type: str, **payload: Any) -> None:
         """Report one event to :attr:`on_event`, if set. Never raises.
@@ -315,6 +362,8 @@ class AsyncTempController(BaseInstrument):
         hold_time_s: float,
         ramp_rate_C_per_min: float | None = None,
         tolerance: float = 1.0,
+        approach_timeout_s: float = ANNEAL_APPROACH_TIMEOUT_S,
+        descent_timeout_s: float = ANNEAL_DESCENT_TIMEOUT_S,
         **legacy: Any,
     ) -> None:
         """Ramp to *target_temp_C*, hold for *hold_time_s*, then restore the original setpoint.
@@ -332,20 +381,32 @@ class AsyncTempController(BaseInstrument):
             written; see :func:`~softae.drivers.temp_ramp.legacy_ramp_rate_problem`.
         tolerance:
             Acceptable deviation from target before the hold begins (°C).
+        approach_timeout_s, descent_timeout_s:
+            How long to wait, after any ramp, for PV to reach the band: the first
+            when heating toward the target (or already in band), the second when
+            the target is below the starting PV. The direction is read once, from
+            PV before anything is written (:func:`anneal_direction`).
 
         Raises
         ------
         ValidationError_
             If the retired ``ramp_rate`` key is passed.
         SafetyError
-            If the process value stays outside the fault band — or cannot be
-            read at all — for longer than the configured grace period. The hold
-            is *watched*, not slept through; see
+            If PV does not reach the band within the direction's ceiling — raised
+            **before** the hold starts, so off-target time is never counted as
+            cure, and the setpoint is restored all the same. An *abort* during the
+            approach is not this: it proceeds as it always has, and the hold's
+            own abort ends it. Also if the process value stays outside the fault
+            band — or cannot be read at all — for longer than the configured grace
+            period. The hold is *watched*, not slept through; see
             :func:`softae.drivers.contracts.monitored_hold`.
         """
         refuse_unknown_anneal_kwargs(legacy)
         original_sp = self.get_sp()
-        logger.info("anneal_start", target=target_temp_C, hold_time=hold_time_s, original_sp=original_sp)
+        direction = anneal_direction(target_temp_C, self.get_pv(), tolerance)
+        t0 = time.monotonic()
+        logger.info("anneal_start", target=target_temp_C, hold_time=hold_time_s,
+                    original_sp=original_sp, direction=direction)
         self._note("anneal_started", target_C=target_temp_C, hold_s=hold_time_s,
                    ramp_C_per_min=ramp_rate_C_per_min, original_sp_C=original_sp)
         try:
@@ -354,9 +415,18 @@ class AsyncTempController(BaseInstrument):
                 self.ramp_linear(original_sp, target_temp_C, t_span, None, print_flag=0)
             else:
                 self.write_sp(target_temp_C, print_flag=0)
-            self.wait(within=tolerance)
-            logger.info("anneal_hold_start", target=target_temp_C, duration_s=hold_time_s)
-            self._note_hold_start(target_temp_C, hold_time_s, tolerance)
+            timeout = approach_timeout_for(direction, approach_timeout_s, descent_timeout_s)
+            # `is False`, not falsy: the real wait returns a bool, and an override
+            # that returns None (a stub) keeps the pre-ruling behaviour rather than
+            # being read as a timeout it never reported.
+            if self.wait(within=tolerance, timeout=timeout) is False \
+                    and not self._stop_wait.is_set():
+                self._refuse_approach(target_temp_C, direction, time.monotonic() - t0)
+            approach_s = round(time.monotonic() - t0, 1)
+            logger.info("anneal_hold_start", target=target_temp_C, duration_s=hold_time_s,
+                        direction=direction, approach_s=approach_s)
+            self._note_hold_start(target_temp_C, hold_time_s, tolerance,
+                                  direction=direction, approach_s=approach_s)
             from softae.drivers.contracts import run_anneal_hold
 
             rh_reader, rh_setpoint_pct = self._rh_watch_source()
@@ -389,12 +459,28 @@ class AsyncTempController(BaseInstrument):
             self.write_sp(original_sp, print_flag=0)
             self._note("anneal_restored", restore_sp_C=original_sp)
 
-    def _note_hold_start(self, target_C: float, hold_s: float, tolerance: float) -> None:
+    def _refuse_approach(self, target_C: float, direction: str, waited_s: float) -> None:
+        """Record and raise the approach timeout. Always raises :class:`SafetyError`."""
+        try:
+            pv: float | None = self.get_pv()
+        except Exception:
+            pv = None
+        logger.error("anneal_approach_timed_out", target=target_C, pv=pv,
+                     direction=direction, waited_s=round(waited_s, 1))
+        self._note("anneal_approach_failed", target_C=target_C, pv_C=pv,
+                   direction=direction, approach_s=round(waited_s, 1))
+        raise approach_timed_out(instrument=self.name, target_C=target_C, pv_C=pv,
+                                 waited_s=waited_s, direction=direction)
+
+    def _note_hold_start(self, target_C: float, hold_s: float, tolerance: float, *,
+                         direction: str, approach_s: float) -> None:
         """Report the hold starting, with whether PV had actually reached the band.
 
-        ``wait`` returns on timeout, so a hold can start out of band; this is the
-        record that says so. Only reached when someone is listening, so a bare
-        controller makes no extra serial reads.
+        A timed-out approach now refuses before reaching here, so ``in_band`` False
+        means PV left the band between the wait and this read, an aborted approach
+        (whose hold then ends on the same abort), or a stubbed wait.
+        Only reached when someone is listening, so a bare controller makes no extra
+        serial reads.
         """
         if self.on_event is None:
             return
@@ -403,7 +489,8 @@ class AsyncTempController(BaseInstrument):
         except Exception:
             pv = None
         self._note("anneal_hold_started", target_C=target_C, hold_s=hold_s,
-                   pv_C=pv, tolerance_C=tolerance,
+                   pv_C=pv, tolerance_C=tolerance, direction=direction,
+                   approach_s=approach_s,
                    in_band=None if pv is None else abs(pv - target_C) <= tolerance)
 
     def _rh_watch_source(self) -> tuple[Any, float | None]:

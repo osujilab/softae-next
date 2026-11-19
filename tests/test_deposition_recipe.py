@@ -9,6 +9,7 @@ from softae.core.deposition_recipe import (
     ANNEAL_RAMP_ALLOWANCE_S,
     ANNEAL_TIMEOUT_MARGIN,
     BUILTIN_DEPOSITION_RECIPES,
+    anneal_approach_allowance_s,
     DepositionSlots,
     PiezoPlan,
     build_recipe_deposition_workflow,
@@ -758,14 +759,15 @@ def test_anneal_hold_s_reaches_the_emitted_step():
     ceiling would satisfy the param assertion and still leave the executor
     aborting the hold partway — the `36d574a`-shaped near-miss. The catalog
     fixture's `anneal_150C_5min` declares no `timeout_s`, so the derived floor
-    `3600 × 1.25 + 900` is the maximum and can be asserted exactly.
+    `3600 × 1.25 + 900 + 10 800` (the driver's default descent ceiling) is the
+    maximum and can be asserted exactly.
     """
     anneal = _emitted_anneal(_anneal_plan(hold_s=3600.0))
 
     assert anneal.params["hold_time_s"] == 3600.0
     assert anneal.timeout_s == 3600.0 * ANNEAL_TIMEOUT_MARGIN \
-        + ANNEAL_RAMP_ALLOWANCE_S
-    assert anneal.timeout_s == 5400.0
+        + ANNEAL_RAMP_ALLOWANCE_S + anneal_approach_allowance_s(anneal.params)
+    assert anneal.timeout_s == 16_200.0
 
 
 def test_anneal_hold_s_and_the_tasks_own_hold_are_not_both_on_the_wire():
@@ -781,7 +783,8 @@ def test_no_hold_s_leaves_the_catalog_task_untouched():
     anneal = _emitted_anneal(_anneal_plan())
 
     assert anneal.params["hold_time_s"] == 300
-    assert anneal.timeout_s == 300 * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S
+    assert anneal.timeout_s == 300 * ANNEAL_TIMEOUT_MARGIN + ANNEAL_RAMP_ALLOWANCE_S \
+        + anneal_approach_allowance_s(anneal.params)
 
 
 def _rest_warnings(plan):

@@ -2184,11 +2184,17 @@ class DataStore:
         objective: :meth:`objective_observations` does not read it.
 
         Every key in :attr:`DOE_OBSERVATION_FIELDS` is always written (``null``
-        when the observation lacks it), so the record has one fixed shape;
-        non-finite numbers become ``null`` at the JSON boundary (:func:`_safe_json`).
+        when the observation lacks it), so the record has one fixed shape apart from
+        one conditional key: ``"unrouted"``, present only when a regime route replaced
+        the report, holding the statement it displaced (the observation's ``unrouted``
+        record). Non-finite numbers become ``null`` at the JSON boundary
+        (:func:`_safe_json`).
         """
         record = {name: getattr(observation, name, None)
                   for name in self.DOE_OBSERVATION_FIELDS}
+        unrouted = getattr(observation, "unrouted", None)
+        if unrouted is not None:
+            record["unrouted"] = dict(unrouted)
         self._conn.execute(
             "UPDATE doe_parameters SET observation_json = ? WHERE doe_id = ?",
             (_safe_json(record), int(doe_id)),

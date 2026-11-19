@@ -990,13 +990,16 @@ def _run_plan_digest(run_plan: "RunPlan | None") -> str | None:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None) -> str:
+def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None,
+                            c_cell_rows: Mapping[str, Any] | None = None) -> str:
     """JSON snapshot of a spec for the resume checkpoint.
 
     *regime* is the launch's ``RegimeSettings`` (R6). When given it is recorded
     under a top-level ``"regime"`` key, **outside** the fingerprint, so
     :func:`check_resume_regime` can refuse a resume across an estimator change
-    without rehashing every in-flight checkpoint.
+    without rehashing every in-flight checkpoint. *c_cell_rows*
+    (:meth:`CellCapacitanceLookup.row_ids`, passed only while the regime-B route is
+    live) rides the same way under ``"c_cell_rows"``, for :func:`check_resume_c_cell`.
 
     Deliberately **not** a full round-trip. Several fields are live Python
     objects — ``prior_mean`` is an arbitrary callable, ``formulation`` /
@@ -1044,6 +1047,8 @@ def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None) -> str:
     }
     if regime is not None:
         payload["regime"] = asdict(regime)
+    if c_cell_rows is not None:
+        payload["c_cell_rows"] = c_cell_rows
     return json.dumps(payload, sort_keys=True)
 
 
@@ -1094,6 +1099,45 @@ def check_resume_regime(spec_json: str | None, current: Any, *, campaign: str) -
             f"settings ([eis] {'; '.join(diffs)}). Resuming would mix σ values from "
             f"two estimators in one search. Restore the setting, or start a fresh run.")
     return None
+
+
+def check_resume_c_cell(spec_json: str | None,
+                        lookup: Callable[[int, int], Mapping[str, Any] | None] | None
+                        ) -> str | None:
+    """Warn when a C_cell row the checkpoint's values were told under is no longer preferred.
+
+    *lookup* is ``DataStore.cell_capacitance`` — ``(board_id, channel)`` to the row the
+    store prefers now. Compared per (board, channel) against the ``"c_cell_rows"`` the
+    checkpoint recorded (:func:`serialize_campaign_spec`). **Never raises** (ruling Q9):
+    a superseded row is a warning, not a refusal. ``None`` when the key is absent (a
+    pre-feature checkpoint, or ``regime_b`` off at launch) or every row still stands; a
+    failed lookup is a warning too, never spelled as *unchanged* (§3.1(a)).
+    """
+    try:
+        recorded = json.loads(spec_json or "{}").get("c_cell_rows")
+    except (TypeError, ValueError, AttributeError):
+        return "checkpoint spec_json unreadable: C_cell rows could not be checked"
+    if not isinstance(recorded, dict):
+        return None
+    changed: list[str] = []
+    for board, channels in sorted(recorded.items()):
+        for channel, then in sorted((channels or {}).items()):
+            try:
+                row = lookup(int(board), int(channel)) if lookup is not None else None
+                now = row.get("id") if row else None
+            except Exception:  # noqa: BLE001 - a warning, never a refusal (Q9)
+                logger.warning("resume_c_cell_lookup_failed", board_id=board,
+                               channel=channel, exc_info=True)
+                changed.append(f"board {board} ch{channel}: row #{then} at launch, "
+                               f"lookup failed now")
+                continue
+            if now != then:
+                changed.append(f"board {board} ch{channel}: row #{then} at launch, "
+                               f"#{now} now")
+    if not changed:
+        return None
+    return ("C_cell rows changed since launch; values already told used the launch "
+            "rows: " + "; ".join(changed))
 
 
 # ── Optimizer construction ───────────────────────────────────────────────────
@@ -2997,6 +3041,17 @@ class CellCapacitanceLookup:
             self._resolve(board)
         return board
 
+    def row_ids(self) -> dict[str, dict[str, int | None]]:
+        """``board -> channel -> cell_capacitance.id`` resolved so far; no DB I/O.
+
+        Covers resolved boards only; ``None`` is a channel resolved as unmeasured. The
+        checkpoint records it (keep-legacy spec §3) so a resume can name a row that was
+        superseded under values already told (:func:`check_resume_c_cell`).
+        """
+        return {str(board): {str(ch): (record or {}).get("id")
+                             for ch, (record, _status) in sorted(rows.items())}
+                for board, rows in sorted(self._by_board.items())}
+
     def _entry(self, channel: int) -> tuple[dict[str, Any] | None, str]:
         board = self._board()
         if board is None:
@@ -3184,10 +3239,20 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
         return sigma
     if sigma is not None or legacy is not None:
         logger.info("eis_objective_shadow", mean_abs_z=legacy,
-                    sigma=sigma if isinstance(sigma, float) else None,
+                    sigma=_told_sigma(sigma),
                     sigma_kind=getattr(sigma, "kind", None),
                     msg="σ objective observed; mean|Z| in use")
     return legacy
+
+
+def _told_sigma(objective: Any) -> Any:
+    """The number an extractor result tells: a non-observation as it is, an admitted
+    value observation's ``reported``, else ``None`` (a bound, or nothing stateable)."""
+    if not hasattr(objective, "counts_as_measured"):
+        return objective
+    if objective.kind == "value" and objective.admitted:
+        return float(objective.reported)
+    return None
 
 
 def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
@@ -3200,11 +3265,16 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
     (the one mapping from a report to *value / lower bound / upper bound*):
 
     * **a float** — an admitted σ value, exactly as before; the loop tells it.
+    * **an admitted value ``SigmaObservation``** — the same value when a regime route
+      replaced the report: it carries the displaced statement (``unrouted``), so it is
+      returned whole for the loop to record before telling ``reported``
+      (``regime_b_keep_legacy_spec.md`` §2.4).
     * **a ``SigmaObservation``** — a successful measurement with no told value: an
       admitted bound (a regime-route bound, which the store records with its kind),
       or a classified spectrum — A, B, C, or an unrecognised-shape U (treated like
-      B/C) — whose number is not admissible (an old-route bound, or a gate-rejected
-      value). Operator ruling 2026-10-01: a bound IS a measurement, with less
+      B/C) — whose number is not admissible (an old-route bound, a gate-rejected
+      value, or a value withheld by regime or basis in either flag state —
+      ``SigmaObservation.withheld`` says which). Operator ruling 2026-10-01: a bound IS a measurement, with less
       nominal power than a value. It
       resets the park streak (R1), trains as feasible (O4/R2), and is never told to
       the optimizer as a number (O5 deferred). The *old-route* bound is still never
@@ -3227,7 +3297,8 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
 
     obs = sigma_observation(report)          # never raises
     if obs.kind == VALUE and obs.admitted:
-        return obs.reported                  # finite and > 0 by construction
+        # finite and > 0 by construction; whole only when there is a record to keep
+        return obs if obs.unrouted is not None else obs.reported
     try:
         if not report.ok:
             logger.warning("objective_rejected_by_gates",
@@ -3236,6 +3307,7 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
             logger.info("objective_declined_bound", mode=report.sigma.mode,
                         kind=obs.kind, reported=obs.reported, lower=obs.lower,
                         regime=obs.regime, admitted=obs.admitted,
+                        withheld=obs.withheld,
                         msg="σ is not a value; recorded as a measurement, never told")
     except Exception:
         logger.warning("sigma_objective_unavailable", exc_info=True)
@@ -3423,7 +3495,10 @@ def eis_impedance_objective(
     **Bounds are never averaged (R4).** The replicates are distinct films, and a
     bound on one film says nothing numeric about another, so only *values* enter
     the mean. With at least one value the trial returns that mean, exactly as
-    before, and any bounds beside it are logged. With no value but at least one
+    before, and any bounds beside it are logged — except that a lone value arriving
+    as an observation (a route replaced its report, so it carries ``unrouted``) is
+    returned as that observation, for the loop to record and then tell; averaged,
+    such records are logged as lost (operator Q4 (a)). With no value but at least one
     measured channel (a bound, or a classified spectrum) the trial is a
     measurement with nothing to tell: one channel's observation is returned as it
     is, and several are not combined — the trial gets a classified, kind-less
@@ -3460,6 +3535,7 @@ def eis_impedance_objective(
         kind, has_thickness=any(t is not None for t in thickness.values()))
 
     scalars: list[float] = []
+    told_obs: list[Any] = []                  # told values that carry a record
     untold: list[Any] = []                    # measured channels with no value
     for name, channel, raw in measured:
         value = _scalar_from_eis_raw(
@@ -3467,15 +3543,26 @@ def eis_impedance_objective(
             regime=regime, cell_capacitance=_c_cell(cell_capacitance_for, channel))
         if value is None:
             continue
-        if hasattr(value, "counts_as_measured"):
+        told = _told_sigma(value)
+        if told is None:
             untold.append(value)
-        else:
-            scalars.append(value)
+            continue
+        scalars.append(told)
+        if hasattr(value, "counts_as_measured"):
+            told_obs.append(value)
     if scalars:
         if untold:
             logger.info("objective_bounds_not_averaged", n_values=len(scalars),
                         kinds=[o.kind for o in untold],
                         msg="replicate bounds are kept out of the mean (R4)")
+        if len(scalars) == 1 and told_obs:
+            return told_obs[0]                # the loop records it, then tells the float
+        if told_obs:
+            # Operator Q4 (a): a mean has no one DOE row for its members' records.
+            logger.warning("objective_unrouted_not_recorded", n_values=len(scalars),
+                           n_records=len(told_obs),
+                           msg="replicate values averaged into one told mean; their "
+                               "unrouted records are not persisted")
         return float(sum(scalars) / len(scalars))
     if not untold:
         return None
@@ -3487,9 +3574,12 @@ def eis_impedance_objective(
     # bound is a regime-A route answer); that one's label makes the trial measured.
     # The reason travels with the label: a shape-U anchor is classified only by it.
     anchor = next((o for o in untold if o.classified), untold[0])
-    return replace(unmeasured(anchor.regime, anchor.regime_reason,
-                              regime_aware=anchor.regime_aware),
-                   basis="replicates_not_combined")
+    merged = unmeasured(anchor.regime, anchor.regime_reason,
+                        regime_aware=anchor.regime_aware)
+    # A withheld value stays classified with the flag off (Q3 option B), which
+    # `unmeasured` cannot know from the flag alone: keep the anchor's verdict.
+    return replace(merged, basis="replicates_not_combined",
+                   classified=merged.classified or anchor.classified)
 
 
 def eis_impedance_objective_for_channel(
@@ -4066,6 +4156,13 @@ async def run_autonomous_campaign(
                          regime_aware=_regime.enabled, detail=_note)
                     logger.warning("resume_regime_unrecorded", campaign=spec.name,
                                    regime_aware=_regime.enabled, detail=_note)
+                # Q9: a superseded C_cell row warns, never refuses.
+                _c_note = check_resume_c_cell(
+                    _cp.get("spec_json"), getattr(data_store, "cell_capacitance", None))
+                if _c_note:
+                    emit("resume_c_cell_changed", campaign=spec.name, detail=_c_note)
+                    logger.warning("resume_c_cell_changed", campaign=spec.name,
+                                   detail=_c_note)
 
         if resume_plan is not None:
             optimizer = resume_plan.optimizer
@@ -5037,7 +5134,8 @@ async def run_autonomous_campaign(
             # objective value — the label claims the film measured, not a number.
             emit("result_untold", iteration=i, params=dict(p), kind=obs.kind,
                  reported=obs.reported, lower=obs.lower, regime=obs.regime,
-                 basis=obs.basis, admitted=obs.admitted)
+                 basis=obs.basis, admitted=obs.admitted,
+                 withheld=getattr(obs, "withheld", ""))
             label_engine.record_measured(params=p, channel=None,
                                          objective_value=None)
 
@@ -5149,7 +5247,12 @@ async def run_autonomous_campaign(
                 board_id=data_store.current_board_id(),
                 # The launch's regime settings ride in the snapshot, outside its
                 # fingerprint, so a resume can refuse an estimator change (R6).
-                spec_json=serialize_campaign_spec(spec, regime=_regime),
+                # C_cell row ids only while the B route is live, so a regime_b-off
+                # checkpoint is byte-identical to one written before them.
+                spec_json=serialize_campaign_spec(
+                    spec, regime=_regime,
+                    c_cell_rows=(_c_cell_for.row_ids() if regime_b_live(_regime)
+                                 else None)),
                 optimizer_json=json.dumps(optimizer.to_dict()),
                 # Deliberately columns and not keys inside `spec_json`: that blob
                 # is fingerprint-verified *spec identity*, and counters that

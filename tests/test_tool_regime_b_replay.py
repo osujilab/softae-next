@@ -169,3 +169,60 @@ def test_regime_b_replay_parse_c_cell_refuses_malformed(text):
 def test_regime_b_replay_nothing_selected_fails(capsys):
     assert tool.main([]) == tool.EXIT_FAILED
     assert "Nothing selected" in capsys.readouterr().err
+
+
+# ── --wide (regime_b_keep_legacy_spec.md §4) ─────────────────────────────────────────
+
+WIDE_HEAD = ("C_f/C_cell", "n_f", "pair", "ceil", "f*", "tanδ*", "floor", "ε", "after/ceil")
+
+
+def test_replay_render_wide_prints_c_ratio_n_f_pair_and_ceiling_columns(project, capsys):
+    args = ["--run", RUN, "--project", str(project), "--thickness-um", "150",
+            "--channels", "3"]
+    assert tool.main(args) == tool.EXIT_OK
+    narrow = capsys.readouterr().out
+    assert tool.main(args + ["--wide"]) == tool.EXIT_OK
+    wide = capsys.readouterr().out
+    head = next(line for line in wide.splitlines() if "before: mode" in line)
+    assert all(h in head for h in WIDE_HEAD)
+    assert not any(h in narrow for h in ("C_f/C_cell", "after/ceil"))   # default unchanged
+    row_n, row_w = _row(narrow, 3), _row(wide, 3)
+    assert row_w.startswith(row_n)                                     # appended, not moved
+    cells = row_w[len(row_n):].split("|")[-1].split()
+    assert len(cells) == len(WIDE_HEAD)
+    c_ratio, n_f, pair = (float(c) for c in cells[:3])      # the B route fitted ch3
+    assert 0.5 < c_ratio < 2.0 and 0.5 < n_f <= 1.0 and pair >= 1.0
+
+
+def _sigma(**kw):
+    from softae.analysis.eis.report import SigmaReport
+
+    return SigmaReport(**kw)
+
+
+def test_replay_tand_at_numerator_read_from_before_report_phase():
+    import math
+    from types import SimpleNamespace
+
+    est = SimpleNamespace(c_ratio=1.2, pair_ratio=1.1, fit=SimpleNamespace(n_f=0.93))
+    before = SimpleNamespace(
+        sigma=_sigma(mode="bound", upper_bound=1e-6, upper_bound_f_hz=100.0,
+                     upper_bound_basis="loss_at_numerator", numerator_phase_deg=-80.0,
+                     phase_headroom=2.0),
+        envelope=SimpleNamespace(eps_rad=0.107))
+    after = SimpleNamespace(sigma=_sigma(mode="value", value=1e-5,
+                                         regime_b_estimates=est), envelope=None)
+    w = tool.wide_columns(before, after)
+    tand = 1.0 / math.tan(math.radians(80.0))
+    assert w.tand_star == pytest.approx(tand)
+    assert w.floor == pytest.approx(tand / 2.0)
+    assert (w.ceil, w.f_star, w.eps) == (1e-6, 100.0, 0.107)
+    assert w.after_over_ceil == pytest.approx(1.0)
+    assert (w.c_ratio, w.n_f, w.pair) == (1.2, 0.93, 1.1)
+    # A ceiling on another basis is not the decision's: no ceil, no ratio.
+    other = SimpleNamespace(sigma=dataclasses.replace(before.sigma,
+                                                      upper_bound_basis="regime_a_passive"),
+                            envelope=before.envelope)
+    w2 = tool.wide_columns(other, SimpleNamespace(sigma=_sigma(), envelope=None))
+    assert all(math.isnan(x) for x in (w2.ceil, w2.f_star, w2.after_over_ceil, w2.c_ratio,
+                                       w2.n_f, w2.pair))

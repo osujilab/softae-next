@@ -245,6 +245,115 @@ def test_board_without_a_store_reports_unchecked_not_clean(monkeypatch):
     assert [f.severity for f in board.findings] == [WARN]
 
 
+# ── Section 5: environment & calibration ────────────────────────────────────
+#
+# `config` is the `[eis]` table, passed explicitly so these do not depend on the
+# shipped config's flag state. A fixture id with no file is a real absence: nothing
+# is patched to return None.
+
+def _eis(fixture_id, *, regime_aware=True):
+    return {"engine": "gated", "regime_aware": regime_aware,
+            "fixture": {"fixture_id": fixture_id}}
+
+
+def _environment(digest):
+    return next(s for s in digest.sections if s.title == "Environment & calibration")
+
+
+def test_final_check_configured_calibration_absent_blocks_with_absolute_path(
+        monkeypatch):
+    from pathlib import Path
+
+    from softae.analysis.eis.calibration import calibration_path
+
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               config=_eis("no_such_fixture_probe"))
+    where = calibration_path("no_such_fixture_probe").resolve()
+    assert not where.exists()
+    hits = [f for f in digest.findings if "no calibration loads" in f.text]
+    # BLOCK by operator ruling Q4 (2026-11-17).
+    assert [f.severity for f in hits] == [BLOCK]
+    assert str(where) in hits[0].text and Path(str(where)).is_absolute()
+    assert digest.has_block
+
+
+def test_final_check_default_fixture_absent_no_calibration_finding(monkeypatch):
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(), config=_eis("default"))
+    assert severities(digest, containing="no calibration loads") == []
+
+
+def test_final_check_shipped_config_calibration_present_no_block(monkeypatch):
+    """The shipped config names a commissioned fixture and its file is in the tree.
+
+    ``config=None`` is the shipped ``[eis]`` table, read as a launch reads it; the
+    assertion is on the calibration finding alone, since this spec's other sections
+    are not what is under test.
+    """
+    from softae.analysis.eis.calibration import calibration_path
+    from softae.analysis.eis.settings import eis_settings
+
+    fixture = eis_settings().fixture.fixture_id
+    assert fixture != "default"                       # a real check, not the skip
+    assert calibration_path(fixture).exists()
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(), config=None)
+    assert severities(digest, containing="no calibration loads") == []
+
+
+def test_final_check_regime_aware_off_warns_routes_off_values_withheld(monkeypatch):
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               config=_eis("default", regime_aware=False))
+    hits = [f for f in _environment(digest).findings if "regime_aware" in f.text]
+    assert [f.severity for f in hits] == [WARN]
+    text = hits[0].text
+    assert "loses route A" in text and "still withheld" in text
+    assert "told to the optimiser as measured" not in text
+
+
+def test_final_check_regime_aware_on_no_warning(monkeypatch):
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               config=_eis("default", regime_aware=True))
+    assert severities(digest, containing="regime_aware") == []
+
+
+def test_final_check_regime_aware_unparseable_string_warns_as_off(monkeypatch):
+    """`regime_settings` arms only on a real boolean, so the page must agree it is off."""
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               config=_eis("default", regime_aware="true"))
+    assert severities(digest, containing="regime_aware is OFF") == [WARN]
+
+
+def test_final_check_normal_state_render_unchanged_by_new_checks(monkeypatch):
+    """Calibration loaded and regime_aware on: the page is exactly what it was before.
+
+    Rendered twice, once with the two new checks stubbed out, which is HEAD's page: a
+    finding or row added in the normal state would show as a difference here.
+    """
+    import softae.analysis.eis.calibration as hub
+    from softae.analysis.eis.calibration import CalibrationSet
+    from softae.core import final_check
+
+    monkeypatch.setattr(hub, "resolve_calibration", lambda *a, **k: CalibrationSet(
+        fixture_id="mux16", channels_measured=(1, 2)))
+    spec = make_spec(monkeypatch)
+    store = FakeStore(loadout=dict(zip((0, 1, 2), STOCKS)))
+
+    def page():
+        return render_final_check(build_final_check(
+            spec, data_store=store, config=_eis("mux16")))
+
+    current = page()
+    monkeypatch.setattr(final_check, "_calibration_findings", lambda *a: [])
+    monkeypatch.setattr(final_check, "_regime_findings", lambda *a: [])
+    assert current == page()
+    assert "regime_aware" not in current and "no calibration loads" not in current
+
+
 # ── Section 6: the projection ───────────────────────────────────────────────
 
 def test_projection_without_a_catalog_says_it_did_not_run(monkeypatch):

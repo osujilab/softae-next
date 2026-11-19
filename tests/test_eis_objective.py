@@ -46,6 +46,22 @@ def _raw(f: np.ndarray, Z: np.ndarray) -> list[np.ndarray]:
                              Z.real, -Z.imag])]
 
 
+def _told(objective):
+    """The number a σ objective tells the optimizer.
+
+    A bare float is told as it is. Since the keep-legacy wave (operator Q1: route A keeps
+    the statement it displaced), a route-A value arrives as an admitted ``value``
+    ``SigmaObservation`` carrying ``unrouted`` instead, and the loop tells its
+    ``reported`` — so that is the number these tests compare. Anything else (a bound, a
+    withheld value) tells nothing, and is refused here rather than compared.
+    """
+    if not hasattr(objective, "counts_as_measured"):
+        return objective
+    assert objective.kind == "value" and objective.admitted, objective
+    assert objective.unrouted is not None, "an observation is returned only with a record"
+    return objective.reported
+
+
 #: The sweep the rig actually runs — ``[eis_presets.Quick]`` in ``softae_config.toml``
 #: (``npts = 27``, ``f_hi = 200_000``, ``f_lo_mHz = 6_475``), which is ``DEFAULT_PRESET``
 #: and what the equilibration runs use. ``eis_synthetic``'s own default grid is the
@@ -261,8 +277,8 @@ class TestSigmaExtractor:
 class TestThicknessIsRequiredForSigma:
     def test_a_channel_with_a_recorded_thickness_yields_a_conductivity(self):
         f, Z = _measurable_spectrum()
-        value = _scalar_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0,
-                                     kind="sigma")
+        value = _told(_scalar_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0,
+                                           kind="sigma"))
         assert value is not None and value > 0
 
     def test_a_channel_without_one_is_unmeasured_rather_than_scored_on_a_nominal(self):
@@ -357,7 +373,7 @@ class TestOneSigmaEverywhere:
         self._use_engine(monkeypatch, "gated")
         f, Z = _measurable_spectrum()
 
-        objective = _sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0)
+        objective = _told(_sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0))
 
         assert objective is not None
         assert objective == pytest.approx(
@@ -375,11 +391,13 @@ class TestOneSigmaEverywhere:
         f, Z = _measurable_spectrum()
 
         self._use_engine(monkeypatch, "legacy")
-        legacy = _sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0)
+        legacy = _told(_sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0))
         self._use_engine(monkeypatch, "gated")
-        gated = _sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0)
+        gated = _told(_sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0))
 
-        assert legacy is not None and gated is not None
+        # Compared as told numbers: `approx` of an observation falls back to strict
+        # equality, so float != observation would pass whatever the engines said.
+        assert isinstance(legacy, float) and isinstance(gated, float)
         assert legacy != pytest.approx(gated, rel=1e-3)
 
     def test_the_objective_names_no_engine_at_its_call_site(self, monkeypatch):
@@ -427,11 +445,11 @@ class TestAggregateObjective:
         raw = _raw(f, Z)
         lookup = make_thickness_lookup(_Store(), "run1")
 
-        one = eis_impedance_objective({"measure_eis_ch5": raw}, {},
-                                      thickness_for=lookup, kind="sigma")
-        both = eis_impedance_objective(
+        one = _told(eis_impedance_objective({"measure_eis_ch5": raw}, {},
+                                            thickness_for=lookup, kind="sigma"))
+        both = _told(eis_impedance_objective(
             {"measure_eis_ch5": raw, "measure_eis_ch6": raw}, {},
-            thickness_for=lookup, kind="sigma")
+            thickness_for=lookup, kind="sigma"))
         assert one is not None
         assert both == pytest.approx(one), (
             "ch6 has no thickness, so it must not dilute the average with a zero")
@@ -458,9 +476,9 @@ class TestAggregateObjective:
 
         f, Z = _measurable_spectrum()
         raw = _raw(f, Z)
-        value = eis_impedance_objective(
+        value = _told(eis_impedance_objective(
             {"measure_eis_ch5": raw, "measure_eis_ch6": raw}, {},
-            thickness_for=make_thickness_lookup(_Store(), "run1"))
+            thickness_for=make_thickness_lookup(_Store(), "run1")))
         assert value is not None and value < 1.0, (
             "a σ of order 1e-4 must not be averaged with an impedance of order 1e3")
 

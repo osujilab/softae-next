@@ -238,6 +238,17 @@ class SigmaReport:
     #: identified nothing, ``""`` when no film route applies (C, bad-data U, unclassified).
     regime_film_R_ohm: float = float("nan")
     regime_film_basis: str = ""
+    #: The report the engine states with **no regime route taken** — the flag-off
+    #: ``else`` branch of ``engine._regime_report``, stamped like this one. Set only when
+    #: a route's answer (A's, or B's under ``[eis] regime_b``) replaced it, so the
+    #: statement the route displaced is kept rather than lost (``regime_b_keep_legacy_
+    #: spec.md`` §2.1). ``None`` on every report no route replaced.
+    unrouted: "SigmaReport | None" = None
+    #: The B route's ``RegimeBEstimates``, in memory only (the replay reads it); never
+    #: persisted, and excluded from ``==``/``hash`` so equality semantics do not move.
+    #: Set only when ``[eis] regime_b`` is live: ``dataclasses.asdict`` does not honour
+    #: ``compare=False``, so a regime_b-off report never carries it.
+    regime_b_estimates: Any = field(default=None, compare=False, repr=False)
 
     @property
     def is_bound(self) -> bool:

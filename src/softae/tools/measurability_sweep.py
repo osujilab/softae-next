@@ -742,9 +742,13 @@ def sweep(
     does not raise, does not change a single value, and is reported instead (module
     docstring).
     """
+    from softae.analysis.eis.calibration import calibration_path
     from softae.analysis.eis_data import EISResult
 
-    root = Path(calibration_root) if calibration_root else Path("calibration") / "eis"
+    # Defaulted through `calibration_path`, so the sweep reads the directory the engine
+    # applies from (beside the config), not whatever `calibration/` the cwd happens to hold.
+    root = (Path(calibration_root) if calibration_root
+            else calibration_path("default").parent)
     tables = load_phase_tables(root)
     engine = EngineShaCheck(
         actual=engine_fingerprint_full(),
@@ -1176,8 +1180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="DataStore project dir (default: [data] project_dir)")
     parser.add_argument("--db", type=Path, default=None,
                         help="sqlite file (default: <project-dir>/db/<db_filename>)")
-    parser.add_argument("--calibration-root", type=Path,
-                        default=Path("calibration") / "eis")
+    parser.add_argument("--calibration-root", type=Path, default=None,
+                        help="calibration directory (default: calibration/eis beside "
+                             "the config file)")
     parser.add_argument("--out", type=Path, default=None,
                         help=f"CSV path (default: {_default_out()})")
     parser.add_argument("--limit", type=int, default=None)
