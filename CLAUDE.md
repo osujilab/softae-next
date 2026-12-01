@@ -18,6 +18,10 @@ Absolute path to project home directory:
 
 ### Orchestrator Workflow (Mandatory)
 
+**One session works this project: `afl-session`** (operator decision, 2026-11-17). It is the
+orchestrator. `parallel-session` and `eis-acq-session` are retired; no other session's reply or
+consent is awaited for any file. The operator makes every commit (see "Shared-tree ownership").
+
 File reads are **dual-path**: the orchestrator reads directly *and* spawns a subagent to read the
 same material in parallel, then compares the two interpretations. Edits and implementations remain
 delegated to subagents.
@@ -31,9 +35,13 @@ delegated to subagents.
 1. **Reviews** the spec (or asks the user to review)
 1. **Spawns an implementation subagent** → writes code + tests
 1. **Runs tiered tests** in the terminal → neighbourhood after each edit, package before accepting the task, full serial suite before a commit (see "Tiered Test Execution")
-1. **Checks ownership before staging** → `python tools/whose.py --staged --me <session>` must exit
-   zero before any `git add` is proposed to the operator (see "Shared-tree ownership")
+1. **Stages by explicit file list and checks ownership** → `python tools/whose.py --staged --me afl-session`
+   must exit zero before the commit is handed over (see "Shared-tree ownership")
+1. **Hands the commit to the operator** → the staged file list plus a suggested commit message. The
+   orchestrator and its subagents never run `git commit` or `git push`
 1. **Spawns update subagents** → updates PROGRESS.md, USER_GUIDE.md, ACTION_PLAN.md and other ".\docs" files as needed
+1. **Appends the wave to `docs/SubAgent docs/LEDGER.md`** → what changed, the evidence, what it leaves
+   open; the commit hash is added once the operator has made the commit
 1. User-facing updates are in BLUF (bottom-line upfront) format.
 
 The orchestrator **never** edits source files directly — edits stay delegated. Reading directly is
@@ -46,6 +54,9 @@ formed its own independent view.
 That file carries the standing operational rules — process hygiene, test spend, ownership under a
 shared tree, and the two failure shapes that look like success — so they live in one maintained
 place instead of being copy-pasted, and drifting, across a dozen briefs.
+
+**Model per spawn** (operator decision, 2026-11-17): Opus 5.5 for complex coding — implementation,
+tests, refactors; Sonnet for reading and summarisation. The model is named on every spawn.
 
 Every spawned subagent is granted **full command-line access** (Bash and PowerShell), not just
 file-read and edit tools. Subagents run tests, invoke git, execute scripts, and inspect the
@@ -60,7 +71,9 @@ it intends to run and why, and waits for authorisation:
 1. **Destructive filesystem operations** — recursive deletes, overwriting or truncating files
    outside the subagent's own task scope, moving or clobbering anything under the DataStore.
 2. **Git history rewrites** — `reset --hard`, `push --force`, `rebase`, `clean -fd`, branch or tag
-   deletion. Ordinary `add` / `commit` / `status` / `diff` / `log` stay inside the grant.
+   deletion. Ordinary `status` / `diff` / `log` stay inside the grant. `git add` belongs to the
+   orchestrator, by explicit file list; `commit` and `push` belong to the operator and are never
+   run by an agent.
 3. **Hardware actuation** — any command that drives real rig equipment: pump dispense, stage
    motion, piezo firing, potentiostat measurement, temperature or humidity setpoint changes. This
    system controls physical instruments in the Osuji Lab. A stage move into an occupied well, or a
@@ -248,32 +261,45 @@ dispenser head wherever it was. That is a hardware-safety event, not an inconven
 
 ### 6. Shared-tree Ownership
 
-Three sessions share one working tree and one git index, so `git add` on a file stages whatever
-else is in it — including another session's uncommitted work. Ownership is therefore **declared,
-not inferred**.
+**One session works this tree: `afl-session`** (operator decision, 2026-11-17; `parallel-session`
+and `eis-acq-session` are retired). The working tree and the git index are still shared — among the
+orchestrator's own parallel subagents, and with the operator, who edits and commits by hand — so
+`git add` on a file still stages whatever else is in it. Ownership therefore stays **declared, not
+inferred**; what changed is who can hold a claim and where a question goes.
 
-`docs/SubAgent docs/OWNERSHIP.toml` is the declaration: path globs to sessions, appended to rather
-than edited, sitting beside `SESSION_MAIL.md` because it is coordination state that changes hourly.
-`tools/whose.py` is the lookup.
+| File (all under `docs/SubAgent docs/`, except the tool) | Role |
+|---|---|
+| `OWNERSHIP.toml` | The declaration: path globs to claims, appended to rather than edited |
+| `tools/whose.py` | The lookup |
+| `LEDGER.md` | The running record: one dated section per wave of work, and an "Open now" section kept current |
+| `SESSION_MAIL.md` | Frozen at `[a426]`, kept as the full history. Nothing is posted to it and no reply is awaited from it |
 
 | Rule | Practice |
 |---|---|
 | Declare before you edit | Append a claim naming the paths, before the first edit, not after the diff exists |
-| Look up before you stage | `python tools/whose.py --staged --me <session>`; a non-zero exit means a foreign file is staged |
+| Look up before you stage | `python tools/whose.py --staged --me afl-session`; a non-zero exit means a staged file is not under an open `afl-session` claim |
 | Never `-A`, never `-a` | Stage by explicit file list, always |
-| Unclaimed is not free | It means nobody has said. Ask on the mail thread, or claim it and say so |
-| A double claim is a finding | Two sessions on one path is a coordination fact to surface, never something to resolve by picking one |
+| The operator commits | The orchestrator hands over the staged list and a suggested message; no agent runs `git commit` or `git push` |
+| Unclaimed is not free | It means nobody has said. Claim it and say so. Edits in it that this session did not make are the operator's: ask the operator |
+| A double claim is a finding | Two open claims on one path — two subagent lanes, or a stale claim — go to the operator, never resolved by picking one |
+| One lane, one claim | Parallel subagents each work under their own claim; file-disjoint lanes are what makes them parallel (§4) |
 
 - **The lookup runs before every commit, not when something feels risky.** Inference by diff-marker
   worked every time it was tried and was a guess every time; the point of declaring is that the
   answer stops depending on whether the orchestrator happened to be careful that hour.
 - **The map is only as good as its upkeep.** A claim made and never released is what turns the map
-  into folklore, so release when a task lands — releasing keeps the record, it does not erase it.
+  into folklore, so release when the operator's commit lands, naming its hash — releasing keeps the
+  record, it does not erase it. The retired sessions' open claims were bulk-released on 2026-11-17;
+  a release of that kind says the claim is void, not that its work landed.
 - **`whose.py` fails loudly on a missing or malformed map.** A silent empty map would answer
   "nothing is foreign" to every question, which is the failure shape `SUBAGENT_RULES.md` §3
   describes: the wrong answer wearing the safe answer's clothes.
-- **`whose.py`, its tests and its map are machine-local and not tracked.** A fresh clone will not
-  have them; they live beside the sessions they describe, not in the repository.
+- **`whose.py`, its tests, its map, the ledger and the frozen mail are machine-local and not
+  tracked.** A fresh clone will not have them; they live beside the work they describe, not in the
+  repository.
+- **A second session is an operator decision, not a default.** If one is ever started, this section
+  reverts to cross-session rules first: the new session reads the ledger before adopting an
+  identity, and claims before it edits.
 - **Prefer a new file to a contested edit.** A new module importing an in-flight file costs that
   file zero edits and is separately reviewable — the pattern that let `rig_session.py`,
   `campaign_discovery.py` and `rig_claim.py` land while their neighbours were held by others.

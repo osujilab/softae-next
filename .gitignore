@@ -77,3 +77,4 @@ docs/*
 # the repository. Anchored to the repo root so they match nothing else.
 /tools/whose.py
 /tests/test_whose.py
+CLAUDE.md
