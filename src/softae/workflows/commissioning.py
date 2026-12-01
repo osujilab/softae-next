@@ -431,6 +431,12 @@ def derive_calibration(
             logger.info("commissioning_open_constants", channel=int(ch),
                         C_stray_pF=C * 1e12 if C == C else None,
                         exponent=G.exponent, summary=G.describe())
+        else:
+            # Rows arrive oldest first and the newest verdict wins, so its constants
+            # must win with it: an older usable open's numbers left beside a newer
+            # `open_usable = False` would describe a trace this pass just disowned.
+            C_stray.pop(int(ch), None)
+            G_fixture.pop(int(ch), None)
 
         logger.info("commissioning_open", channel=int(ch), usable=usable,
                     over_range_frac=over, im_flip_frac=flips)

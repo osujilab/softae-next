@@ -516,7 +516,6 @@ def derive_reference_r(
     Z: np.ndarray,
     *,
     nominal_ohm: float,
-    per_decade: bool = True,
     slope_tol: float = PHASE_TABLE_SLOPE_TOL,
 ) -> ReferenceRResult:
     """A reference resistor's measured value, and the phase bound it supports.
@@ -556,12 +555,17 @@ def derive_reference_r(
     half of the ladder the historical 0.149° figure lives on.
 
     The **median** is taken for the reason :func:`derive_phase_table` argues at length:
-    the minimum across a sweep is the single luckiest point, not a bound. Per-decade
-    binning comes along for the same reason it exists there, though on this fixture it
-    is a no-op — what survives gating spans a small fraction of a decade, so one part
-    contributes one ``(|Z|, ε)`` point rather than a table. Where a part *did* span two
-    decades the bins are collapsed by a median of the per-decade medians, which is an
-    identity in the single-bin case this hardware actually produces.
+    the minimum across a sweep is the single luckiest point, not a bound. It is taken
+    over **every gated point**, and the anchor is the median ``|Z|`` over the same
+    points, so one part contributes one ``(|Z|, ε)`` row.
+
+    **Not binned by decade**, unlike the capacitive branch. A capacitor sweeps ``|Z|``
+    across decades by its physics, so its bins are real; a flat resistor's gated points
+    span a small fraction of a decade, and which ``floor(log10|Z|)`` bin they land in is
+    an accident of where the part sits against a power of ten. Every decade-value part
+    (1 k, 100 k, 10 M) straddles a boundary, and a median of bin medians then averaged
+    the bulk with whatever few points fell across it, regardless of counts: on the
+    stored 10 MΩ reference, 20 points at 3.53° and one at 8.71° reduced to 6.12°.
 
     *R_ohm* and *error_pct* are unchanged and deliberately ungated: the magnitude
     accuracy is a separate concern with its own consumer (``fixture.validate_load``).
@@ -589,14 +593,5 @@ def derive_reference_r(
     if n_kept < n_total:
         logger.info("eis_reference_r_gated", kept=n_kept, total=n_total)
 
-    mag, eps = mag[ok], eps[ok]
-    if per_decade:
-        decade = np.floor(np.log10(mag)).astype(int)
-        bins = sorted(set(decade.tolist()))
-        z_bins = [float(np.median(mag[decade == d])) for d in bins]
-        e_bins = [float(np.median(eps[decade == d])) for d in bins]
-    else:
-        z_bins, e_bins = [float(np.median(mag))], [float(np.median(eps))]
-
-    return ReferenceRResult(R, err, float(np.median(e_bins)),
-                            float(np.median(z_bins)), n_kept, n_total)
+    return ReferenceRResult(R, err, float(np.median(eps[ok])),
+                            float(np.median(mag[ok])), n_kept, n_total)

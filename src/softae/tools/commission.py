@@ -977,10 +977,15 @@ def _cmd_import(args) -> int:
         # a workflow — so it needs its own finalizer rather than sharing one.
         finalize = run_finalizer(store, run_id)
         try:
-            dest = (Path(store.project_dir) / "eis"
-                    / f"import_{args.role}_ch{channel}.csv")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            eis.save(dest)
+            # The row must name the store's own copy, not the source: `load` points
+            # `raw_file_path` at the source, and a relative or outside source either
+            # does not resolve from the project (derive drops the row) or resolves to
+            # a file that can move or change. Named by run id, so a second import of
+            # the same role and channel does not overwrite the first one's copy.
+            dest = Path(store.project_dir) / "eis" / f"{run_id}_ch{channel}.csv"
+            if src.resolve() != dest.resolve():
+                eis.save(dest)
+            eis.raw_file_path = str(dest)
 
             mid = store.record_measurement(
                 run_id, eis, role=args.role, fixture_id=args.fixture,
@@ -988,9 +993,12 @@ def _cmd_import(args) -> int:
                 re_connection=args.re_connection,
             )
             finalize("done")
+            stored = store._conn.execute(
+                "SELECT eis_file_path FROM measurements WHERE measurement_id = ?",
+                (mid,)).fetchone()[0]
             print(f"Imported {src.name} as {args.role} on ch{channel} "
                   f"({args.electrode_mode}-electrode), measurement #{mid}")
-            print(f"  stored: {dest}")
+            print(f"  stored: {stored}")
             print(f"  then:  softae-commission derive --fixture {args.fixture}")
         finally:
             # Idempotent; a no-op once "done" is recorded. A failed `eis.save` or

@@ -1182,6 +1182,8 @@ softae-commission import blank_short --file ch1_short.csv \
     --electrode-mode two --re-connection tied_to_ce --channel 1 --fixture mux16
 ```
 
+`import` saves its own copy of the file under the project's `eis/` folder, named by the run id, and the row records that copy, so moving or deleting the source afterwards loses nothing and a second import of the same role and channel does not overwrite the first.
+
 **`--nominal`** is always in **base SI units** with no suffix: `470e-12` for 470 pF, `1e-9` for
 1 nF, `1e6` for 1 MΩ. Supply it for any marked part; it is recorded with the measurement and is not
 recoverable later. `derive` reports the measured-to-marked ratio, so a mis-keyed exponent is
