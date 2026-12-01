@@ -438,8 +438,14 @@ def _cmd_run(args) -> int:
 # ── derive ───────────────────────────────────────────────────────────────────
 
 #: The rows ``derive`` considers for a fixture. One fragment, so the load and the
-#: skipped-as-invalid report cannot select different populations.
-_FIXTURE_ROWS = "role != 'sample' AND (fixture_id = ? OR fixture_id IS NULL)"
+#: skipped-as-invalid report cannot select different populations. Roles are named from
+#: ``COMMISSIONING_ROLES``, not as "everything except sample": that subtraction
+#: admitted ``drift_repeat`` and ``reference_r_misplaced_lead``. Inlined rather than
+#: bound because they are module constants, so every call site keeps its one parameter.
+_FIXTURE_ROWS = (
+    f"role IN ({', '.join(repr(r) for r in COMMISSIONING_ROLES)}) "
+    "AND (fixture_id = ? OR fixture_id IS NULL)"
+)
 
 
 def _invalid_rows(store: Any, fixture_id: str) -> dict[str, list[int]]:

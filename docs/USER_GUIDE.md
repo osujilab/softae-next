@@ -1122,7 +1122,7 @@ softae-commission history --fixture mux16
 ```
 
 `run` acquires and tags; `derive` reads the tagged spectra back from the database. Each `derive`
-produces the best calibration the artifacts so far support.
+produces the best calibration the artifacts so far support. `derive` (and `status`'s invalid-row list) reads only the five commissioning roles in the Artifact table below; `drift_repeat` and quarantined `reference_r_misplaced_lead` rows are never read, listed or declared.
 
 | Subcommand | Flags |
 |---|---|

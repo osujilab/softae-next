@@ -217,8 +217,8 @@ class TestDeriveSkipsInvalid:
 
     def test_derive_every_row_invalid_refused_and_still_names_them(
             self, tmp_path, saved, capsys):
-        # Shorts only: `rows` also holds a drift_repeat, which derive's role filter
-        # (`role != 'sample'`) reads as an artifact -- a pre-existing quirk, not this.
+        # A shorts-only store, so the refusal is shown on a fixture whose every
+        # commissioning row is invalid and nothing else could be read in their place.
         project = tmp_path / "shorts_only"
         store = _Store(project)
         try:

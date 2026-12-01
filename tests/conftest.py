@@ -47,6 +47,28 @@ def rig_lock_scope(tmp_path_factory):
     mp.undo()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def suite_tempdir(tmp_path_factory):
+    """No test may write the operator's real ``%TEMP%/softae_ch{N}.mscr``.
+
+    Every sweep-script path in ``src/softae`` is built from
+    ``tempfile.gettempdir()`` at call time, and the instrument reads those same
+    files — so a suite run during a real read could swap the sweep under the
+    instrument. Overriding ``tempfile.tempdir`` for the session moves every writer
+    at once. ``mktemp`` resolves pytest's own base temp *before* the override, so
+    pytest's temp tree stays where it was. Subprocesses compute their own temp
+    folder from the environment and are not covered.
+    """
+    import tempfile
+
+    from _pytest.monkeypatch import MonkeyPatch
+
+    mp = MonkeyPatch()
+    mp.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("suite_tempdir")))
+    yield
+    mp.undo()
+
+
 @pytest.fixture(scope="session")
 def dead_owner_pid() -> int:
     """A PID whose process is genuinely gone, obtained without killing anything.
