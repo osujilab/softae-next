@@ -18,6 +18,28 @@ import pytest
 from softae.tools.commission import _open_store, _parse_channels, build_parser
 
 
+@pytest.fixture(autouse=True)
+def script_dir(monkeypatch, tmp_path) -> Path:
+    """Redirect the ``softae_ch{N}.mscr`` namespace away from the real ``%TEMP%``.
+
+    ``run`` now writes its own sweep scripts, and the real files are the ones the
+    operator's live GUI measures with. Both the writer (``mscr_path_for_channel``) and
+    the reader (``eis_measure_step``) resolve ``tempfile.gettempdir()`` at call time, so
+    one redirect moves both. Autouse because every ``_cmd_run`` test that reaches the
+    write would otherwise overwrite the operator's scripts.
+    """
+    import tempfile
+
+    from softae.core.eis_scripts import mscr_path_for_channel
+
+    redirected = tmp_path / "mscr"
+    redirected.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(redirected))
+    # The control: if the redirect did not take, stop before anything is written.
+    assert Path(mscr_path_for_channel(1)).parent == redirected
+    return redirected
+
+
 class _Args:
     """Just enough of an argparse namespace for the store opener."""
 
@@ -1036,3 +1058,150 @@ class TestPhaseReferencePlausibility:
         assert phase_reference_is_plausible([1.0, 2.0, 3.0, 60.0])[0]
         # ...and one lucky decade must not admit a part that is lossy everywhere.
         assert not phase_reference_is_plausible([0.5, 40.0, 42.0, 44.0])[0]
+
+
+# -- run writes its own sweep scripts ------------------------------------------
+
+def _run_args(project: Path, *extra: str):
+    return build_parser().parse_args(
+        ["run", "blank_short", "--yes", "--electrode-mode", "two",
+         "--project", str(project), *extra])
+
+
+def _scripts_in(script_dir: Path) -> set[str]:
+    return {p.name for p in script_dir.glob("softae_ch*.mscr")}
+
+
+def _run_rows(project: Path) -> list[tuple]:
+    """Every run row in *project*, or none if the store was never opened."""
+    from softae.core.data_store import DataStore
+
+    if not (project / "db").exists():
+        return []
+    with DataStore(project) as ds:
+        return list(ds._conn.execute("SELECT run_id, eis_preset FROM experiments"))
+
+
+class TestRunWritesItsOwnScripts:
+    """Nothing on the ``run`` path wrote the ``.mscr`` its steps point at.
+
+    With no script the sweep failed with ``[Errno 2]`` (ch3, 2026-11-30); with one, it
+    measured whatever sweep an unrelated earlier GUI run had left -- the store holds
+    commissioning rows at 25, 27, 35, 45 and 53 points for exactly that reason.
+    """
+
+    def test_run_mock_no_prior_script_writes_requested_channels_and_succeeds(
+            self, tmp_path, script_dir):
+        """End to end on the mock rig: the real executor, the real store.
+
+        The mock pico reads the script's grid, so the stored spectrum's point count
+        shows which sweep was measured -- the fallback grid is 41 points.
+        """
+        from softae.analysis.eis_data import EISResult
+        from softae.core.data_store import DataStore
+        from softae.core.eis_scripts import EISParams
+        from softae.tools.commission import EXIT_OK, _cmd_run
+
+        project = tmp_path / "proj"
+        assert _scripts_in(script_dir) == set()
+
+        assert _cmd_run(_run_args(project, "--channels", "2,5", "--mock")) == EXIT_OK
+
+        assert _scripts_in(script_dir) == {"softae_ch2.mscr", "softae_ch5.mscr"}
+        with DataStore(project) as ds:
+            rows = list(ds._conn.execute(
+                "SELECT channel, eis_file_path FROM measurements "
+                "WHERE role = 'blank_short' ORDER BY channel"))
+        assert [ch for ch, _ in rows] == [2, 5]
+        expected = EISParams.from_preset("Extended").npts
+        for _ch, rel_path in rows:
+            assert len(EISResult.load(project / rel_path).frequency) == expected
+
+    def test_run_stale_script_with_another_sweep_is_overwritten(
+            self, monkeypatch, tmp_path, script_dir):
+        from softae.core.eis_scripts import build_eis_scripts, mscr_path_for_channel
+        from softae.drivers.mock_espico import parse_mscr_grid
+        from softae.tools.commission import EXIT_OK, _cmd_run
+
+        stale, extended = _preset("Quick"), _preset("Extended")
+        assert stale.npts != extended.npts       # else "overwritten" is unobservable
+        build_eis_scripts([1], stale)
+        assert parse_mscr_grid(mscr_path_for_channel(1))[0][2] == stale.npts
+
+        _arrange_run(monkeypatch)
+        assert _cmd_run(_run_args(tmp_path / "proj", "--channels", "1")) == EXIT_OK
+
+        assert parse_mscr_grid(mscr_path_for_channel(1)) == (
+            (float(extended.f_hi), extended.f_lo_mHz / 1000.0, extended.npts),)
+
+    def test_run_unknown_preset_refused_without_run_row_or_script(
+            self, monkeypatch, tmp_path, script_dir, capsys):
+        from softae.tools.commission import EXIT_FAILED, _cmd_run
+
+        _arrange_run(monkeypatch)
+        project = tmp_path / "proj"
+        args = _run_args(project, "--channels", "1", "--preset", "NoSuchSweep")
+
+        assert _cmd_run(args) == EXIT_FAILED
+
+        err = capsys.readouterr().err
+        assert "NoSuchSweep" in err and "Extended" in err
+        assert _run_rows(project) == []
+        assert _scripts_in(script_dir) == set()
+
+    def test_run_preset_name_case_insensitive_resolves_to_canonical(
+            self, monkeypatch, tmp_path):
+        from softae.tools.commission import EXIT_OK, _cmd_run
+
+        _arrange_run(monkeypatch)
+        project = tmp_path / "proj"
+        assert _cmd_run(_run_args(project, "--channels", "1", "--preset", "quick")) \
+            == EXIT_OK
+        assert [preset for _run, preset in _run_rows(project)] == ["Quick"]
+
+    def test_run_default_preset_extended_printed_and_recorded_matches_script(
+            self, monkeypatch, tmp_path, script_dir, capsys):
+        from softae.core.eis_scripts import mscr_path_for_channel
+        from softae.drivers.mock_espico import parse_mscr_grid
+        from softae.tools.commission import EXIT_OK, _cmd_run, _describe_sweep
+
+        args = _run_args(tmp_path / "proj", "--channels", "3")
+        assert args.preset == "Extended"
+
+        _arrange_run(monkeypatch)
+        assert _cmd_run(args) == EXIT_OK
+
+        extended = _preset("Extended")
+        assert _describe_sweep("Extended", extended) in capsys.readouterr().out
+        assert parse_mscr_grid(mscr_path_for_channel(3)) == (
+            (float(extended.f_hi), extended.f_lo_mHz / 1000.0, extended.npts),)
+        assert [preset for _run, preset in _run_rows(tmp_path / "proj")] == ["Extended"]
+
+    def test_run_script_build_fails_for_one_channel_refused_before_run_row(
+            self, monkeypatch, tmp_path, script_dir, capsys):
+        """``build_eis_scripts`` is best-effort: it logs a failed channel and moves on."""
+        import softae.drivers.mscr_library as lib
+        from softae.tools.commission import EXIT_FAILED, _cmd_run
+
+        real_build = lib.eis_run_mscrbuild
+
+        def _fails_on_ch2(path, *, mux_ch, **kw):
+            if mux_ch == 2:
+                raise OSError("disk full")
+            return real_build(path, mux_ch=mux_ch, **kw)
+
+        monkeypatch.setattr(lib, "eis_run_mscrbuild", _fails_on_ch2)
+        _arrange_run(monkeypatch)
+        project = tmp_path / "proj"
+
+        assert _cmd_run(_run_args(project, "--channels", "1-3")) == EXIT_FAILED
+
+        assert "ch2" in capsys.readouterr().err
+        assert _scripts_in(script_dir) == {"softae_ch1.mscr", "softae_ch3.mscr"}
+        assert _run_rows(project) == []
+
+
+def _preset(name: str):
+    from softae.core.eis_scripts import EISParams
+
+    return EISParams.from_preset(name)

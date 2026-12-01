@@ -191,6 +191,9 @@ async def test_golden_eis_routing_rows_and_files(connected_manager, data_store):
             "well_verdict": None,
             "rate_per_hour": None,
             "upper_bound_per_hour": None,
+            # Set only by `softae-commission invalidate`; the router never marks a
+            # read unusable, so a freshly routed row is NULL — usable.
+            "invalid_reason": None,
             "workflow_name": "golden_eis_route",
             "pcb_name": None,
         },
@@ -227,6 +230,7 @@ async def test_golden_eis_routing_rows_and_files(connected_manager, data_store):
             "well_verdict": None,
             "rate_per_hour": None,
             "upper_bound_per_hour": None,
+            "invalid_reason": None,
             "workflow_name": "golden_eis_route",
             "pcb_name": None,
         },

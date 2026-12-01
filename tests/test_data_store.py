@@ -3799,3 +3799,110 @@ class TestCellCapacitance:
         assert not any("cell_capacitance" in note or "c_cell" in note
                        for _, _, note in SCHEMA_EPOCHS)
         assert store.current_schema_version() == max(v for v, _, _ in SCHEMA_EPOCHS)
+
+
+# ---------------------------------------------------------------------------
+# `measurements.invalid_reason` — a commissioning read marked unusable
+# ---------------------------------------------------------------------------
+
+def _invalid_reason_column(store: DataStore) -> tuple | None:
+    return next((r for r in store._conn.execute(
+        "PRAGMA table_info(measurements)").fetchall() if r[1] == "invalid_reason"),
+        None)
+
+
+class TestMeasurementInvalidReason:
+    """One nullable column: NULL means usable; nothing else about the row moves."""
+
+    _LEGACY_INSERT = ("INSERT INTO measurements (run_id, channel, timestamp, npts) "
+                      "VALUES ('old_run', 3, '2026-01-01T00:00:00Z', 25)")
+
+    def test_migration_legacy_measurements_gains_column_row_reads_null(
+            self, tmp_path: Path) -> None:
+        project = tmp_path / "legacy_invalid"
+        _build_legacy_conditions_db(project, _LEGACY_MEASUREMENTS_DDL,
+                                    self._LEGACY_INSERT)
+        with DataStore(project) as store:
+            assert _invalid_reason_column(store) is not None
+            row = store._conn.execute(
+                "SELECT channel, npts, invalid_reason FROM measurements").fetchall()
+        assert [tuple(r) for r in row] == [(3, 25, None)]
+
+    def test_migration_reopen_is_noop(self, tmp_path: Path) -> None:
+        project = tmp_path / "legacy_invalid_reopen"
+        _build_legacy_conditions_db(project, _LEGACY_MEASUREMENTS_DDL,
+                                    self._LEGACY_INSERT)
+        with DataStore(project) as store:
+            first = store._conn.execute("PRAGMA table_info(measurements)").fetchall()
+        with DataStore(project) as store:
+            again = store._conn.execute("PRAGMA table_info(measurements)").fetchall()
+            assert store.measurement_invalid_reason(1) is None
+        assert [tuple(r) for r in again] == [tuple(r) for r in first]
+
+    def test_migration_column_nullable_text_without_default(self, store) -> None:
+        _, _, declared, notnull, default, _ = _invalid_reason_column(store)
+        assert (declared.upper(), notnull, default) == ("TEXT", 0, None)
+
+    def test_migration_adds_no_schema_epoch_row(self) -> None:
+        from softae.core.data_store import SCHEMA_EPOCHS
+
+        assert not any("invalid_reason" in note for _, _, note in SCHEMA_EPOCHS)
+
+    def test_set_measurement_invalid_valid_row_returns_none_and_marks(
+            self, store_with_run) -> None:
+        store, run_id = store_with_run
+        mid = store.record_measurement(run_id, _make_eis_result(channel=3))
+        assert store.set_measurement_invalid(mid, "jumper not seated") is None
+        assert store.measurement_invalid_reason(mid) == "jumper not seated"
+
+    def test_set_measurement_invalid_already_invalid_returns_replaced_reason(
+            self, store_with_run) -> None:
+        store, run_id = store_with_run
+        mid = store.record_measurement(run_id, _make_eis_result())
+        store.set_measurement_invalid(mid, "first")
+        assert store.set_measurement_invalid(mid, "second") == "first"
+        assert store.measurement_invalid_reason(mid) == "second"
+
+    def test_clear_measurement_invalid_returns_cleared_reason_row_valid(
+            self, store_with_run) -> None:
+        store, run_id = store_with_run
+        mid = store.record_measurement(run_id, _make_eis_result())
+        store.set_measurement_invalid(mid, "open circuit")
+        assert store.clear_measurement_invalid(mid) == "open circuit"
+        assert store.measurement_invalid_reason(mid) is None
+
+    @pytest.mark.parametrize("reason", ["", "   ", None])
+    def test_set_measurement_invalid_blank_reason_refused_row_unchanged(
+            self, store_with_run, reason) -> None:
+        store, run_id = store_with_run
+        mid = store.record_measurement(run_id, _make_eis_result())
+        with pytest.raises(ValueError):
+            store.set_measurement_invalid(mid, reason)
+        assert store.measurement_invalid_reason(mid) is None
+
+    @pytest.mark.parametrize("call", ["set", "clear", "read"])
+    def test_invalid_api_unknown_id_refused(self, store, call) -> None:
+        method = {"set": lambda: store.set_measurement_invalid(999, "x"),
+                  "clear": lambda: store.clear_measurement_invalid(999),
+                  "read": lambda: store.measurement_invalid_reason(999)}[call]
+        with pytest.raises(ValueError, match="999"):
+            method()
+
+    def test_set_measurement_invalid_leaves_every_other_column_unchanged(
+            self, store_with_run) -> None:
+        store, run_id = store_with_run
+        mid = store.record_measurement(
+            run_id, _make_eis_result(channel=17), role="blank_short",
+            fixture_id="mux16", electrode_mode="two")
+
+        def _row() -> dict:
+            return dict(store._conn.execute(
+                "SELECT * FROM measurements WHERE measurement_id = ?",
+                (mid,)).fetchone())
+
+        before = _row()
+        store.set_measurement_invalid(mid, "open, not a short")
+        after = _row()
+        assert after.pop("invalid_reason") == "open, not a short"
+        before.pop("invalid_reason")
+        assert after == before

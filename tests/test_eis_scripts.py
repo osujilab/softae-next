@@ -8,6 +8,8 @@ whatever some earlier HT or manual session left behind, while recording
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from softae.core.eis_scripts import (
@@ -16,6 +18,24 @@ from softae.core.eis_scripts import (
     build_eis_scripts,
     mscr_path_for_channel,
 )
+
+
+@pytest.fixture(autouse=True)
+def script_dir(monkeypatch, tmp_path) -> Path:
+    """Keep every ``softae_ch{N}.mscr`` this file writes out of the real ``%TEMP%``.
+
+    Those are the files a live GUI or campaign measures with, and three tests here
+    write real builds into them. ``mscr_path_for_channel`` resolves
+    ``tempfile.gettempdir()`` at call time, so one redirect moves every writer.
+    """
+    import tempfile
+
+    redirected = tmp_path / "mscr"
+    redirected.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(redirected))
+    # The control: if the redirect did not take, stop before anything is written.
+    assert Path(mscr_path_for_channel(1)).parent == redirected
+    return redirected
 
 
 class TestResolution:
@@ -100,15 +120,18 @@ class TestResolution:
 
 
 class TestScriptBuilding:
-    def test_writes_one_script_per_channel(self, tmp_path, monkeypatch):
+    def test_writes_one_script_per_channel(self, script_dir):
         written = build_eis_scripts([1, 2, 3], EISParams())
         assert len(written) == 3
         for ch in (1, 2, 3):
             assert mscr_path_for_channel(ch) in written
+        assert {p.name for p in script_dir.glob("*.mscr")} == {
+            "softae_ch1.mscr", "softae_ch2.mscr", "softae_ch3.mscr"}
 
-    def test_overwrites_a_stale_script(self):
+    def test_overwrites_a_stale_script(self, script_dir):
         """The whole point: last session's parameters must not survive."""
         path = mscr_path_for_channel(7)
+        assert Path(path).parent == script_dir
         with open(path, "w") as fh:
             fh.write("STALE CONTENT FROM A PREVIOUS SESSION")
 
@@ -117,7 +140,7 @@ class TestScriptBuilding:
         with open(path) as fh:
             assert "STALE" not in fh.read()
 
-    def test_a_failing_channel_does_not_abort_the_rest(self, monkeypatch):
+    def test_a_failing_channel_does_not_abort_the_rest(self, monkeypatch, script_dir):
         """Better to lose one channel's script than the whole campaign start."""
         import softae.drivers.mscr_library as lib
 
@@ -131,6 +154,7 @@ class TestScriptBuilding:
         monkeypatch.setattr(lib, "eis_run_mscrbuild", flaky)
         written = build_eis_scripts([1, 2, 3], EISParams())
         assert len(written) == 2
+        assert all(Path(p).parent == script_dir for p in written)
 
     def test_params_reach_the_builder(self, monkeypatch):
         import softae.drivers.mscr_library as lib

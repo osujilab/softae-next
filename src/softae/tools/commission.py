@@ -5,12 +5,13 @@ A CLI rather than a GUI tab, for the same reason ``softae-campaign`` is one: thi
 swapping physical parts between sweeps. A terminal that prints what to install next and
 waits for Enter fits that better than a tab they have to walk back to.
 
-The four subcommands map onto the four things an operator actually does::
+The subcommands map onto the things an operator actually does::
 
     softae-commission status                     # what is calibrated, what is missing
     softae-commission run blank_short --channels 1-8
     softae-commission derive --fixture mux16     # spectra -> CalibrationSet -> TOML
     softae-commission history --fixture mux16    # successive sets = drift
+    softae-commission invalidate --ids 4583 --reason "jumper not seated"
 
 ``run`` acquires and tags; ``derive`` reads the tagged spectra back and writes the
 canonical ``calibration/eis/<fixture_id>.toml``. They are separate because acquisition
@@ -38,6 +39,7 @@ import structlog
 from softae.analysis.eis.calibration import (
     ARTIFACT_NOMINAL_UNITS,
     COMMISSIONING_ROLES,
+    DRIFT_REPEAT_ROLE,
     describe_or_absent,
     hardware_hash,
     load_calibration,
@@ -130,6 +132,8 @@ def _cmd_status(args) -> int:
             print("    Its constants are NOT being applied. Re-run commissioning.")
             print()
 
+    _print_status_invalid(args)
+
     nxt = next_artifact(cal)
     if nxt is None:
         print("Nothing left to run — every commissioning artifact is present.")
@@ -142,7 +146,68 @@ def _cmd_status(args) -> int:
     return EXIT_OK
 
 
+def _print_status_invalid(args) -> None:
+    """The rows ``derive`` will skip for this fixture, so a mark is never invisible."""
+    store, _project = _open_store(args)
+    try:
+        skipped = _invalid_rows(store, args.fixture)
+    finally:
+        store.close()
+    if not skipped:
+        print(f"Marked invalid: none for '{args.fixture}'.")
+    else:
+        print(f"Marked invalid for '{args.fixture}' (derive skips these):")
+        _print_invalid_lines(skipped)
+    print()
+
+
 # ── run ──────────────────────────────────────────────────────────────────────
+
+#: The sweep of the 2026-09-17 opens and of five of the six valid reference resistors.
+DEFAULT_PRESET = "Extended"
+
+
+def _resolve_preset(name: str) -> tuple[str, Any] | None:
+    """``(canonical name, EISParams)`` for a configured preset, or ``None``.
+
+    Looked up here rather than left to ``EISParams.from_preset``, which answers an
+    unknown name with the dataclass defaults -- a sweep no real preset describes, and
+    one a calibration would then be derived from.
+    """
+    from softae.config.loader import eis_presets
+    from softae.core.eis_scripts import EISParams
+
+    presets = eis_presets()
+    canonical = name if name in presets else next(
+        (key for key in presets if key.casefold() == name.casefold()), None)
+    if canonical is None:
+        print(f"Unknown --preset {name!r}. Configured presets: "
+              f"{', '.join(sorted(presets)) or '(none)'}.", file=sys.stderr)
+        return None
+    return canonical, EISParams.from_preset(canonical)
+
+
+def _describe_sweep(preset: str, params: Any) -> str:
+    return (f"{preset}: {params.f_hi:g} Hz to {params.f_lo_mHz / 1000:g} Hz, "
+            f"{params.npts} points, {params.mv_ac} mV ac, {params.mv_dc} mV dc")
+
+
+def _write_sweep_scripts(channels: list[int], params: Any) -> bool:
+    """Write every channel's ``.mscr``, overwriting; ``False`` if any is missing.
+
+    The steps read these files by path. Without this, a channel measured whatever an
+    earlier, unrelated run had left there -- or failed on a missing file.
+    """
+    from softae.core.eis_scripts import build_eis_scripts, mscr_path_for_channel
+
+    written = set(build_eis_scripts(channels, params))
+    missing = [ch for ch in channels if mscr_path_for_channel(ch) not in written]
+    if missing:
+        print(f"Could not write the sweep script for "
+              f"{', '.join(f'ch{ch}' for ch in missing)} — nothing measured.",
+              file=sys.stderr)
+    return not missing
+
 
 def _cmd_run(args) -> int:
     from softae.workflows.workflow_executor import WorkflowExecutor
@@ -162,9 +227,15 @@ def _cmd_run(args) -> int:
               file=sys.stderr)
         return EXIT_FAILED
 
+    resolved = _resolve_preset(args.preset)
+    if resolved is None:
+        return EXIT_FAILED
+    preset, sweep = resolved
+
     print(f"Commissioning: {args.role} on channel(s) "
           f"{', '.join(str(c) for c in channels)}")
     print(f"  fixture: {args.fixture}")
+    print(f"  sweep:   {_describe_sweep(preset, sweep)}")
     print(f"  INSTALL: {ARTIFACT_SETUP.get(args.role, '?')}")
 
     from softae.analysis.eis.calibration import TWO_TERMINAL_ROLES
@@ -264,6 +335,9 @@ def _cmd_run(args) -> int:
         args.electrode_mode = "two" if needs_two else "three"
     print(f"  electrode mode: {args.electrode_mode}-electrode")
 
+    if not _write_sweep_scripts(channels, sweep):
+        return EXIT_FAILED
+
     from softae.drivers.factory import create_manager
 
     # mock=False forces real drivers and *raises* if they are unavailable, rather
@@ -313,7 +387,9 @@ def _cmd_run(args) -> int:
         args.role, channels, fixture_id=args.fixture, nominal=args.nominal,
         electrode_mode=args.electrode_mode)
 
-    run_id = store.start_run(wf.name, mode="commissioning",
+    # The run-level preset is the campaign path's record of its sweep too; nothing on
+    # the executor path fills `measurements.eis_params_json`.
+    run_id = store.start_run(wf.name, mode="commissioning", eis_preset=preset,
                              annotation=f"{args.role} / {args.fixture}")
     finalize = run_finalizer(store, run_id)
 
@@ -361,6 +437,39 @@ def _cmd_run(args) -> int:
 
 # ── derive ───────────────────────────────────────────────────────────────────
 
+#: The rows ``derive`` considers for a fixture. One fragment, so the load and the
+#: skipped-as-invalid report cannot select different populations.
+_FIXTURE_ROWS = "role != 'sample' AND (fixture_id = ? OR fixture_id IS NULL)"
+
+
+def _invalid_rows(store: Any, fixture_id: str) -> dict[str, list[int]]:
+    """role → ids of this fixture's rows marked by ``invalidate``, oldest first."""
+    out: dict[str, list[int]] = {}
+    for mid, role in store._conn.execute(
+            f"SELECT measurement_id, role FROM measurements WHERE {_FIXTURE_ROWS} "
+            "AND invalid_reason IS NOT NULL ORDER BY measurement_id",
+            (fixture_id,)):
+        out.setdefault(str(role), []).append(int(mid))
+    return out
+
+
+def _print_invalid_lines(skipped: dict[str, list[int]]) -> None:
+    for role, ids in sorted(skipped.items()):
+        print(f"  {role}: {len(ids)} row(s) — "
+              f"{', '.join(f'#{mid}' for mid in ids)}")
+
+
+def _report_skipped_invalid(store: Any, fixture_id: str) -> None:
+    """Name every row the load below leaves out, so an exclusion is never silent."""
+    skipped = _invalid_rows(store, fixture_id)
+    if not skipped:
+        return
+    print("Skipped as invalid (softae-commission invalidate --undo to restore):")
+    _print_invalid_lines(skipped)
+    logger.warning("commissioning_invalid_rows_skipped", fixture=fixture_id,
+                   ids={role: ids for role, ids in sorted(skipped.items())})
+
+
 def _load_role_spectra(
     store: Any, fixture_id: str
 ) -> tuple[dict[str, list], dict[str, float], dict[str, str]]:
@@ -387,6 +496,9 @@ def _load_role_spectra(
     The role-level dicts are still returned, but their meaning has narrowed: *nominals*
     is now only the **fallback** for an acquisition that recorded none of its own, and
     *modes* is a display summary (``"mixed"`` where a role's rows disagree).
+
+    Rows marked by ``invalidate`` are left out entirely — their nominal does not
+    become a role fallback either. :func:`_report_skipped_invalid` names them.
     """
     import numpy as np
 
@@ -400,7 +512,7 @@ def _load_role_spectra(
         "SELECT measurement_id, channel, role, eis_file_path, nominal_value, "
         "electrode_mode "
         "FROM measurements "
-        "WHERE role != 'sample' AND (fixture_id = ? OR fixture_id IS NULL) "
+        f"WHERE {_FIXTURE_ROWS} AND invalid_reason IS NULL "
         "ORDER BY measurement_id",
         (fixture_id,),
     ).fetchall()
@@ -502,9 +614,12 @@ def _declare_electrode_mode(
                 print(f"  ! {role} is recorded as {'/'.join(explicit)}-electrode — not "
                       f"overridden. Re-import the file if that record is wrong.")
             continue
+        # `invalid_reason IS NULL`: the unscoped sweep must not assert a mode for rows
+        # derive no longer shows the operator.
         sql = ("UPDATE measurements SET electrode_mode = ? "
                "WHERE role = ? AND electrode_mode = 'unknown' "
-               "AND (fixture_id = ? OR fixture_id IS NULL)")
+               "AND (fixture_id = ? OR fixture_id IS NULL) "
+               "AND invalid_reason IS NULL")
         params: list[Any] = [mode, role, fixture_id]
         if scope is not None:
             ids = sorted(int(a.measurement_id) for a in unknown
@@ -623,6 +738,7 @@ def _cmd_derive(args) -> int:
 
     store, _project = _open_store(args)
     try:
+        _report_skipped_invalid(store, args.fixture)
         artifacts, nominals, modes = _load_role_spectra(store, args.fixture)
         if not artifacts:
             print(f"No commissioning spectra found for fixture '{args.fixture}'.",
@@ -723,6 +839,69 @@ def _cmd_history(args) -> int:
         store.close()
     return EXIT_OK
 
+
+# ── invalidate ───────────────────────────────────────────────────────────────
+
+#: Roles ``invalidate`` refuses: these rows are data, not commissioning artifacts.
+_DATA_ROLES = frozenset({"sample", DRIFT_REPEAT_ROLE})
+
+
+def _invalidation_targets(store: Any, ids: list[int]) -> tuple[list[dict], list[str]]:
+    """The rows *ids* name, and one refusal per id that may not be touched."""
+    rows: list[dict] = []
+    refusals: list[str] = []
+    for mid in ids:
+        row = store._conn.execute(
+            "SELECT measurement_id, role, channel, timestamp, invalid_reason "
+            "FROM measurements WHERE measurement_id = ?", (mid,)).fetchone()
+        if row is None:
+            refusals.append(f"#{mid}: no such measurement")
+        elif row["role"] in _DATA_ROLES:
+            refusals.append(f"#{mid}: role '{row['role']}' is data, not a "
+                            f"commissioning artifact")
+        else:
+            rows.append(dict(row))
+    return rows, refusals
+
+
+def _state(reason: str | None) -> str:
+    return "valid" if reason is None else f"invalid ({reason!r})"
+
+
+def _cmd_invalidate(args) -> int:
+    """Mark commissioning rows unusable (or restore them), all or nothing per call."""
+    try:
+        ids = _parse_channels(args.ids)
+    except ValueError:
+        ids = []
+    if not ids:
+        print(f"--ids {args.ids!r} names no measurement id.", file=sys.stderr)
+        return EXIT_FAILED
+    reason = None if args.undo else str(args.reason).strip()
+    if not args.undo and not reason:
+        print("--reason must say why the row is unusable.", file=sys.stderr)
+        return EXIT_FAILED
+
+    store, _project = _open_store(args)
+    try:
+        rows, refusals = _invalidation_targets(store, ids)
+        if refusals:
+            # Checked for every id before any write, so a refusal never leaves the
+            # call half-applied.
+            for line in refusals:
+                print(f"  ! {line}", file=sys.stderr)
+            print("Nothing was changed.", file=sys.stderr)
+            return EXIT_FAILED
+        for row in rows:
+            mid = row["measurement_id"]
+            old = (store.clear_measurement_invalid(mid) if args.undo
+                   else store.set_measurement_invalid(mid, reason))
+            print(f"  #{mid} {row['role']} ch{row['channel']} {row['timestamp']}: "
+                  f"{_state(old)} -> {_state(reason)}")
+    finally:
+        store.close()
+    print("derive skips invalid rows; status lists them.")
+    return EXIT_OK
 
 
 # ── import ───────────────────────────────────────────────────────────────────
@@ -847,6 +1026,8 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="what is calibrated and what to run next")
     st.add_argument("--fixture", default=default_fixture,
                      help=f"fixture id (default: {default_fixture})")
+    st.add_argument("--project",
+                    help="project directory (default: [data] project_dir)")
     st.set_defaults(func=_cmd_status)
 
     run = sub.add_parser("run", help="acquire one commissioning artifact")
@@ -867,6 +1048,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="skip the 'is the hardware in place?' prompt. Does NOT "
                           "answer the jumper question: --electrode-mode two must be "
                           "given explicitly with it.")
+    run.add_argument("--preset", default=DEFAULT_PRESET,
+                     help=f"[eis_presets] sweep to measure with (default: "
+                          f"{DEFAULT_PRESET}). Unknown names are refused.")
     run.add_argument("--mock", action="store_true")
     run.set_defaults(func=_cmd_run)
 
@@ -926,7 +1110,19 @@ def build_parser() -> argparse.ArgumentParser:
                       help="project directory (default: [data] project_dir)")
     hist.set_defaults(func=_cmd_history)
 
-    for parser in (st, run, imp, der, hist):
+    inv = sub.add_parser(
+        "invalidate", help="mark commissioning rows unusable, so derive skips them")
+    inv.add_argument("--ids", required=True, metavar="IDS",
+                     help='measurement ids, e.g. "4583,3487-3488"')
+    mark = inv.add_mutually_exclusive_group(required=True)
+    mark.add_argument("--reason", help="why the rows are unusable (recorded)")
+    mark.add_argument("--undo", action="store_true",
+                      help="clear the mark, making the rows usable again")
+    inv.add_argument("--project",
+                     help="project directory (default: [data] project_dir)")
+    inv.set_defaults(func=_cmd_invalidate)
+
+    for parser in (st, run, imp, der, hist, inv):
         add_verbosity_flag(parser)
     return p
 

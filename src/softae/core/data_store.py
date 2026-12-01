@@ -1231,6 +1231,8 @@ class DataStore:
         self._migrate_doe_observation_column()
         # Slice 2 (L3): the empty-electrode capacitance a regime-B arc is read against.
         self._migrate_cell_capacitance()
+        # A commissioning read recorded with the part out of circuit, marked unusable.
+        self._migrate_measurement_invalid_reason()
         # LAST, always: the ledger records the epochs every migration above has
         # just finished establishing, so it must not claim them before they hold.
         self._migrate_schema_version()
@@ -1683,6 +1685,48 @@ class DataStore:
         logger.debug("measurement_payload_recorded",
                      measurement_id=measurement_id, payload_path=rel,
                      payload_format=payload_format)
+
+    def measurement_invalid_reason(self, measurement_id: int) -> str | None:
+        """Why *measurement_id* is marked unusable, ``None`` if it is not.
+
+        Raises ``ValueError`` for an id with no row, so "not marked" is never the
+        answer to a mistyped id.
+        """
+        row = self._conn.execute(
+            "SELECT invalid_reason FROM measurements WHERE measurement_id = ?",
+            (int(measurement_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"No measurement with id {measurement_id}")
+        return row["invalid_reason"]
+
+    def set_measurement_invalid(self, measurement_id: int, reason: str) -> str | None:
+        """Mark a row unusable; returns the reason it replaced, ``None`` if it was valid.
+
+        Only ``invalid_reason`` changes. Role, nominal, files and fits stay, so the row
+        still says what was attempted and an undo restores it exactly.
+        """
+        text = str(reason or "").strip()
+        if not text:
+            raise ValueError("marking a measurement invalid needs a reason")
+        previous = self.measurement_invalid_reason(measurement_id)
+        self._write_invalid_reason(measurement_id, text)
+        return previous
+
+    def clear_measurement_invalid(self, measurement_id: int) -> str | None:
+        """Undo :meth:`set_measurement_invalid`; returns the reason that was cleared."""
+        previous = self.measurement_invalid_reason(measurement_id)
+        self._write_invalid_reason(measurement_id, None)
+        return previous
+
+    def _write_invalid_reason(self, measurement_id: int, reason: str | None) -> None:
+        self._conn.execute(
+            "UPDATE measurements SET invalid_reason = ? WHERE measurement_id = ?",
+            (reason, int(measurement_id)),
+        )
+        self._conn.commit()
+        logger.info("measurement_invalid_reason_set",
+                    measurement_id=int(measurement_id), reason=reason)
 
     # ── Conditions recording ────────────────────────────────────────────
 
@@ -4281,6 +4325,22 @@ class DataStore:
         if "observation_json" not in cols:
             self._conn.execute(
                 "ALTER TABLE doe_parameters ADD COLUMN observation_json TEXT")
+        self._conn.commit()
+
+    def _migrate_measurement_invalid_reason(self) -> None:
+        """``measurements.invalid_reason`` — why a row must not be used, NULL if usable.
+
+        Nullable, no default, no backfill and no new :data:`SCHEMA_EPOCHS` row, for
+        :meth:`_migrate_censored_observation_columns`' reason: a shape change, and no
+        stored number changes meaning. Additive only, so a process still running older
+        code keeps reading and writing the store — its INSERTs name their columns and
+        leave this one NULL. Written only by :meth:`set_measurement_invalid`.
+        """
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(measurements)").fetchall()}
+        if "invalid_reason" not in cols:
+            self._conn.execute(
+                "ALTER TABLE measurements ADD COLUMN invalid_reason TEXT")
         self._conn.commit()
 
     def _migrate_schema_version(self) -> None:

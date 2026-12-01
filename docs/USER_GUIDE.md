@@ -1127,14 +1127,21 @@ produces the best calibration the artifacts so far support.
 | Subcommand | Flags |
 |---|---|
 | `status` | `--fixture`, `--project` |
-| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--yes`/`-y`, `--mock` |
+| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
 | `import` | role positional, `--file` (req), `--electrode-mode` (req), `--channel`, `--nominal`, `--re-connection {unverified,tied_to_ce,bridged_by_sample,open_by_geometry,connected}`, `--fixture`, `--project` |
 | `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
 | `history` | `--fixture`, `--project` |
+| `invalidate` | `--ids "4583,3487-3488"` (req), `--reason TEXT` or `--undo` (one required), `--project` |
+
+`invalidate` marks commissioning rows that were recorded with the part not in circuit (a "short"
+that is really an open), so `derive` skips them and prints their ids; `status` lists them per role
+and `--undo` restores them. It changes nothing else about the row, refuses `sample` and
+`drift_repeat` ids, and writes nothing if any id in the call is refused.
 
 `--fixture` and `--project` must match across `run`, `import` and `derive`, or `derive` looks for
 spectra where none were written. On `run`, `--yes` skips the hardware-in-place prompt and `--mock`
-measures a simulated fixture.
+measures a simulated fixture. `run` writes its own sweep scripts from `--preset` for every requested
+channel (overwriting `%TEMP%\softae_ch{N}.mscr`), prints the sweep, and records the preset on the run.
 
 | Artifact | Install | Gives you |
 |---|---|---|
