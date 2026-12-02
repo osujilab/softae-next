@@ -205,16 +205,23 @@ class TestOpenBlank:
         assert usable and over == 0.0 and flips == 0.0
 
     def test_a_bare_board_open_goes_over_range_at_low_frequency(self):
-        # The §3.2 finding, reproduced from first principles rather than asserted: a
-        # true stray-capacitance open (5.85 pF) reaches 2e10 Ohm at 1.2 Hz, twenty
-        # times the instrument ceiling. An open blank is *unmeasurable* on a
-        # ceiling-limited instrument — which is why OSL corrupted every corrected
-        # spectrum and why series-only is the right default.
+        # The verdict judges only f >= 100 Hz, the band derive_open_constants reads the
+        # stray from, so a correct 9-26 pF open that rails below ~40-120 Hz is usable
+        # (tests/test_derive_open_band.py). What must still be refused is an open over
+        # range INSIDE that band: 0.5 pF crosses the 1.4456e8 Ohm ceiling at ~2.2 kHz,
+        # so ~40 % of the judged band is over range. Envelope and gates mirror
+        # softae_config.toml ([eis.instrument] z_max_ohm, [eis.gates] blank_over_frac
+        # = 0.35, blank_flip_frac = 0.30) and are passed so the test does not track it.
+        from softae.analysis.eis.envelope import InstrumentEnvelope
+        from softae.analysis.eis.settings import GateSettings
+
         f = _freqs()
-        Z = 1.0 / (1j * 2 * np.pi * f * 5.85e-12)
-        usable, over, _flips = derive_open(f, Z)
+        Z = 1.0 / (1j * 2 * np.pi * f * 0.5e-12)
+        usable, over, _flips = derive_open(
+            f, Z, envelope=InstrumentEnvelope(z_max_ohm=144560987.92693862),
+            gates=GateSettings(blank_over_frac=0.35, blank_flip_frac=0.30))
         assert not usable
-        assert over > 0.25, "most of the band sits above the magnitude ceiling"
+        assert over > 0.25, "much of the judged band sits above the magnitude ceiling"
 
     def test_an_over_range_noisy_open_is_not_usable(self):
         # Overhaul §3.2: 77% of points over range, high Im-sign-flip density. Feeding

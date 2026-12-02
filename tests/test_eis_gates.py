@@ -1502,9 +1502,10 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         env = self._committed_envelope()
 
         assert env.phase_rows, "the re-derived asset must carry per-row provenance"
-        # 4.3e4 Ω against the 1.0118e7 Ω single anchor is 2.37 decades out of band...
+        # 4.3e4 Ω against the single anchor — since the 2026-12-01 re-derive the 4.536°
+        # capacitor row 3492 at 3.0153e7 Ω — is 2.85 decades out of band...
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
-        # ...and squarely bracketed by the 9.92 kΩ and 100.1 kΩ resistor rows.
+        # ...and squarely bracketed by the 9.92 kΩ (3898) and 99.38 kΩ (4293) resistor rows.
         at = env.floor_at(FILM_Z_OHM)
         assert at.in_band is True
         assert at.rows_used == (3898, 4293)
@@ -1522,9 +1523,13 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         assert r.passed, "the resistor ladder brackets this film; the old anchor did not"
         assert r.metrics["phase_noise_valid"] == 1.0
         assert r.metrics["floor_rows_used"] == 2.0
-        # The anchor is the BRACKETING row (100.1 kΩ), not the characterisation point
-        # (10.1 MΩ) — two decades apart, and the message now names the right one.
-        assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(100088.6159931681)
+        # The anchor is the BRACKETING row — the 100 kΩ resistor 4293, 99.4 kΩ since the
+        # 2026-12-01 re-derive — not the characterisation point (the 30.2 MΩ headline
+        # row), 2.5 decades apart, and the message names the right one.
+        upper = next(row for row in env.phase_rows if row.source_measurement_id == 4293)
+        assert upper.load_kind == "resistive"
+        assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(upper.z_ohm)
+        assert r.metrics["floor_z_anchor_ohm"] != pytest.approx(env.phase_noise_at_ohm)
         assert "bracketed by 2 characterised rows" in r.detail
 
     def test_the_gate_and_the_reporting_decision_agree_on_that_film(self):
@@ -1567,4 +1572,9 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         # No row means a NaN anchor, and a NaN must never reach the operator's message:
         # the single characterisation point is the one impedance left worth naming.
         assert "nan" not in r.detail.lower()
-        assert "far from the 1.01e+07 Ω" in r.detail
+        # The characterisation point is the largest-ε row: since the 2026-12-01
+        # re-derive, reference capacitor 3492's 4.536° at 3.015e7 Ω (was the 10 MΩ
+        # resistor at 1.01e+07 Ω).
+        headline = max(env.phase_rows, key=lambda row: row.eps_deg)
+        assert f"{headline.z_ohm:.3g}" == "3.02e+07"
+        assert "far from the 3.02e+07 Ω" in r.detail

@@ -1151,6 +1151,8 @@ channel (overwriting `%TEMP%\softae_ch{N}.mscr`), prints the sweep, and records 
 | `reference_r` | Reference resistor, ≥1 per decade | True \|Z\| window for this fixture |
 | `blank_open` | Bare, uncast board | Whether OSL correction is legitimate at all |
 
+An open blank is judged only on its points at or above 100 Hz, the band its stray capacitance is read from, so a correct open that goes over range at the bottom of a long preset (Extended, Longest) is still usable, while one over range inside that band, or one with fewer than two points in it, is refused.
+
 `status` names the next artifact; `derive` reports which single artifact would unblock each
 remaining capability.
 

@@ -31,9 +31,12 @@ def _usable_open(channel: int) -> AcquiredSpectrum:
 
 
 def _unusable_open(channel: int) -> AcquiredSpectrum:
-    # A bare-board 5.85 pF open goes over range at low frequency: not usable.
+    # 0.5 pF crosses the configured 1.4456e8 Ohm ceiling at ~2.2 kHz, so ~40 % of the
+    # judged band (f >= 100 Hz) is over range: refused under both the configured
+    # blank_over_frac (0.35) and the code default (0.25). derive_calibration reads the
+    # configured envelope and gates, which this helper therefore relies on.
     f = _freqs()
-    return AcquiredSpectrum(channel, f, 1.0 / (1j * 2 * np.pi * f * 5.85e-12),
+    return AcquiredSpectrum(channel, f, 1.0 / (1j * 2 * np.pi * f * 0.5e-12),
                             electrode_mode="two")
 
 

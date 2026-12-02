@@ -13,15 +13,19 @@ auxiliary PCB with their own loss unknown at the 0.06° level, so they are a con
 *check* and never a floor.
 
 **The band is a bracketing, and the floor is the max of the bracketing pair.** No
-interpolant: the live 22-row table's own interpolant crosses 4.35° → 0.18° between
-adjacent rows, because those rows are different load classes.
+interpolant: the 22-row table's own interpolant crosses 4.35° → 0.18° between adjacent
+rows, because those rows are different load classes.
 
-**Permissive only.** The largest resistor ε is the 6.120° the single anchor already
-used, so no floor anywhere rises, and the band's upper edge is bit-identical to today's.
+**Permissive only.** On the 22-row table the largest resistor ε is the 6.120° the single
+anchor already used, so no floor anywhere rises, and the band's upper edge is
+bit-identical to the single anchor's.
 
-The tables below are the live ``calibration/eis/mux16.toml`` rows, carrying the per-row
-provenance since the 2026-09-20 re-derive (T11.41 §4) — recomputed read-only from the
-stored spectra, exact float match to the asset.
+``COMMITTED_ROWS`` below is the ``calibration/eis/mux16.toml`` table as committed by the
+2026-09-20 re-derive (T11.41 §4), kept as a **frozen fixture**: the rules above are pinned
+against it, not against whatever the asset says today. The asset itself was re-derived
+again on 2026-12-01 (25 rows: three more 100 kΩ resistor rows, the 10 MΩ row re-measured
+at 3.800°, headline now the 4.536° capacitive row); only
+``TestTheCommittedAssetOnceItIsReDerived`` reads the live file.
 """
 
 from __future__ import annotations
@@ -48,7 +52,8 @@ from softae.workflows.commissioning import PHASE_REFERENCE_MAX_EPS_DEG
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: The committed 22 rows, ``(z_ohm, eps_deg, load_kind, source_measurement_id)``.
+#: The 22 rows committed on 2026-09-20, ``(z_ohm, eps_deg, load_kind,
+#: source_measurement_id)`` — a frozen fixture, superseded in the live asset on 2026-12-01.
 #:
 #: Six resistive rows from ``reference_r`` ids 4291/4292/3898/4293/3896/3897 and sixteen
 #: capacitive rows from ``reference_cap`` ids 3491/3492/3493. Id 1933 — marked 100 pF,
@@ -79,10 +84,17 @@ COMMITTED_ROWS: tuple[tuple[float, float, str, int], ...] = (
     (144560987.92693862, 3.6307552193550388, "capacitive", 3493),
 )
 
-#: Where the films sit, and the floor the resistor ladder puts under them.
+#: Where the films sit, and the floor the resistor ladder of ``COMMITTED_ROWS`` puts
+#: under them: the 100 kΩ row 4293's 0.482°, the larger of the bracketing pair.
 FILM_Z_OHM = 4.3e4
 FILM_EPS_DEG = 0.4819655300565062
 FILM_TAND = 0.008412083794041224
+
+#: The bracketing resistor pair around ``FILM_Z_OHM`` in the 2026-12-01 asset:
+#: 3898 (9917.15 Ω, 0.2106°) below and 4293 (99382.8 Ω, re-derived to 0.5642°) above.
+ASSET_FILM_BRACKET_EPS_DEG = (0.21056721494726474, 0.5642237315310616)
+#: The 10 MΩ resistor row 3897 in the 2026-12-01 asset (was 6.120° at 1.0118e7 Ω).
+ASSET_10M_EPS_DEG = 3.7997622552210637
 
 CELL = CellConstant(L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015,
                     thickness_method="predicted")
@@ -295,7 +307,7 @@ class TestTheFloorBracketsWithinOneLoadClass:
         assert math.isnan(decision.headroom)
 
     def test_the_upper_decades_are_untouched_by_the_new_rule(self):
-        """Permissive only: at 10⁷ Ω the floor and the row are today's, exactly."""
+        """Permissive only: at 10⁷ Ω the floor and the row are the single anchor's, exactly."""
         at = _envelope().floor_at(1.0e7)
 
         assert at.z_anchor_ohm == pytest.approx(10117806.43984896, rel=1e-12)
@@ -403,7 +415,11 @@ class TestTheCapacitiveCheckFlagsWithoutDeciding:
 
 
 class TestTheCommittedAssetOnceItIsReDerived:
-    """Against ``calibration/eis/mux16.toml`` itself, since the 2026-09-20 re-derive."""
+    """Against ``calibration/eis/mux16.toml`` itself, as re-derived on 2026-12-01.
+
+    Expected values are recomputed here from the rows they come from, by the rule under
+    test, rather than copied from the floor the code returns.
+    """
 
     def _committed(self) -> CalibrationSet:
         cal = load_calibration("mux16", root=REPO_ROOT / "calibration" / "eis")
@@ -415,28 +431,49 @@ class TestTheCommittedAssetOnceItIsReDerived:
 
         at = env.floor_at(FILM_Z_OHM)
         assert at.in_band is True
-        assert env.tand_floor_at(FILM_Z_OHM) == pytest.approx(FILM_TAND, rel=1e-12)
-        # The same impedance under the single-anchor rule is 2.372 decades out of band.
+        assert at.rows_used == (3898, 4293)
+        # The max of the bracketing pair, 4293's 0.5642° — NOT the larger 0.677° of
+        # its 100 kOhm replicate 4593, which sits above 4293 and so does not bracket.
+        film_tand = math.tan(math.radians(max(ASSET_FILM_BRACKET_EPS_DEG)))
+        assert env.tand_floor_at(FILM_Z_OHM) == pytest.approx(film_tand, rel=1e-12)
+        # The same impedance under the single-anchor rule (now 3.015e7 Ohm, one valid
+        # decade) is 2.85 decades out of band.
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
-        # ... and the upper decades do not move: same number, same row, as today.
-        assert env.tand_floor_at(1.0e7) == pytest.approx(0.10722215041207023, rel=1e-12)
-        assert env.floor_at(1.0e7).rows_used[-1] == 3897
+        # ... and at 10^7 Ohm the floor is the 10 MOhm resistor row's own epsilon, alone:
+        # the top resistive row, extended one decade, never the capacitive headline.
+        assert env.tand_floor_at(1.0e7) == pytest.approx(
+            math.tan(math.radians(ASSET_10M_EPS_DEG)), rel=1e-12)
+        assert env.floor_at(1.0e7).rows_used == (3897,)
 
     def test_the_committed_rows_carry_the_provenance_the_derive_knew(self):
         rows = self._committed().phase_acc.rows()
 
-        assert len(rows) == 22
+        # 2026-12-01: the 22 rows of 2026-09-20 plus three 100 kOhm reference_r rows
+        # (4593, 4595, 4599), each contributing one resistive row.
+        assert len(rows) == 22 + 3
         resistive = {mid for _z, _e, kind, mid in rows if kind == "resistive"}
         capacitive = {mid for _z, _e, kind, mid in rows if kind == "capacitive"}
-        assert resistive <= {4291, 4292, 3898, 4293, 3896, 3897}
+        assert resistive <= {4291, 4292, 3898, 4293, 3896, 3897, 4593, 4595, 4599}
         assert capacitive <= {3491, 3492, 3493}
         # id 1933 measured 26.22 nF against a 100 pF marking at eps 29-59 deg;
         # `phase_reference_is_plausible` refused it, so it is in neither set.
         assert 1933 not in resistive | capacitive
 
     def test_the_committed_table_publishes_the_headline_rows_own_load_kind(self):
-        """The live asset mislabels the 6.120° anchor: it was a 10 MΩ resistor."""
-        env = self._committed().envelope()
+        """The headline is the largest-ε row, and its load kind is that row's own.
 
-        assert env.phase_noise_deg == pytest.approx(6.1200, rel=1e-4)
-        assert env.phase_noise_load == "resistive"
+        The table's scalar ``load`` is last-branch-wins and once called the 6.120° 10 MΩ
+        resistor anchor "capacitive". Since the 2026-12-01 re-derive the 10 MΩ row reads
+        3.800°, so the largest ε is the 4.536° row of reference capacitor 3492 at
+        3.015e7 Ω, and the headline must now say capacitive — the same property, with
+        the opposite answer, so a hardcoded "resistive" would now be the mislabel.
+        """
+        cal = self._committed()
+        env = cal.envelope()
+        z, eps, kind, _mid = max(cal.phase_acc.rows(), key=lambda r: r[1])
+
+        assert eps == pytest.approx(4.5356, rel=1e-4)
+        assert kind == "capacitive"
+        assert env.phase_noise_deg == eps
+        assert env.phase_noise_at_ohm == z
+        assert env.phase_noise_load == kind

@@ -324,10 +324,12 @@ class TestTheCommittedCalibrationAsset:
     reference resistor — a cleaner reference, since a resistor's true phase is exactly
     zero, and a *more* conservative floor. The 2026-09-17 bench pass (T11.39) widened
     the table to 22 rows and dropped ``z_min_ohm`` to a directly-measured 110 Ω-scale
-    reference resistor — the anchor (``argmax(ε)``, the 10 MΩ row) did not move, so
-    this class's own local constant tracks the window independently of the file-wide
-    ``Z_MIN``/``Z_MAX`` above, which several *other* tests in this module use as an
-    arbitrary synthetic gate-boundary value and must not move with the real asset.
+    reference resistor; this class's own local constant tracks the window independently
+    of the file-wide ``Z_MIN``/``Z_MAX`` above, which several *other* tests in this
+    module use as an arbitrary synthetic gate-boundary value and must not move with the
+    real asset. The 2026-12-01 re-derive (25 rows) re-measured the 10 MΩ resistor row at
+    3.7998° (9.754e6 Ω), so ``argmax(ε)`` moved back onto a ``reference_cap``: the
+    headline is now capacitor row 3492, 4.5356° at 3.0153e7 Ω.
     """
 
     #: The committed asset's own ``z_min_ohm`` as of the 2026-09-17 re-derivation
@@ -339,11 +341,22 @@ class TestTheCommittedCalibrationAsset:
         assert cal is not None, "the committed mux16 calibration must travel with the code"
         return cal
 
-    def test_the_committed_table_selects_the_ten_megohm_reference_resistor(self):
-        env = self._committed().envelope()
-        assert env.phase_noise_at_ohm == pytest.approx(1.01178e7, rel=1e-4)
-        assert env.phase_noise_deg == pytest.approx(6.1200, rel=1e-4)
-        assert env.phase_noise_load == "resistive"
+    def test_the_committed_table_selects_its_largest_epsilon_row_a_reference_capacitor(
+            self):
+        # Renamed 2026-12-01 from ``..._selects_the_ten_megohm_reference_resistor``: the
+        # re-derive took the 10 MOhm row from 6.120 deg to 3.800 deg, so argmax(eps) is
+        # now reference capacitor 3492's 4.536 deg row at 3.015e7 Ohm. The expected
+        # anchor is found from the rows by the rule, then pinned to that row.
+        cal = self._committed()
+        env = cal.envelope()
+        z, eps, kind, mid = max(cal.phase_acc.rows(), key=lambda r: r[1])
+
+        assert (mid, kind) == (3492, "capacitive")
+        assert z == pytest.approx(3.0153e7, rel=1e-4)
+        assert eps == pytest.approx(4.5356, rel=1e-4)
+        assert env.phase_noise_at_ohm == z
+        assert env.phase_noise_deg == eps
+        assert env.phase_noise_load == kind
 
     def test_the_committed_anchor_is_not_the_lowest_impedance_row(self):
         cal = self._committed()

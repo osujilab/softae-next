@@ -57,6 +57,11 @@ def derive_short(f: np.ndarray, Z: np.ndarray) -> tuple[float, float]:
     return R, L
 
 
+#: Low edge of the open blank's judged band, shared by :func:`derive_open` (the verdict)
+#: and :func:`derive_open_constants` (the stray it reads), so the two cannot drift apart.
+OPEN_VERDICT_BAND_LO_HZ = 1e2
+
+
 def derive_open(
     f: np.ndarray, Z: np.ndarray, *, envelope: Any = None, gates: Any = None
 ) -> tuple[bool, float, float]:
@@ -65,6 +70,14 @@ def derive_open(
     Two orthogonal signatures, per framework §3.9: how much of the band sits above
     the magnitude ceiling, and how often ``Im Z`` changes sign. A smooth physical
     blank flips rarely; noise flips constantly.
+
+    Both are computed only over finite points at or above
+    :data:`OPEN_VERDICT_BAND_LO_HZ` — the band :func:`derive_open_constants` reads the
+    stray from. A correct 9–26 pF open crosses the magnitude ceiling below roughly
+    40–120 Hz, so over the whole sweep the over-range fraction measured the preset's
+    floor and the channel's capacitance rather than the blank, and refused correct
+    opens on the longer presets. A sweep with fewer than two points in the band cannot
+    be judged and returns ``(False, 1.0, 1.0)``.
 
     ⚠️ **An open cell inherently floats the reference electrode** (overhaul §3.7),
     which is the same condition that produced the withdrawn ``Z_φ``. A bare-board open
@@ -90,21 +103,23 @@ def derive_open(
     env = envelope if envelope is not None else instrument_envelope()
     cfg = gates if gates is not None else eis_settings().gates
 
+    freq = np.asarray(f, dtype=float)
     Zc = np.asarray(Z, dtype=complex)
     mag = np.abs(Zc)
-    finite = np.isfinite(mag)
-    if not np.any(finite):
+    band = np.isfinite(mag) & np.isfinite(freq) & (freq >= OPEN_VERDICT_BAND_LO_HZ)
+    if np.count_nonzero(band) < 2:
         return False, 1.0, 1.0
 
-    over = float(np.mean(mag[finite] > env.z_max_ohm))
-    signs = np.sign(Zc.imag[finite])
-    flips = float(np.mean(np.diff(signs) != 0)) if signs.size > 1 else 1.0
+    over = float(np.mean(mag[band] > env.z_max_ohm))
+    signs = np.sign(Zc.imag[band])
+    flips = float(np.mean(np.diff(signs) != 0))
     usable = (over < cfg.blank_over_frac) and (flips < cfg.blank_flip_frac)
     return usable, over, flips
 
 
 def derive_open_constants(
-    f: np.ndarray, Z: np.ndarray, *, lo_hz: float = 1e2, hi_hz: float = 1e4
+    f: np.ndarray, Z: np.ndarray, *, lo_hz: float = OPEN_VERDICT_BAND_LO_HZ,
+    hi_hz: float = 1e4
 ) -> tuple[float, FixtureConductance]:
     """``(C_stray, G_fixture(f))`` from an open blank.
 
