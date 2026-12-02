@@ -399,9 +399,11 @@ def gate_phase_noise_extrapolated(
     # and deliberately left the predicate on the old rule, reasoning that the fallback
     # had no caller. That held for the fallback and still does; it never covered the
     # PRIMARY path, and the 2026-09-20 re-derive made the gap live. Measured against the
-    # committed mux16 rows: a film at 4×10⁴ Ω is bracketed by resistive rows 3898/4293
-    # and in band, while the single anchor at 1.01×10⁷ Ω calls it 2.40 decades out and
-    # "extrapolated" — the same spectrum flagged here and reported in band there.
+    # committed mux16 rows: a film at 4×10⁴ Ω is bracketed by resistive rows 3898/4593
+    # (4593 the largest-ε of the four 100 kΩ replicates) and in band, while the single
+    # anchor — since the 2026-12-01 re-derive, capacitor row 3492 at 3.015×10⁷ Ω — calls
+    # it 2.88 decades out and "extrapolated" — the same spectrum flagged here and
+    # reported in band there.
     #
     # Both fallbacks stay CONSERVATIVE (`lambda _z: False`). An envelope that cannot say
     # whether the floor applies must not be read as saying it does (`SUBAGENT_RULES`

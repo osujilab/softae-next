@@ -563,8 +563,10 @@ class HeadroomDecision:
     window_f_hi_hz: float = float("nan")
     n_tand_used: int = 0
     #: The floor this decision divided by, and where it came from. ``floor_rows_used``
-    #: is a **count**: 2 for a bracketed pair, 1 for a one-decade extension, 0 for the
-    #: legacy single anchor — which is also how a reader tells the three apart.
+    #: is a **count of replicate groups**: 2 for a bracketed pair, 1 for one group alone
+    #: (a query inside its ``|Z|`` span, or a one-decade extension past the outermost),
+    #: 0 for the legacy single anchor. ``floor_z_anchor_ohm`` is the winning group
+    #: member's ``|Z|``, the one carrying the group's largest ε.
     floor_tand: float = float("nan")
     floor_eps_deg: float = float("nan")
     floor_rows_used: int = 0
@@ -606,8 +608,9 @@ def decide_report_mode(
     **The floor is per-impedance, and it comes from the resistor ladder** (T11.41).
     :meth:`~softae.analysis.eis.envelope.InstrumentEnvelope.floor_at` brackets ``z_med``
     between the two nearest characterised *resistive* rows and takes the larger of the
-    pair; one decade past the outermost row that row stands alone, and beyond it there
-    is no floor and the result is ``bound_unqualified``. An envelope with no rows
+    pair, replicates of one nominal value acting as one row carrying their largest ε;
+    one decade past the outermost row that row stands alone, and beyond it there is no
+    floor and the result is ``bound_unqualified``. An envelope with no rows
     returns its single anchor from the same call, so nothing changes for one. The local
     *capacitive* rows never set the floor — they only flag
     :attr:`~HeadroomDecision.floor_class_provisional` when they disagree with it by more

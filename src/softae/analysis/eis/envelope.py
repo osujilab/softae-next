@@ -143,6 +143,18 @@ DEFAULT_MAX_AMPLITUDE_MV = 25.0
 #: :mod:`softae.analysis`, never the reverse, and this module is the one that reads it.
 PHASE_CLASS_CONSISTENCY_BUDGET_DEG = 0.06
 
+#: Rows of one load class within this fraction above a group's lowest member are
+#: replicates of one nominal part and act as one row carrying their largest ε
+#: (operator ruling 2026-12-02: "take the largest of the replicates").
+#:
+#: **A proxy for a nominal value the rows do not carry.** 3 % sits between two failures
+#: on the committed table: 1 % would miss a future pair of ±1 % parts of one nominal
+#: reading 1.5 % apart (silently restoring the accident the ruling removes), and 5 %
+#: merges the unrelated 1 nF / 100 pF capacitive rows at 2.34 / 2.44 MΩ. It cannot
+#: separate ±5 % parts on an E24 ladder; only a per-row nominal column can.
+#: ``docs/SubAgent docs/replicate_rows_spec.md`` §2.2.
+PHASE_ROW_REPLICATE_REL_TOL = 0.03
+
 #: Measurement roles judged against the commissioned **sample** ``|Z|`` window.
 #:
 #: An allow-list rather than a list of exemptions, because an undeclared or unrecognised
@@ -196,6 +208,31 @@ class PhaseFloorRow:
     source_measurement_id: int = -1
 
 
+def replicate_groups(
+    rows: tuple[PhaseFloorRow, ...] | list[PhaseFloorRow],
+    rel_tol: float = PHASE_ROW_REPLICATE_REL_TOL,
+) -> tuple[tuple[PhaseFloorRow, ...], ...]:
+    """Partition *rows* — one load class, sorted ascending by ``z_ohm`` — into replicates.
+
+    A group opens at its lowest member ``z0`` and admits every following row with
+    ``z <= z0 * (1 + rel_tol)``. **Anchored, never chained:** pairwise linkage would let
+    1.000 / 1.025 / 1.050 × 10⁵ Ω join into one 5 % group, so a group's span could grow
+    without limit; anchoring keeps every span within the tolerance.
+    """
+    groups: list[list[PhaseFloorRow]] = []
+    for row in rows:
+        if groups and row.z_ohm <= groups[-1][0].z_ohm * (1.0 + float(rel_tol)):
+            groups[-1].append(row)
+        else:
+            groups.append([row])
+    return tuple(tuple(g) for g in groups)
+
+
+def _group_winner(group: tuple[PhaseFloorRow, ...]) -> PhaseFloorRow:
+    """The member carrying the group's largest ε; ties go to the lowest ``|Z|``."""
+    return max(group, key=lambda r: r.eps_deg)
+
+
 class PhaseFloorAt(NamedTuple):
     """What :meth:`InstrumentEnvelope.floor_at` concluded, and what concluded it.
 
@@ -206,8 +243,10 @@ class PhaseFloorAt(NamedTuple):
 
     eps_deg: float = float("nan")
     in_band: bool = False
-    #: ``source_measurement_id`` of every row that decided this floor, low ``|Z|``
-    #: first. Empty on the legacy single-anchor path, where there are no rows to name.
+    #: ``source_measurement_id`` of the winning row of each deciding replicate group,
+    #: low ``|Z|`` first — so 2 means bracketed, 1 means one group alone (on a row,
+    #: inside one group's span, or past the outermost), and the losing replicates are
+    #: not named. Empty on the legacy single-anchor path, where there are no rows.
     rows_used: tuple[int, ...] = ()
     z_anchor_ohm: float = float("nan")
 
@@ -307,19 +346,26 @@ class InstrumentEnvelope:
         with its own loss unknown at the 0.06° level and off the mux16 board, so it
         checks the answer (:meth:`class_consistency`) and never sets it.
 
+        **Replicates act as one row** (:func:`replicate_groups`, operator ruling
+        2026-12-02): a group spans its lowest to highest ``|Z|`` and carries its largest
+        ε, so which neighbour decides can no longer depend on which replicate happened
+        to read higher.
+
         Three regimes, in order:
 
         1. **No rows** — the legacy single-anchor answer, so one path serves both the
            commissioned and the uncommissioned envelope and the fallback is reachable
            from a test rather than merely believed.
-        2. **Bracketed** — the nearest row below and the nearest above, and the floor
-           is the ``max`` of that *pair*. **No interpolant**: two load classes and a
-           fixture make a smooth curve between adjacent rows a fiction, and the live
-           table's interpolant crosses 4.35° → 0.18° between neighbours.
-        3. **Outside by at most** ``phase_noise_valid_decades`` — the outermost row of
-           the class stands alone. Beyond that, ``NaN`` and ``in_band = False``, which
-           is what puts :func:`~softae.analysis.eis.report.decide_report_mode` onto
-           ``bound_unqualified``.
+        2. **Bracketed** — the nearest group below and the nearest above, and the floor
+           is the ``max`` of that *pair*; a query inside one group's span is that group
+           alone. **No interpolant**: two load classes and a fixture make a smooth curve
+           between adjacent rows a fiction, and the live table's interpolant crosses
+           4.35° → 0.18° between neighbours.
+        3. **Outside by at most** ``phase_noise_valid_decades`` — measured from the
+           outermost group's *outer* member, so grouping never moves the band edge — the
+           outermost group stands alone. Beyond that, ``NaN`` and ``in_band = False``,
+           which is what puts :func:`~softae.analysis.eis.report.decide_report_mode`
+           onto ``bound_unqualified``.
         """
         rows = tuple(self.phase_rows)
         if not rows:
@@ -343,22 +389,25 @@ class InstrumentEnvelope:
         if not candidates:
             return PhaseFloorAt()
 
-        below = [r for r in candidates if r.z_ohm <= z]
-        above = [r for r in candidates if r.z_ohm >= z]
+        groups = replicate_groups(candidates)
+        below = [g for g in groups if g[0].z_ohm <= z]
+        above = [g for g in groups if g[-1].z_ohm >= z]
         if below and above:
             lo, hi = below[-1], above[0]
-            pair = (lo,) if lo is hi else (lo, hi)
-            win = max(pair, key=lambda r: r.eps_deg)
+            winners = tuple(_group_winner(g) for g in ((lo,) if lo is hi else (lo, hi)))
+            win = max(winners, key=lambda r: r.eps_deg)
             return PhaseFloorAt(
                 float(win.eps_deg), True,
-                tuple(int(r.source_measurement_id) for r in pair),
+                tuple(int(r.source_measurement_id) for r in winners),
                 float(win.z_ohm))
 
-        edge = candidates[0] if not below else candidates[-1]
-        if abs(math.log10(z / edge.z_ohm)) <= float(self.phase_noise_valid_decades):
-            return PhaseFloorAt(float(edge.eps_deg), True,
-                                (int(edge.source_measurement_id),), float(edge.z_ohm))
-        return PhaseFloorAt()
+        edge = groups[-1] if below else groups[0]
+        outer = edge[-1] if below else edge[0]
+        if abs(math.log10(z / outer.z_ohm)) > float(self.phase_noise_valid_decades):
+            return PhaseFloorAt()
+        win = _group_winner(edge)
+        return PhaseFloorAt(float(win.eps_deg), True,
+                            (int(win.source_measurement_id),), float(win.z_ohm))
 
     def tand_floor_at(self, z_ohm: float, *,
                       load_kind: str = "resistive") -> float:
@@ -372,7 +421,8 @@ class InstrumentEnvelope:
     ) -> tuple[bool, float, float, tuple[int, ...]]:
         """``(provisional, gap_deg, cap_eps_deg, cap_rows)`` — a flag, never a floor.
 
-        The local capacitor rows are bracketed by the same rule and compared against
+        The local capacitor rows are bracketed by the same rule — replicate grouping
+        included, so both classes are reduced alike — and compared against
         the local resistor floor. Past that floor plus the part's own *rated* loss
         (:data:`PHASE_CLASS_CONSISTENCY_BUDGET_DEG`) the excess is not the part; which
         of instrument or auxiliary fixture it is has been ruled unclear, so it is

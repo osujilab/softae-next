@@ -137,6 +137,7 @@ def build_commissioning_workflow(
     fixture_id: str = "default",
     nominal: float | None = None,
     electrode_mode: str = "unknown",
+    re_connection: str = "unverified",
     name: str | None = None,
 ) -> Workflow:
     """One sweep per channel for a single commissioning artifact.
@@ -146,6 +147,9 @@ def build_commissioning_workflow(
     overhaul §3.7 records a capacitor marked "102" (1 nF) that measured ~150 nF: the
     marking and the measurement disagreeing is exactly the check that catches an
     unusable reference, and it needs both numbers.
+
+    *re_connection* is what closed the RE loop (R19). The router reads it from the step
+    tags; without one it records a commissioning row as ``unverified``.
     """
     if role not in COMMISSIONING_ROLES:
         raise ValueError(
@@ -180,6 +184,7 @@ def build_commissioning_workflow(
                     # the nominal does: derivation happens later and cannot ask the
                     # bench whether the jumper was fitted (R24/F17).
                     "electrode_mode": str(electrode_mode or "unknown"),
+                    "re_connection": str(re_connection or "unverified"),
                     **({"nominal": repr(float(nominal))}
                        if nominal is not None else {}),
                 },
@@ -198,6 +203,7 @@ def build_commissioning_workflow(
             "channels": chans,
             "nominal": nominal,
             "electrode_mode": electrode_mode,
+            "re_connection": str(re_connection or "unverified"),
             "setup_required": ARTIFACT_SETUP.get(role, ""),
         },
     )

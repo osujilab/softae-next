@@ -90,9 +90,14 @@ FILM_Z_OHM = 4.3e4
 FILM_EPS_DEG = 0.4819655300565062
 FILM_TAND = 0.008412083794041224
 
-#: The bracketing resistor pair around ``FILM_Z_OHM`` in the 2026-12-01 asset:
-#: 3898 (9917.15 Ω, 0.2106°) below and 4293 (99382.8 Ω, re-derived to 0.5642°) above.
-ASSET_FILM_BRACKET_EPS_DEG = (0.21056721494726474, 0.5642237315310616)
+#: The bracketing resistor groups around ``FILM_Z_OHM`` in the 2026-12-01 asset, as the
+#: ε of every member: 3898 (9917.15 Ω, 0.2106°) alone below, and above it the four
+#: 100 kΩ replicates 4293 / 4593 / 4599 / 4595 (99382.8–99641.4 Ω), which act as one row
+#: carrying their largest ε — 4593's 0.6775° (operator ruling 2026-12-02).
+ASSET_FILM_BRACKET_EPS_DEG = (
+    (0.21056721494726474,),
+    (0.5642237315310616, 0.6774691404909332, 0.16739175842457368, 0.38796055184244893),
+)
 #: The 10 MΩ resistor row 3897 in the 2026-12-01 asset (was 6.120° at 1.0118e7 Ω).
 ASSET_10M_EPS_DEG = 3.7997622552210637
 
@@ -431,10 +436,12 @@ class TestTheCommittedAssetOnceItIsReDerived:
 
         at = env.floor_at(FILM_Z_OHM)
         assert at.in_band is True
-        assert at.rows_used == (3898, 4293)
-        # The max of the bracketing pair, 4293's 0.5642° — NOT the larger 0.677° of
-        # its 100 kOhm replicate 4593, which sits above 4293 and so does not bracket.
-        film_tand = math.tan(math.radians(max(ASSET_FILM_BRACKET_EPS_DEG)))
+        assert at.rows_used == (3898, 4593)
+        # The max of the bracketing pair of GROUPS: the four 100 kOhm replicates act as
+        # one row carrying their largest epsilon, 4593's 0.677° -- not 4293's 0.564°,
+        # which bracketed only because it happened to read lowest in |Z|.
+        film_tand = math.tan(math.radians(
+            max(max(group) for group in ASSET_FILM_BRACKET_EPS_DEG)))
         assert env.tand_floor_at(FILM_Z_OHM) == pytest.approx(film_tand, rel=1e-12)
         # The same impedance under the single-anchor rule (now 3.015e7 Ohm, one valid
         # decade) is 2.85 decades out of band.

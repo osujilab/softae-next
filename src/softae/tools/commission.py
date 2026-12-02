@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ from softae.analysis.eis.calibration import (
     save_calibration,
 )
 from softae.analysis.eis.policy import RE_STATES
+from softae.core.channel_spec import format_channel_spec
 from softae.core.hardware_safety import ARM_ENV_VAR, HardwareNotArmedError
 from softae.tools import (
     add_verbosity_flag,
@@ -147,10 +149,14 @@ def _cmd_status(args) -> int:
 
 
 def _print_status_invalid(args) -> None:
-    """The rows ``derive`` will skip for this fixture, so a mark is never invisible."""
+    """The rows ``derive`` will skip for this fixture, so a mark is never invisible.
+
+    Also the R19 line for the opens in use, read through the same store open.
+    """
     store, _project = _open_store(args)
     try:
         skipped = _invalid_rows(store, args.fixture)
+        in_use, _superseded = _open_re_in_use(store, args.fixture)
     finally:
         store.close()
     if not skipped:
@@ -158,6 +164,16 @@ def _print_status_invalid(args) -> None:
     else:
         print(f"Marked invalid for '{args.fixture}' (derive skips these):")
         _print_invalid_lines(skipped)
+    # No opens prints nothing: "none to judge" must not read like "all tied" (§3.1a).
+    if in_use:
+        not_tied = sorted(ch for ch, (_m, state, _e) in in_use.items()
+                          if state != "tied_to_ce")
+        if not_tied:
+            print(f"R19: {len(not_tied)} open blank(s) in use not recorded tied_to_ce "
+                  f"— ch{format_channel_spec(not_tied)} (derive warns, does not "
+                  f"refuse).")
+        else:
+            print("R19: every open blank in use is recorded tied_to_ce.")
     print()
 
 
@@ -207,6 +223,29 @@ def _write_sweep_scripts(channels: list[int], params: Any) -> bool:
               f"{', '.join(f'ch{ch}' for ch in missing)} — nothing measured.",
               file=sys.stderr)
     return not missing
+
+
+def _r19_warning(re_connection: str) -> str:
+    """R19's text for an open blank not recorded tied; ``import`` and ``run`` share it."""
+    return (f"  ! R19: an open blank floats the RE unless it is tied to CE. Recorded "
+            f"re_connection = '{re_connection}'; if the jumper was in fact fitted, "
+            f"record it with --re-connection tied_to_ce.")
+
+
+def _resolve_re_connection(
+    given: str | None, electrode_mode: str, *, prompted: bool,
+) -> tuple[str, str]:
+    """``(state, source)`` to record: the flag verbatim, else the jumper answer copied.
+
+    Defaulting to ``unverified`` instead would record a fact the operator just
+    confirmed under the token for "unknown" (SUBAGENT_RULES §3.1a).
+    """
+    if given is not None:
+        return given, "--re-connection"
+    if electrode_mode != "two":
+        return "unverified", "not asked"
+    return "tied_to_ce", ("from the jumper prompt" if prompted
+                          else "from --electrode-mode two")
 
 
 def _cmd_run(args) -> int:
@@ -296,6 +335,13 @@ def _cmd_run(args) -> int:
         print("  answer at the prompt.", file=sys.stderr)
         return EXIT_FAILED
 
+    # Warned, never refused, as `import` does -- and here, before the prompt, so the
+    # operator can still answer N. The default always resolves to tied_to_ce, so only
+    # an explicit contrary value reaches this.
+    if args.role == "blank_open" and args.re_connection not in (None, "tied_to_ce"):
+        print(_r19_warning(args.re_connection), file=sys.stderr)
+
+    prompted_for_jumper = needs_two and args.electrode_mode is None
     if not args.yes:
         try:
             reply = input("Is the hardware in place? [y/N] ").strip().lower()
@@ -333,7 +379,10 @@ def _cmd_run(args) -> int:
         # dead is COMMISSIONING_ROLES being a subset of TWO_TERMINAL_ROLES, which is a
         # property of the current role set and not a structural one.
         args.electrode_mode = "two" if needs_two else "three"
+    re_connection, re_source = _resolve_re_connection(
+        args.re_connection, args.electrode_mode, prompted=prompted_for_jumper)
     print(f"  electrode mode: {args.electrode_mode}-electrode")
+    print(f"  RE connection:  {re_connection} ({re_source})")
 
     if not _write_sweep_scripts(channels, sweep):
         return EXIT_FAILED
@@ -385,7 +434,7 @@ def _cmd_run(args) -> int:
 
     wf = build_commissioning_workflow(
         args.role, channels, fixture_id=args.fixture, nominal=args.nominal,
-        electrode_mode=args.electrode_mode)
+        electrode_mode=args.electrode_mode, re_connection=re_connection)
 
     # The run-level preset is the campaign path's record of its sweep too; nothing on
     # the executor path fills `measurements.eis_params_json`.
@@ -476,6 +525,102 @@ def _report_skipped_invalid(store: Any, fixture_id: str) -> None:
                    ids={role: ids for role, ids in sorted(skipped.items())})
 
 
+def _open_re_in_use(
+    store: Any, fixture_id: str, loaded: Iterable[Any] | None = None,
+) -> tuple[dict[int, tuple[int, str, str]], int]:
+    """channel → ``(measurement_id, re_connection, electrode_mode)`` of the open in use.
+
+    "In use" is the open ``derive_calibration``'s loop applies last per channel: among
+    the opens that loaded, oldest first, the last one R24 admits. One it judges unusable
+    still counts — it clears the older constants. *loaded* is ``derive``'s
+    ``artifacts["blank_open"]``; without it (``status``) each row goes through
+    :func:`_read_spectrum`, the loader's own skip, so a missing or unreadable file hides
+    the same open in both. Also returns how many valid opens not in use are not tied,
+    so a row this selection passes over is counted rather than dropped (§3.1b).
+    """
+    from softae.analysis.eis.calibration import electrode_mode_ok
+
+    rows = store._conn.execute(
+        "SELECT measurement_id, channel, re_connection, electrode_mode, eis_file_path "
+        f"FROM measurements WHERE {_FIXTURE_ROWS} AND role = 'blank_open' "
+        "AND invalid_reason IS NULL ORDER BY measurement_id", (fixture_id,)).fetchall()
+    if loaded is None:
+        candidates = [(mid, ch, mode) for mid, ch, _s, mode, rel in rows
+                      if _read_spectrum(store, mid, rel) is not None]
+    else:
+        candidates = [(a.measurement_id, a.channel, a.electrode_mode) for a in loaded]
+    state_of = {int(mid): str(state or "unverified") for mid, _c, state, _m, _p in rows}
+    in_use: dict[int, tuple[int, str, str]] = {}
+    for mid, channel, mode in candidates:
+        mode = str(mode or "unknown")
+        if electrode_mode_ok("blank_open", mode)[0]:
+            in_use[int(channel)] = (int(mid), state_of[int(mid)], mode)
+    kept = {mid for mid, _s, _m in in_use.values()}
+    superseded = sum(1 for mid, _ch, state, _m, _p in rows
+                     if mid not in kept and state != "tied_to_ce")
+    return in_use, superseded
+
+
+def _warn_open_re_connection(
+    store: Any, fixture_id: str, loaded: Iterable[Any],
+) -> None:
+    """R19, warn only: name the opens in use not recorded with RE tied to CE.
+
+    A read-only side query: nothing here reaches ``derive_calibration``, so the derived
+    numbers are the same whatever the field says.
+    """
+    in_use, superseded = _open_re_in_use(store, fixture_id, loaded)
+    flagged = sorted((ch, mid, state, mode) for ch, (mid, state, mode) in in_use.items()
+                     if state != "tied_to_ce")
+    if not flagged:
+        return
+    states = dict(Counter(state for _ch, _mid, state, _mode in flagged))
+    channels = [ch for ch, *_ in flagged]
+    ids = sorted(mid for _ch, mid, _s, _m in flagged)
+    n = len(flagged)
+    print(f"  ⚠ R19: {n} open blank(s) in use are not recorded with RE tied to CE "
+          f"({', '.join(f'{s} ×{k}' for s, k in sorted(states.items()))}): "
+          f"ch{format_channel_spec(channels)}, #{format_channel_spec(ids)}.")
+    # 'unverified' beside electrode_mode 'two' carries the jumper answer all the same:
+    # until 2026-12-02 `run` asked it and did not copy it across (every mux16 open).
+    two = sum(1 for *_x, state, mode in flagged
+              if state == "unverified" and mode == "two")
+    if two:
+        print(f"    {'All' if two == n else f'{two} of'} {n} were recorded "
+              f"electrode_mode = two (RE tied to CE, answered at acquisition); run did "
+              f"not copy that into re_connection before 2026-12-02, so for older rows "
+              f"this most likely means unrecorded, not unjumpered.")
+    print("    Derived unchanged (warn only). An open's stray capacitance means "
+          "something only if RE was tied to CE.")
+    logger.warning("commissioning_open_re_not_tied", fixture=fixture_id, rule="R19",
+                   channels=channels, measurement_ids=ids, states=states,
+                   recorded_two_electrode=two, superseded_not_tied=superseded,
+                   msg="warn only — derived unchanged")
+
+
+def _read_spectrum(store: Any, mid: int, rel_path: str | None) -> Any | None:
+    """One row's stored spectrum, or ``None`` where the load must skip the row.
+
+    The single skip rule — no path, no file, unreadable — so ``status`` and ``derive``
+    cannot disagree about which rows exist.
+    """
+    from softae.analysis.eis_data import EISResult
+
+    if not rel_path:
+        return None
+    path = Path(store.project_dir) / rel_path
+    if not path.exists():
+        logger.warning("commissioning_spectrum_missing", measurement_id=mid,
+                       path=str(path))
+        return None
+    try:
+        return EISResult.load(path)
+    except Exception:
+        logger.warning("commissioning_spectrum_unreadable",
+                       measurement_id=mid, exc_info=True)
+        return None
+
+
 def _load_role_spectra(
     store: Any, fixture_id: str
 ) -> tuple[dict[str, list], dict[str, float], dict[str, str]]:
@@ -508,7 +653,6 @@ def _load_role_spectra(
     """
     import numpy as np
 
-    from softae.analysis.eis_data import EISResult
     from softae.workflows.commissioning import AcquiredSpectrum
 
     out: dict[str, list] = {}
@@ -529,18 +673,8 @@ def _load_role_spectra(
             # Last one wins — but only as the fallback for acquisitions that recorded
             # nothing. Each acquisition's own value governs its own derivation.
             nominals[role] = float(nominal)
-        if not rel_path:
-            continue
-        path = Path(store.project_dir) / rel_path
-        if not path.exists():
-            logger.warning("commissioning_spectrum_missing", measurement_id=mid,
-                           path=str(path))
-            continue
-        try:
-            eis = EISResult.load(path)
-        except Exception:
-            logger.warning("commissioning_spectrum_unreadable",
-                           measurement_id=mid, exc_info=True)
+        eis = _read_spectrum(store, mid, rel_path)
+        if eis is None:
             continue
         Z = np.asarray(eis.z_real, dtype=float) - 1j * np.asarray(
             eis.z_imag_neg, dtype=float)
@@ -777,6 +911,7 @@ def _cmd_derive(args) -> int:
                       f"with {value:g} {unit}.")
 
         _warn_missing_nominals(artifacts, nominals, overrides)
+        _warn_open_re_connection(store, args.fixture, artifacts.get("blank_open", []))
 
         try:
             cal = derive_calibration(
@@ -953,10 +1088,7 @@ def _cmd_import(args) -> int:
     # capacitances uncorrelated with their true values (Spearman +0.11) and α spanning
     # 6.1–22.9, while the same channel repeated across sessions moved 56%.
     if args.role == "blank_open" and args.re_connection != "tied_to_ce":
-        print(f"  ! R19: an open blank floats the RE unless it is tied to CE. "
-              f"Recorded re_connection = '{args.re_connection}'; if the jumper was "
-              f"in fact fitted, re-import with --re-connection tied_to_ce.",
-              file=sys.stderr)
+        print(_r19_warning(args.re_connection), file=sys.stderr)
 
     try:
         eis = EISResult.load(src)
@@ -1062,6 +1194,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="skip the 'is the hardware in place?' prompt. Does NOT "
                           "answer the jumper question: --electrode-mode two must be "
                           "given explicitly with it.")
+    run.add_argument("--re-connection", dest="re_connection",
+                     choices=list(RE_STATES), default=None,
+                     help="what closed the RE loop (R19). Default: tied_to_ce, taken "
+                          "from the jumper answer (--electrode-mode two or the "
+                          "prompt). Give it only to record something else.")
     run.add_argument("--preset", default=DEFAULT_PRESET,
                      help=f"[eis_presets] sweep to measure with (default: "
                           f"{DEFAULT_PRESET}). Unknown names are refused.")

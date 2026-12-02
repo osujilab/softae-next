@@ -1127,7 +1127,7 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 | Subcommand | Flags |
 |---|---|
 | `status` | `--fixture`, `--project` |
-| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
+| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--re-connection {…}` (default: the jumper answer), `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
 | `import` | role positional, `--file` (req), `--electrode-mode` (req), `--channel`, `--nominal`, `--re-connection {unverified,tied_to_ce,bridged_by_sample,open_by_geometry,connected}`, `--fixture`, `--project` |
 | `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
 | `history` | `--fixture`, `--project` |
@@ -1142,14 +1142,22 @@ and `--undo` restores them. It changes nothing else about the row, refuses `samp
 spectra where none were written. On `run`, `--yes` skips the hardware-in-place prompt and `--mock`
 measures a simulated fixture. `run` writes its own sweep scripts from `--preset` for every requested
 channel (overwriting `%TEMP%\softae_ch{N}.mscr`), prints the sweep, and records the preset on the run.
+`run --re-connection` records what closed the RE loop. Left out, it records what the jumper answer
+implies (`tied_to_ce`, from `--electrode-mode two` or the prompt) and prints the recorded state, e.g.
+`RE connection:  tied_to_ce (from the jumper prompt)`. A contrary value on `blank_open` is warned
+before the hardware prompt and recorded as typed.
 
 | Artifact | Install | Gives you |
 |---|---|---|
 | `blank_short` | Jumpered channel (CE–WE shorted) | `R_fixture`, `L_lead` → unlocks series correction |
 | `blank_load` | Precision resistor, `--nominal <ohms>` | End-to-end correction error |
-| `reference_cap` | Low-loss C0G/NP0, `--nominal <farads>` | Measured phase floor → qualified upper bounds |
-| `reference_r` | Reference resistor, ≥1 per decade | True \|Z\| window for this fixture |
+| `reference_cap` | Low-loss C0G/NP0, `--nominal <farads>` | Cross-check of the phase floor (flags a disagreement, never sets it) |
+| `reference_r` | Reference resistor, ≥1 per decade | True \|Z\| window, and the per-\|Z\| phase floor → qualified upper bounds |
 | `blank_open` | Bare, uncast board | Whether OSL correction is legitimate at all |
+
+The phase floor at a spectrum's |Z| is the larger phase figure of the nearest `reference_r` rows
+below and above it. Reference reads of one nominal value (within 3 % in |Z|) act as one row carrying
+the largest phase figure among them; a running GUI picks this rule up on restart.
 
 An open blank is judged only on its points at or above 100 Hz, the band its stray capacitance is read from, so a correct open that goes over range at the bottom of a long preset (Extended, Longest) is still usable, while one over range inside that band, or one with fewer than two points in it, is refused.
 
@@ -1168,7 +1176,7 @@ different question from how the cell was sensed.
 
 | Value | Means | Loop closed? |
 |---|---|---|
-| `unverified` | Nobody recorded it (default) | unknown |
+| `unverified` | Nobody recorded it (default for `import`) | unknown |
 | `tied_to_ce` | RE jumpered to CE at the connector | yes |
 | `bridged_by_sample` | The cast film spans RE to the electrodes | yes |
 | `open_by_geometry` | Nothing spans the gap to the RE stripe | no |
@@ -1178,6 +1186,11 @@ Use `tied_to_ce` for any two-terminal reference and for open blanks: it closes t
 making RE read the counter electrode, so the measurement is two-electrode by construction and its
 configuration factor is 1, not 2. Recording it as `connected` or `bridged_by_sample` earns the
 spectrum a K = 2 it has not established — a clean 2× error with a perfect-looking fit.
+
+**R19 warns, never refuses.** `derive` and `status` name each open blank in use (the newest valid
+one per channel) that is not recorded `tied_to_ce`; the derived constants do not change. Opens from
+`run` before 2026-12-02 were stored `unverified` beside `electrode_mode = two`, so for those the
+warning most likely means unrecorded, not unjumpered.
 
 ```bash
 softae-commission import blank_short --file ch1_short.csv \

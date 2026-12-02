@@ -1505,10 +1505,11 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         # 4.3e4 Ω against the single anchor — since the 2026-12-01 re-derive the 4.536°
         # capacitor row 3492 at 3.0153e7 Ω — is 2.85 decades out of band...
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
-        # ...and squarely bracketed by the 9.92 kΩ (3898) and 99.38 kΩ (4293) resistor rows.
+        # ...and squarely bracketed by the 9.92 kΩ row (3898) and the 100 kΩ replicate
+        # group, named by its winner 4593 (99.51 kΩ, the group's largest ε).
         at = env.floor_at(FILM_Z_OHM)
         assert at.in_band is True
-        assert at.rows_used == (3898, 4293)
+        assert at.rows_used == (3898, 4593)
 
     def test_a_real_film_is_judged_by_the_bracketing_rows_not_the_single_anchor(self):
         from softae.analysis.eis.gates import gate_phase_noise_extrapolated
@@ -1523,10 +1524,10 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         assert r.passed, "the resistor ladder brackets this film; the old anchor did not"
         assert r.metrics["phase_noise_valid"] == 1.0
         assert r.metrics["floor_rows_used"] == 2.0
-        # The anchor is the BRACKETING row — the 100 kΩ resistor 4293, 99.4 kΩ since the
-        # 2026-12-01 re-derive — not the characterisation point (the 30.2 MΩ headline
+        # The anchor is the BRACKETING row — 4593, the winner of the 100 kΩ replicate
+        # group at 99.5 kΩ — not the characterisation point (the 30.2 MΩ headline
         # row), 2.5 decades apart, and the message names the right one.
-        upper = next(row for row in env.phase_rows if row.source_measurement_id == 4293)
+        upper = next(row for row in env.phase_rows if row.source_measurement_id == 4593)
         assert upper.load_kind == "resistive"
         assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(upper.z_ohm)
         assert r.metrics["floor_z_anchor_ohm"] != pytest.approx(env.phase_noise_at_ohm)
