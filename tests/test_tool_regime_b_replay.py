@@ -216,13 +216,34 @@ def test_replay_tand_at_numerator_read_from_before_report_phase():
     tand = 1.0 / math.tan(math.radians(80.0))
     assert w.tand_star == pytest.approx(tand)
     assert w.floor == pytest.approx(tand / 2.0)
-    assert (w.ceil, w.f_star, w.eps) == (1e-6, 100.0, 0.107)
+    assert (w.ceil, w.f_star) == (1e-6, 100.0)
     assert w.after_over_ceil == pytest.approx(1.0)
     assert (w.c_ratio, w.n_f, w.pair) == (1.2, 0.93, 1.1)
-    # A ceiling on another basis is not the decision's: no ceil, no ratio.
+    # A ceiling on another basis is not the decision's: no ceil, no ratio, no ε.
     other = SimpleNamespace(sigma=dataclasses.replace(before.sigma,
                                                       upper_bound_basis="regime_a_passive"),
                             envelope=before.envelope)
     w2 = tool.wide_columns(other, SimpleNamespace(sigma=_sigma(), envelope=None))
     assert all(math.isnan(x) for x in (w2.ceil, w2.f_star, w2.after_over_ceil, w2.c_ratio,
-                                       w2.n_f, w2.pair))
+                                       w2.n_f, w2.pair, w2.eps))
+
+
+def test_wide_columns_eps_is_the_floor_the_ceiling_used():
+    """``eps`` is ``atan(floor)`` — the label's floor, which the ceiling now multiplies.
+
+    The envelope's headline ``eps_rad`` is set deliberately far from it (0.107 rad, the
+    old 6.12° headline, against a floor here of ~0.088 rad), so reading the envelope
+    goes red rather than agreeing by coincidence.
+    """
+    import math
+    from types import SimpleNamespace
+
+    before = SimpleNamespace(
+        sigma=_sigma(mode="bound", upper_bound=1e-6, upper_bound_f_hz=100.0,
+                     upper_bound_basis="loss_at_numerator", numerator_phase_deg=-80.0,
+                     phase_headroom=2.0),
+        envelope=SimpleNamespace(eps_rad=0.107))
+    w = tool.wide_columns(before, SimpleNamespace(sigma=_sigma(), envelope=None))
+
+    assert w.eps == pytest.approx(math.atan(w.floor), rel=1e-12)
+    assert abs(w.eps - before.envelope.eps_rad) > 0.01

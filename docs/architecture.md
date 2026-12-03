@@ -38,6 +38,28 @@ graph TD
     DAEMON[gui.daemon_runner]
     DATA_CSV[(data/*.csv catalogs)]
 
+    COMM[tools.commission hub]
+    COMM_COMMON[tools.commission_common]
+    COMM_ROWS[tools.commission_rows]
+    COMM_RUN[tools.commission_run]
+    COMM_REC[tools.commission_records]
+    TOOLS_PKG[tools helpers: run_finalizer, logging flags]
+    BB_CLI[tools.board_baseline]
+    BB_RPT[tools.board_baseline_report]
+    BREG[core.board_registry]
+    BB_ANL[analysis.eis.board_baseline]
+    BB_WF[workflows.board_baseline]
+    WF_COMM[workflows.commissioning]
+    CAL[analysis.eis.calibration]
+    CAL_DERIVE[analysis.eis.calibration_derive]
+    POLICY[analysis.eis.policy]
+    CHSPEC[core.channel_spec]
+    HW[core.hardware_safety]
+    RIG[core.run_lock / core.rig_session]
+    DEP_STEPS[core.deposition_steps]
+    LAUNCH[gui.widgets.calibration_launcher]
+    JQ[gui.widgets.jumper_question]
+
     CFG --> DRV
     CFG --> PIEZO_DRV
     CFG --> GUI_APP
@@ -99,7 +121,65 @@ graph TD
 
     WORKER -- base of pollers --> GUI_WIDGETS
     DAEMON -- mixin --> GUI_TABS
+
+    COMM --> COMM_COMMON
+    COMM --> COMM_ROWS
+    COMM --> COMM_RUN
+    COMM --> COMM_REC
+    COMM --> CAL
+    COMM --> POLICY
+    COMM --> WF_COMM
+    COMM --> CHSPEC
+    COMM --> TOOLS_PKG
+    COMM_ROWS --> COMM_COMMON
+    COMM_ROWS --> CAL
+    COMM_ROWS --> CHSPEC
+    COMM_RUN --> COMM_COMMON
+    COMM_RUN --> CAL
+    COMM_RUN --> WF_COMM
+    COMM_RUN --> HW
+    COMM_RUN --> TOOLS_PKG
+    COMM_REC --> COMM_COMMON
+    COMM_REC --> CAL
+    COMM_REC --> CHSPEC
+    COMM_REC --> TOOLS_PKG
+    COMM_COMMON -. lazy .-> CFG
+    COMM_COMMON -. lazy .-> CORE
+
+    BB_CLI -- re-exported helpers --> COMM
+    BB_CLI --> BREG
+    BB_CLI --> BB_RPT
+    BB_CLI --> BB_WF
+    BB_CLI --> HW
+    BB_CLI --> CHSPEC
+    BB_CLI --> TOOLS_PKG
+    BB_CLI -. lazy .-> RIG
+    BB_CLI -. lazy .-> WF_EXEC
+    BB_RPT --> BB_ANL
+    BB_RPT --> BREG
+    BB_RPT --> CHSPEC
+    BB_WF --> BB_ANL
+    BB_WF --> BREG
+    BB_WF --> CAL_DERIVE
+    BB_WF --> DEP_STEPS
+    BB_WF --> WF_MODEL
+    BB_ANL --> CAL_DERIVE
+
+    LAUNCH --> JQ
+    LAUNCH -- EXIT_DECLINED, _r19_warning --> COMM
+    LAUNCH --> CAL
+    LAUNCH --> RIG
+    JQ --> POLICY
+    GUI_WIDGETS -. includes .-> LAUNCH
+    GUI_WIDGETS -. includes .-> JQ
 ```
+
+**Commissioning and board baseline (added 2026-12-03).** The diagram's other nodes are package families; this cluster goes down to individual modules because the 2026-12-03 split (`76c3d56`) is a module-level structure. Edges come from the `import` statements. Notes:
+
+- `tools.commission` is the hub and the `softae-commission` entry point; the four siblings never import it (a sibling importing the hub under `python -m softae.tools.commission` would see the hub as `__main__`), so every edge between them runs hub to sibling, or sibling to `commission_common`. The hub also re-exports sibling names that tests and `tools.board_baseline` import or patch through it.
+- `core.board_registry` has **no** `softae` imports (standard library `sqlite3` only), so it is a leaf; `analysis.eis.board_baseline` depends only on `calibration_derive`.
+- Dotted `lazy` edges are imports inside function bodies, not at module load.
+- Further lazy imports are omitted for readability: `analysis.eis_data` from `commission_common` and `commission_records`, `workflows.commissioning` from `commission_rows`, `core.eis_scripts`, `config.loader`, `drivers.factory` and `workflows.workflow_executor` from `commission_run`, and `config.loader`, `drivers.factory` from `board_baseline`.
 
 ## Workflow Execution Flowchart (DAG-Tier Executor)
 

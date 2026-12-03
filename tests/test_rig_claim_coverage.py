@@ -139,11 +139,13 @@ CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
         callee="_begin_owner_session",
         callee_markers=("claim_rig_session(",),
     ),
-    # Mechanism #2: _cmd_run builds a WorkflowExecutor and awaits .run() on
-    # it inside the same function's nested _go() coroutine. (Moved out of the
-    # commission.py hub with the rest of `run`, 2026-12-02.)
+    # Mechanism #1, inline (operator ruling 2026-12-03): _cmd_run peeks
+    # foreign_run_lock() and enters held_rig_session() before it writes the
+    # sweep scripts, opens the store, starts the run row or connects; the
+    # executor's inline lock re-enters that claim. It used to pass here on the
+    # executor's lock alone, which came after all four side effects.
     ("tools/commission_run.py", "_cmd_run"): ClaimCheck(
-        same_function_markers=("WorkflowExecutor(", ".run(")
+        same_function_markers=("foreign_run_lock(", "held_rig_session(")
     ),
     # Mechanism #1, one hop: cmd_run() calls the module's _rig_claim() helper,
     # which itself calls held_rig_session().

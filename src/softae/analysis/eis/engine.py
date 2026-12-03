@@ -61,6 +61,7 @@ from softae.analysis.eis.report import (
     SigmaCeiling,
     SigmaReport,
     SpectrumReport,
+    ceiling_noun,
     decide_report_mode,
     sigma_loss_ceiling,
 )
@@ -123,6 +124,18 @@ def _cell_fields(cell: CellConstant) -> dict[str, Any]:
     )
 
 
+def _ceiling_eps_deg(ceiling: SigmaCeiling) -> float:
+    """The floor a stated loss ceiling widened its reading by, in degrees; else NaN.
+
+    Only ``loss_at_numerator`` carries an ε into its number, so only it is rendered
+    with one — an admittance or magnitude ceiling quoted beside a floor would claim a
+    provenance it does not have.
+    """
+    if ceiling.basis != "loss_at_numerator" or not (ceiling.eps_rad == ceiling.eps_rad):
+        return float("nan")
+    return float(np.degrees(ceiling.eps_rad))
+
+
 def _sigma_from_R(
     R_ohm: float,
     cell: CellConstant | None,
@@ -158,6 +171,8 @@ def _sigma_from_R(
             return SigmaReport(
                 mode=mode, upper_bound=ceiling.value,
                 upper_bound_f_hz=ceiling.f_hz, upper_bound_basis=ceiling.basis,
+                upper_bound_eps_deg=_ceiling_eps_deg(ceiling),
+                upper_bound_reason=ceiling.reason,
                 provisional=provisional,
                 R_reported_ohm=float("nan"), R_reported_se_ohm=float(R_se),
                 R_basis=R_basis, rho=rho, model_free_R_ohm=model_free_R,
@@ -199,6 +214,8 @@ def _sigma_from_R(
         return SigmaReport(mode=mode, upper_bound=ceiling.value,
                            upper_bound_f_hz=ceiling.f_hz,
                            upper_bound_basis=ceiling.basis,
+                           upper_bound_eps_deg=_ceiling_eps_deg(ceiling),
+                           upper_bound_reason=ceiling.reason,
                            fit_implied_sigma=cell.sigma(R_ohm),
                            provisional=provisional, **common)
 
@@ -216,8 +233,13 @@ def _sigma_from_R(
     )
 
 
-#: Front-2 flag raised when the loss ceiling does not cover the fit-implied σ.
+#: Front-2 flag raised when a stated ceiling does not cover the fit-implied σ.
 CEILING_BELOW_FIT = "ceiling_below_fit"
+#: Front-2 flag raised when a bound states no ceiling at all, carrying the reason (ruling
+#: O3) — on ``quality.issues`` beside :data:`CEILING_BELOW_FIT`, the comparable fact about
+#: the same ceiling, so it reaches every surface that lists issues. Like that flag it
+#: refuses nothing: the verdict is decided before either is appended.
+CEILING_UNSTATED = "ceiling_unstated"
 
 #: How far the model-free ``1/max(Re Y)`` may sit **above** the reported resistance
 #: before the pair is read as a contradiction rather than as imprecision (T11.46).
@@ -275,6 +297,11 @@ def _admittance_ceiling(cell: CellConstant | None, model_free_R: float,
     opposite of a detection floor's, which is exactly the rule §3.3 says must not be
     carried across.
 
+    Only a **stated** loss ceiling competes: a stated basis and a finite, positive
+    number. An ``unavailable`` one (no floor past the resistor ladder, no capacitance,
+    no numerator) carries a NaN and a reason, and must never displace a ceiling that
+    *was* computed — nor may a non-positive number, which is no ceiling on anything.
+
     Falls back to *loss* — never to a fabricated number — when there is no cell
     constant or no usable ``max(Re Y)``. The caller still forces the bound: a ceiling
     that could not be computed must not promote the row back to ``value``.
@@ -284,7 +311,8 @@ def _admittance_ceiling(cell: CellConstant | None, model_free_R: float,
     value = cell.sigma(model_free_R)
     if not (value == value):
         return loss
-    if loss.value == loss.value and loss.value < value:
+    stated = loss.basis != "unavailable" and np.isfinite(loss.value) and loss.value > 0
+    if stated and loss.value < value:
         return loss
     return SigmaCeiling(value=float(value), basis=ARC_OPEN_CEILING)
 
@@ -358,6 +386,10 @@ def _note_sigma_ceiling(sigma: SigmaReport, ceiling: SigmaCeiling,
     ``quality.issues`` and **never a refusing gate**: the verdict is untouched, which
     is the ruling the operator gave ``arc_closure`` on 2026-09-10 for the same reason.
     A gate here would refuse real films over an estimator mismatch.
+
+    A bound with **no** stated ceiling is flagged too (:data:`CEILING_UNSTATED`), with
+    the report's own :attr:`~SigmaReport.upper_bound_reason`, so the "why" reaches the
+    issue list and this log line rather than only the in-memory report.
     """
     if not sigma.is_bound:
         return
@@ -367,13 +399,17 @@ def _note_sigma_ceiling(sigma: SigmaReport, ceiling: SigmaCeiling,
         decades = float(np.log10(fit) - np.log10(value))
     logger.info(
         "eis_sigma_ceiling", ceiling_S_per_cm=value, f_hz=ceiling.f_hz,
-        c_farad=ceiling.c_farad, basis=ceiling.basis,
+        c_farad=ceiling.c_farad, basis=ceiling.basis, reason=sigma.upper_bound_reason,
         fit_implied_S_per_cm=fit, decades_below_fit=decades,
     )
-    if value == value and fit == fit and value < fit:
+    if not np.isfinite(value):
+        why = sigma.upper_bound_reason or "reason not recorded"
+        quality.issues.append(f"{CEILING_UNSTATED}: σ is a bound with no ceiling — {why}")
+        return
+    if fit == fit and value < fit:
         quality.issues.append(
-            f"{CEILING_BELOW_FIT}: loss ceiling {value:.2g} S/cm does not cover the "
-            f"fit-implied {fit:.2g} S/cm"
+            f"{CEILING_BELOW_FIT}: {ceiling_noun(sigma.upper_bound_basis)} {value:.2g} "
+            f"S/cm does not cover the fit-implied {fit:.2g} S/cm"
         )
 
 
@@ -750,7 +786,8 @@ def _regime_b_sigma(verdict: Any, today: SigmaReport, *, cell: CellConstant | No
         return None, None, shadow, log
     common = dict(
         shadow, value=nan, upper_bound=nan, upper_bound_f_hz=nan,
-        upper_bound_basis="unavailable", rel_uncertainty=nan, R_reported_se_ohm=nan,
+        upper_bound_basis="unavailable", upper_bound_eps_deg=nan, upper_bound_reason="",
+        rel_uncertainty=nan, R_reported_se_ohm=nan,
         rho=nan, cross_check_pct=nan, fit_implied_sigma=_sigma_or_nan(cell, R_engine),
         regime=verdict.label, regime_reason=verdict.reason, regime_mode=_B_MODE[out.kind],
         regime_sigma=nan, regime_sigma_lower=nan, regime_R_foot_ohm=nan,
@@ -814,6 +851,7 @@ def _regime_a_sigma(verdict: Any, today: SigmaReport, *, cell: CellConstant | No
         kind, log["route_detail"] = rr.UNAVAILABLE, rr.NO_CELL_CONSTANT
     common = dict(
         value=nan, upper_bound=nan, upper_bound_f_hz=nan, upper_bound_basis="unavailable",
+        upper_bound_eps_deg=nan, upper_bound_reason="",
         rel_uncertainty=nan, R_reported_se_ohm=nan, rho=nan, cross_check_pct=nan,
         fit_implied_sigma=sig(R_engine), phase_headroom=plateau.headroom,
         numerator_f_hz=plateau.numerator_f_hz,
@@ -1272,10 +1310,10 @@ def analyze_spectrum(
     mode, provisional, headroom = (
         decision.mode, decision.provisional, decision.headroom)
     # The ceiling is evaluated at the frequency that DECIDED the label — the headroom
-    # numerator's — which is why ``decision`` is read here rather than only its mode.
-    # A missing numerator frequency yields ``basis="unavailable"``, never ``min(f)``.
-    ceiling = sigma_loss_ceiling(f_ok, Z_ok, envelope=env, cell=cell,
-                                 at_f_hz=decision.numerator_f_hz)
+    # numerator's — and with the floor that decided it, which is why the whole
+    # ``decision`` is handed over rather than its mode. A missing numerator frequency
+    # or floor yields ``basis="unavailable"``, never ``min(f)`` and never the headline.
+    ceiling = sigma_loss_ceiling(f_ok, Z_ok, envelope=env, cell=cell, decision=decision)
 
     R, R_se, basis, rho = _resolve_reported_resistance(
         fit, rho_degenerate=gate_cfg.rho_degenerate)

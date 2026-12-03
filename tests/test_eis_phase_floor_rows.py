@@ -469,11 +469,14 @@ class TestTheCommittedAssetOnceItIsReDerived:
         film_tand = math.tan(math.radians(
             max(max(group) for group in ASSET_FILM_BRACKET_EPS_DEG)))
         assert env.tand_floor_at(FILM_Z_OHM) == pytest.approx(film_tand, rel=1e-12)
-        # The same impedance under the single-anchor rule (now 3.015e7 Ohm, one valid
-        # decade) is 2.85 decades out of band.
+        # The same impedance under the single-anchor rule is out of band: the anchor is
+        # the headline row's |Z| (the 10 MOhm resistor at 9.754e6 Ohm since ruling O5,
+        # one valid decade), 2.36 decades away. Computed from the anchor, not pinned.
+        assert abs(math.log10(FILM_Z_OHM / env.phase_noise_at_ohm)) > (
+            env.phase_noise_valid_decades)
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
         # ... and at 10^7 Ohm the floor is the 10 MOhm resistor row's own epsilon, alone:
-        # the top resistive row, extended one decade, never the capacitive headline.
+        # the top resistive row, extended one decade, never a capacitor row.
         assert env.tand_floor_at(1.0e7) == pytest.approx(
             math.tan(math.radians(ASSET_10M_EPS_DEG)), rel=1e-12)
         assert env.floor_at(1.0e7).rows_used == (3897,)
@@ -508,11 +511,12 @@ class TestTheCommittedAssetOnceItIsReDerived:
 
         The table's scalar ``load`` is last-branch-wins and once called the 6.120° 10 MΩ
         resistor anchor "capacitive". WHICH row heads the table is the production
-        selection's call (``_headline_phase_row``) and moves with re-derives — 10 MΩ
-        resistor, then capacitor 3492 (2026-12-01), then capacitor 4634 (2026-12-02).
-        What is pinned is that ε, |Z| and load kind all come from that one row. The
-        committed scalar has agreed with the headline row since 2026-12-01, which cannot
-        tell the row's kind from the scalar, so the scalar is also flipped in memory.
+        selection's call (``_headline_phase_row``) and moved with re-derives — 10 MΩ
+        resistor, then capacitor 3492 (2026-12-01), then capacitor 4634 (2026-12-02) —
+        until ruling O5 (2026-12-03) restricted it to resistor rows. What is pinned is
+        that ε, |Z| and load kind all come from that one row. The committed scalar
+        (``"capacitive"``) now disagrees with the resistive headline, and the scalar is
+        also flipped in memory, so the test holds whichever way the scalar reads.
         """
         cal = self._committed()
         idx = cal._headline_phase_row()

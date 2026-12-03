@@ -330,9 +330,11 @@ class TestTheCommittedCalibrationAsset:
     real asset. The 2026-12-01 re-derive (25 rows) re-measured the 10 MΩ resistor row at
     3.7998° (9.754e6 Ω), so ``argmax(ε)`` moved back onto a ``reference_cap``: capacitor
     row 3492, 4.5356° at 3.0153e7 Ω. The 2026-12-02 re-derive moved it again, onto
-    capacitor 4634's 8.226° at the table's top, 1.872e8 Ω. So the headline and window
-    tests below take their expectations from the file's rows through the production
-    selection, rather than pinning the row of the day.
+    capacitor 4634's 8.226° at the table's top, 1.872e8 Ω. Ruling O5 (2026-12-03,
+    applying T11.41) then restricted the selection to resistor rows, which puts it back
+    on the 10 MΩ reference resistor (3.800° at 9.754e6 Ω on this asset). So the headline
+    and window tests below take their expectations from the file's rows through the
+    production rule, rather than pinning the row of the day.
     """
 
     #: The committed asset's own ``z_min_ohm`` as of the 2026-09-17 re-derivation
@@ -344,22 +346,21 @@ class TestTheCommittedCalibrationAsset:
         assert cal is not None, "the committed mux16 calibration must travel with the code"
         return cal
 
-    def test_the_committed_table_selects_its_largest_epsilon_row_a_reference_capacitor(
-            self):
-        # Renamed 2026-12-01 from ``..._selects_the_ten_megohm_reference_resistor``. The
-        # selected row is not pinned (3492 on 2026-12-01, 4634 on 2026-12-02): it is
-        # whatever the production selection picks from the file's own rows.
+    def test_committed_headline_largest_resistive_epsilon_is_a_resistor_row(self):
+        # Renamed 2026-12-03 (ruling O5) from ``..._selects_its_largest_epsilon_row_a_
+        # reference_capacitor``. The selected row is not pinned: it is whatever the
+        # production rule picks from the file's own resistor rows.
         cal = self._committed()
         rows = cal.phase_acc.rows()
         idx = cal._headline_phase_row()
         assert idx is not None, "the committed table must have a usable headline row"
         z, eps, kind, _mid = rows[idx]
 
-        # The rule this test is named for, stated once: no finite row has a larger ε.
-        # The one line a change of selection rule must revisit.
-        assert eps == max(e for _z, e, _k, _m in rows if math.isfinite(e))
-        # ... and, as the name says, a reference capacitor's row on this asset.
-        assert kind == "capacitive"
+        # The rule this test is named for, stated once: no finite RESISTOR row has a
+        # larger ε. The one line a change of selection rule must revisit.
+        assert kind == "resistive"
+        assert eps == max(e for _z, e, k, _m in rows
+                          if k == "resistive" and math.isfinite(e))
         env = cal.envelope()
         assert env.phase_noise_at_ohm == z
         assert env.phase_noise_deg == eps

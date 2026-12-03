@@ -626,6 +626,18 @@ class TestChildWatch:
         dlg._poll_children()
         assert "only before any channel is measured" in dlg._log.toPlainText()
 
+    def test_poll_children_commission_busy_says_nothing_written(self, dlg, tmp_path):
+        """Code 4 only from the busy peeks and the claim's entry, before the scripts,
+        the store and the port-open (pinned in test_commission_rig_claim.py)."""
+        from softae.tools.commission import EXIT_BUSY
+
+        cl._SPAWNED[777007] = _Handle(777007, EXIT_BUSY)
+        dlg._watch_child(777007, tmp_path / "c.log", COMMISSION_ARGV)
+        dlg._poll_children()
+        text = dlg._log.toPlainText()
+        assert f"exited with code {EXIT_BUSY}" in text
+        assert "rig held by another process; nothing was written or measured" in text
+
     def test_poll_children_other_cli_same_code_claims_nothing(self, dlg, tmp_path):
         from softae.tools.commission import EXIT_DECLINED
 

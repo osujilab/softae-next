@@ -496,7 +496,7 @@ print(report.fit.R0, report.fit.R1, report.fit.success)
 if report.sigma.mode == "value":
     print(report.sigma.value)                     # S/cm
 elif report.sigma.mode in ("bound", "bound_unqualified"):
-    print(report.sigma.upper_bound)               # σ ≤ this
+    print(report.sigma.upper_bound)               # σ ≤ this; NaN = no ceiling stated
 else:                                             # "unavailable"
     print("no thickness, rejected, or (regime A) only a lower bound")
 
@@ -507,7 +507,8 @@ print(obs.kind, obs.reported, obs.lower, obs.regime, obs.admitted, obs.classifie
 ```
 
 Always check `report.sigma.mode` before reading `.value`. What the three kinds mean, and which
-are admitted, is in [§14 *Regime-aware sigma*](#regime-aware-sigma-and-bounds).
+are admitted, is in [§14 *Regime-aware sigma*](#regime-aware-sigma-and-bounds); how to read a
+bound, in [§14 *Reading a sigma upper bound*](#reading-a-sigma-upper-bound).
 
 | Registry | Engine | Models |
 |---|---|---|
@@ -1156,6 +1157,19 @@ implies (`tied_to_ce`, from `--electrode-mode two` or the prompt) and prints the
 `RE connection:  tied_to_ce (from the jumper prompt)`. A contrary value on `blank_open` is warned
 before the hardware prompt and recorded as typed.
 
+**A busy rig.** `run` checks the rig lock before it asks any question, checks again after the
+interlock, and claims the rig before it writes the sweep scripts, opens the store or connects. If
+another process holds the rig it prints who (PID, what it is running, since when) and what to do,
+and exits with code **4** having written and measured nothing. `--mock` takes no claim and is never
+refused for a busy rig.
+
+| `run` exit | Meaning |
+|---|---|
+| 0 | Done; the run is recorded |
+| 1 | Refused or failed: no channels, a missing `--nominal`, an unknown preset, an unrecordable electrode mode, instruments that would not open, or an interrupted sweep (its partial spectra are recorded) |
+| 2 | Declined at a prompt, rig not armed, or a rejected command line; nothing measured |
+| 4 | Another process holds the rig; nothing written or measured |
+
 **From the GUI.** Tab 1's **Calibration & Bench Sequences…** runs the same `run` command as a
 detached child that survives closing the app. Before any commissioning run it asks two required
 questions: the jumper question (`--electrode-mode`) and what closes the RE loop
@@ -1168,7 +1182,9 @@ watches the child, and an exit inside that window is reported with its exit code
 log path (`<project>/logs/`). The child inherits the GUI's environment, so a GUI-launched run still
 needs `SOFTAE_ALLOW_HARDWARE=1` set in the shell the GUI was started from; without it the child
 exits with code 2, which the dialog labels as returned before any channel is measured (declined,
-rig not armed, or a rejected command line), and the log names the interlock.
+rig not armed, or a rejected command line), and the log names the interlock. A child that exits
+with code 4 is labelled as refused because another process holds the rig, with nothing written or
+measured.
 
 | Artifact | Install | Gives you |
 |---|---|---|
@@ -1416,6 +1432,65 @@ known value through the correction end to end — pick that load comparable to t
 uncorrected. Set `fixture_id` to match what you commission, since `softae-commission` takes its
 `--fixture` default from the same key.
 
+### Reading a sigma upper bound
+
+*Operator rulings O1, O3 and O5 of 2026-12-03; uncommitted as of 2026-12-03.*
+
+Where σ cannot be resolved (the loss tangent is too close to the phase floor, or the arc does not
+close in band) the gated engine states a ceiling instead of a value:
+
+```
+σ ≲ 5.3e-07 S/cm @4.22 kHz (loss as read + 3.80° floor); fit implies 4.3e-06 — loss ceiling below the fit
+```
+
+| Part | Means |
+|---|---|
+| `σ ≲ X S/cm` | The loss ceiling `K·tan(δ*+ε)·ω·C`: the loss the spectrum read at `f`, widened by one phase floor |
+| `@f` | The headroom numerator: the measured point whose loss tangent the value-versus-bound decision compared with the floor. The ceiling scales with ω, so it means nothing without `f` |
+| `(loss as read + ε floor)` | ε, the floor added to the angle read there (δ*). Shown only on this basis (`upper_bound_basis = "loss_at_numerator"`) |
+| `; fit implies Y` | σ from the fitted resistance: a different estimator, shown for comparison |
+| `— loss ceiling below the fit` | X < Y. A flag (`ceiling_below_fit` in the issues), never a refusal |
+| `(provisional)` | Appended last whenever it applies |
+
+**The ceiling never sits below the spectrum's own reading** `K·tan δ*·ω·C`. The formula before
+this change, `K·ε·ω·C`, did, on any spectrum read more than one floor deep: on every one of the 11
+bounds in the engine's regression corpus, by 18–221×. Bounds stored before the change carry the
+old number.
+
+**ε is the floor that decided the label.** It is looked up at the film's median |Z| on the
+resistor ladder (the bracketing rule in [§13](#13-softae-commission)), the same number the
+value-versus-bound decision divided by. On the committed mux16 asset (2026-12-02):
+
+| Median \|Z\| | ε | Deciding resistor row(s) |
+|---|---|---|
+| below 9.9 kΩ | 0.21–0.27° | 110 Ω, 1 kΩ, 9.9 kΩ |
+| 9.9 kΩ – 217 kΩ | 0.68° | the 100 kΩ replicate group (row 4593) |
+| 217 kΩ – 97.5 MΩ | 3.80° | the 10 MΩ resistor (row 3897, 9.75 MΩ), to one decade above it |
+| above 97.5 MΩ | none | — |
+
+A re-derive moves these; `derive` and the asset's `[phase_acc]` rows are the source.
+
+**Past the ladder there is no loss ceiling.** More than one decade above the top reference
+resistor (on mux16, 97.5 MΩ up to the 187 MΩ magnitude limit) no floor applies, so the row is a
+provisional `bound_unqualified` with `upper_bound_basis = "unavailable"`, never the magnitude
+ceiling `K/Z_max`. The `phase_noise_extrapolated` issue names the median |Z|. If the arc did not
+close, the row still carries the admittance ceiling `K·max(Re Y)` (basis `admittance_ceiling`),
+which has no floor in it and prints neither `@f` nor a floor. With neither ceiling, the line says
+so in words, with the reason, and the same reason is in the issues as `ceiling_unstated`:
+
+```
+σ: bound, no ceiling stated — no phase floor at |Z| 1.29e+08 Ω: past the resistor ladder, whose top row is 9.75e+06 Ω (floor valid to 9.75e+07 Ω); fit implies 5.2e-07 (provisional)
+```
+
+Any other bound that cannot state a ceiling (no numerator frequency, no capacitance there, the
+reading plus one floor reaching 90°) renders the same way with its own reason.
+
+**The headline is a resistor row.** The calibration's single phase-noise figure (the envelope's
+`phase_noise_deg` at `phase_noise_at_ohm`, and the impedance `phase_noise_extrapolated` names when
+no row brackets a spectrum) is the largest-ε **resistor** row: on mux16, row 3897, 3.80° at
+9.75 MΩ. It was the largest ε of any row, which after the 2026-12-02 re-derive was capacitor row
+4634 (8.23° at 187 MΩ). Neither the label nor the ceiling reads the headline.
+
 ### Regime-aware sigma and bounds
 
 ***Armed** 2026-10-01: `softae_config.toml` ships `[eis] regime_aware = true`. The route landed in
@@ -1438,7 +1513,7 @@ three claims:
 | Kind | Means | Admitted (may become the objective) |
 |---|---|---|
 | `value` | σ resolved in band; the pair agrees and the arc spans ≥ 1.5 dec | Only if it passes the gates, is not B or U, and its basis is allowlisted ([below](#what-reaches-the-optimiser)) |
-| `upper_bound` | σ ≤ the stated number. Route A's comes with its other side, so it is an interval [K/R_foot, K/R_b,min] | Route A's (`regime_a_passive`) only. Today's loss-ceiling bounds are recorded, never admitted: on A films they sit 0.5–3.5 dec below the truth |
+| `upper_bound` | σ ≤ the stated number. Route A's comes with its other side, so it is an interval [K/R_foot, K/R_b,min] | Route A's (`regime_a_passive`) only. Today's loss-ceiling bounds ([above](#reading-a-sigma-upper-bound)) are recorded, never admitted: on A films the earlier `K·ε·ω·C` form sat 0.5–3.5 dec below the truth, and the current form is not yet re-measured against it |
 | `lower_bound` | σ ≥ K/R_foot (basis `regime_a_foot_lower`): a compressed plateau, where R_s and R_b cannot be separated in band | Yes (route A only) |
 
 **In a campaign.** An admitted value is told to the optimizer. An admitted bound is written to

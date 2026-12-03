@@ -180,7 +180,8 @@ class WideColumns:
     f_star: float = _NAN         # before: where that ceiling was evaluated
     tand_star: float = _NAN      # before: tan δ at the headroom numerator
     floor: float = _NAN          # before: tanδ* / headroom, the floor the bound divided by
-    eps: float = _NAN            # before: the envelope's ε (rad) the ceiling multiplied by
+    eps: float = _NAN            # before: atan(floor), the ε (rad) the ceiling used — the
+    #                              label's own floor, never the envelope's headline
     after_over_ceil: float = _NAN  # log10(after σ / ceil)
 
 
@@ -199,13 +200,17 @@ def wide_columns(before: Any, after: Any) -> WideColumns:
     tand = _ratio(1.0, tan_num)
     after_sigma = _stated(a)[1]
     log_ratio = _ratio(after_sigma, ceil)
+    floor = _ratio(tand, b.phase_headroom)
     return WideColumns(
         c_ratio=est.c_ratio if est is not None else _NAN,
         n_f=fit.n_f if fit is not None else _NAN,
         pair=est.pair_ratio if est is not None else _NAN,
         ceil=ceil, f_star=b.upper_bound_f_hz if at_numerator else _NAN,
-        tand_star=tand, floor=_ratio(tand, b.phase_headroom),
-        eps=float(getattr(before.envelope, "eps_rad", _NAN)),
+        tand_star=tand, floor=floor,
+        # The ceiling takes the floor the label divided by (`sigma_loss_ceiling`), so
+        # ε is read back from that floor — not from `envelope.eps_rad`, the headline —
+        # and only where a loss ceiling was stated, like `ceil` and `f*` beside it.
+        eps=math.atan(floor) if (at_numerator and floor == floor) else _NAN,
         after_over_ceil=math.log10(log_ratio) if log_ratio > 0 else _NAN)
 
 

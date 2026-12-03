@@ -40,3 +40,12 @@ def test_layout_hub_reexports_are_the_sibling_objects():
     assert commission._re_declaration_targets is commission_records._re_declaration_targets
     assert commission._cmd_run is commission_run._cmd_run
     assert commission._load_role_spectra is commission_rows._load_role_spectra
+
+
+def test_layout_exit_busy_defined_once_and_reexported_by_hub():
+    # The calibration launcher reads EXIT_BUSY from the hub; `run` returns the
+    # sibling's. One object, so the dialog cannot name a code the CLI never returns.
+    assert commission.EXIT_BUSY == commission_common.EXIT_BUSY == 4
+    assert commission_run.EXIT_BUSY == commission_common.EXIT_BUSY
+    assert "EXIT_BUSY =" not in commission_run.__loader__.get_source(
+        commission_run.__name__)

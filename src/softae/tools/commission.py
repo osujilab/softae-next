@@ -66,6 +66,7 @@ from softae.tools import (
 # import (or patch) them through this path. A patch on the hub reaches only callers in
 # the hub, so a test patching a name whose caller lives in a sibling patches the sibling.
 from softae.tools.commission_common import (
+    EXIT_BUSY,  # noqa: F401  -- re-export; the calibration launcher reads it here
     EXIT_DECLINED,  # noqa: F401  -- re-export
     EXIT_FAILED,
     EXIT_OK,

@@ -1,15 +1,17 @@
 """``softae-commission run``: the only commissioning path that drives hardware.
 
 Kept on its own so a hardware review has one file to read. The order inside
-:func:`_cmd_run` is the safety property: mode refusals, R19 warning, prompts, mode and
-RE-connection resolution, sweep scripts, ``create_manager``, interlock, store,
-``start_run``, execute.
+:func:`_cmd_run` is the safety property: mode refusals, R19 warning, busy peek, prompts,
+mode and RE-connection resolution, ``create_manager``, interlock, busy peek, **rig
+claim**, and only inside the claim: sweep scripts, store, ``start_run``, execute
+(``commission_rig_claim_first_spec.md``).
 
-``create_manager``, ``assert_hardware_armed`` and ``WorkflowExecutor`` are imported
-*inside* ``_cmd_run`` on purpose: tests patch them on their own modules, which reaches
-this code only while the lookup happens at call time. Hoisted to module scope, those
-tests would call the real rig factory and the real interlock. The rig-claim source scan
-also expects ``create_manager(`` and ``WorkflowExecutor(`` in this one function.
+``create_manager``, ``assert_hardware_armed``, ``WorkflowExecutor`` and the run-lock
+helpers are imported *inside* functions on purpose: tests patch them on their own
+modules, which reaches this code only while the lookup happens at call time. Hoisted to
+module scope, those tests would call the real rig factory and the real interlock. The
+rig-claim source scan expects ``create_manager(``, ``foreign_run_lock(`` and
+``held_rig_session(`` in ``_cmd_run``, and ``WorkflowExecutor(`` stays there with them.
 
 Imports only :mod:`softae.tools.commission_common`, never the hub.
 """
@@ -17,6 +19,7 @@ Imports only :mod:`softae.tools.commission_common`, never the hub.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from typing import Any
 
@@ -24,6 +27,7 @@ from softae.analysis.eis.calibration import ARTIFACT_NOMINAL_UNITS
 from softae.core.hardware_safety import ARM_ENV_VAR, HardwareNotArmedError
 from softae.tools import run_finalizer
 from softae.tools.commission_common import (
+    EXIT_BUSY,
     EXIT_DECLINED,
     EXIT_FAILED,
     EXIT_OK,
@@ -36,6 +40,9 @@ from softae.workflows.commissioning import ARTIFACT_SETUP, build_commissioning_w
 
 #: The sweep of the 2026-09-17 opens and of five of the six valid reference resistors.
 DEFAULT_PRESET = "Extended"
+
+#: ``<kind>`` of this tool's rig claim, ``commission:<role>`` (rig_session's grammar).
+CLAIM_KIND = "commission"
 
 
 def _resolve_preset(name: str) -> tuple[str, Any] | None:
@@ -269,15 +276,28 @@ def _print_not_armed(exc: Exception) -> None:
     print("  real motion hardware on its own.", file=sys.stderr)
 
 
-def _cmd_run(args) -> int:
-    from softae.workflows.workflow_executor import WorkflowExecutor
+def _busy(lock: Any) -> int:
+    """Name the holder. Reached only before anything is written or measured."""
+    from softae.core.run_lock import busy_rig_message
+
+    print("\n!! NOT STARTING THIS SWEEP — nothing was written or measured.\n\n"
+          f"{busy_rig_message(lock, action='This commissioning sweep')}", flush=True)
+    return EXIT_BUSY
+
+
+def _prepare_run(args) -> tuple[list[int], str, Any, str] | int:
+    """Everything before the instruments, the operator's questions included.
+
+    ``(channels, preset, sweep, re_connection)``, or the exit code of a refusal it has
+    already printed.
+    """
+    from softae.analysis.eis.calibration import TWO_TERMINAL_ROLES
+    from softae.core.run_lock import foreign_run_lock
 
     parsed = _parse_run_inputs(args)
     if parsed is None:
         return EXIT_FAILED
     channels, preset, sweep = parsed
-
-    from softae.analysis.eis.calibration import TWO_TERMINAL_ROLES
 
     needs_two = args.role in TWO_TERMINAL_ROLES
     _print_run_plan(args, channels, preset, sweep, needs_two)
@@ -291,6 +311,11 @@ def _cmd_run(args) -> int:
     # an explicit contrary value reaches this.
     if args.role == "blank_open" and args.re_connection not in (None, "tied_to_ce"):
         print(_r19_warning(args.re_connection), file=sys.stderr)
+
+    # Before the questions, so an operator is not asked about the bench only to be told
+    # the rig is busy. A courtesy, not the decision: the claim in `_cmd_run` decides.
+    if not args.mock and (holder := foreign_run_lock()) is not None:
+        return _busy(holder)
 
     # Read before the prompts: a yes to the jumper question sets the mode to "two".
     prompted_for_jumper = needs_two and args.electrode_mode is None
@@ -309,9 +334,18 @@ def _cmd_run(args) -> int:
         args.re_connection, args.electrode_mode, prompted=prompted_for_jumper)
     print(f"  electrode mode: {args.electrode_mode}-electrode")
     print(f"  RE connection:  {re_connection} ({re_source})")
+    return channels, preset, sweep, re_connection
 
-    if not _write_sweep_scripts(channels, sweep):
-        return EXIT_FAILED
+
+def _cmd_run(args) -> int:
+    from softae.core.rig_session import held_rig_session
+    from softae.core.run_lock import RunLockHeld, foreign_run_lock
+    from softae.workflows.workflow_executor import WorkflowExecutor
+
+    prepared = _prepare_run(args)
+    if isinstance(prepared, int):
+        return prepared
+    channels, preset, sweep, re_connection = prepared
 
     from softae.drivers.factory import create_manager
 
@@ -333,7 +367,7 @@ def _cmd_run(args) -> int:
               file=sys.stderr)
         return EXIT_FAILED
 
-    # Check the interlock *before* opening a store or starting a run. The executor
+    # Check the interlock *before* claiming the rig or starting a run. The executor
     # asserts it too — that is the real choke point — but reaching it first would
     # leave an empty run row behind on every declined attempt, and an operator
     # arming the rig on the second try would find the first one already recorded.
@@ -345,6 +379,46 @@ def _cmd_run(args) -> int:
         _print_not_armed(exc)
         return EXIT_DECLINED
 
+    # The rig is claimed BEFORE any side effect: the sweep scripts (a live sweep
+    # elsewhere reads the same %TEMP% paths), the store, the run row, the port-open.
+    # The executor's own lock comes too late for that -- after start_run and
+    # connect_all -- and re-enters this claim rather than taking its own. `--mock`
+    # claims nothing and is refused over nothing, as in board_baseline. This peek
+    # repeats the one before the questions, which may have stayed open for minutes,
+    # and is the only refusal for a session whose drivers are all simulated (the claim
+    # is skipped then); the claim's exclusive create is what makes it safe.
+    if not args.mock and (holder := foreign_run_lock()) is not None:
+        return _busy(holder)
+    claim = (contextlib.nullcontext() if args.mock
+             else held_rig_session(manager, what=f"{CLAIM_KIND}:{args.role}"))
+
+    async def _go(store, run_id, wf):
+        await manager.connect_all()
+        try:
+            executor = WorkflowExecutor(manager, data_store=store, run_id=run_id)
+            return await executor.run(wf)
+        finally:
+            await manager.disconnect_all()
+
+    with contextlib.ExitStack() as held:
+        # Only the claim's ENTRY answers EXIT_BUSY: raised from anything after it,
+        # that code would say "nothing was written" over a run row.
+        try:
+            held.enter_context(claim)
+        except RunLockHeld as exc:
+            return _busy(exc.lock)
+        if not _write_sweep_scripts(channels, sweep):
+            return EXIT_FAILED
+        return _run_claimed(args, channels, preset, re_connection, _go)
+
+
+def _run_claimed(args, channels: list[int], preset: str, re_connection: str,
+                 execute: Any) -> int:
+    """Store, run row, sweep, record. The caller holds the rig and wrote the scripts.
+
+    *execute* is ``_cmd_run``'s ``_go(store, run_id, wf)``, the one call here that opens
+    a port.
+    """
     store, _project = _open_store(args)
     # The *resolved* path, not the configured string: "~/softae_data" tells an
     # operator nothing about where their commissioning data actually went, and this
@@ -363,16 +437,8 @@ def _cmd_run(args) -> int:
                              annotation=f"{args.role} / {args.fixture}")
     finalize = run_finalizer(store, run_id)
 
-    async def _go():
-        await manager.connect_all()
-        try:
-            executor = WorkflowExecutor(manager, data_store=store, run_id=run_id)
-            return await executor.run(wf)
-        finally:
-            await manager.disconnect_all()
-
     try:
-        asyncio.run(_go())
+        asyncio.run(execute(store, run_id, wf))
     except HardwareNotArmedError as exc:
         # By design: headless paths cannot self-arm, so the operator arms the rig
         # deliberately and session-scoped. Say how, rather than surfacing the raw

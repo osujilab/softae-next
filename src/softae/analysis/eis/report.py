@@ -135,7 +135,9 @@ class SigmaReport:
     #: unchanged**, because ``core/autonomous_wiring.py`` reads
     #: ``report.sigma.upper_bound`` for its ``objective_declined_bound`` log line and
     #: that file belongs to another session. What changed is the *number*: it is now
-    #: ``K·ε·ω*·C(ω*)`` at the headroom numerator's frequency, not at ``min(f)``.
+    #: ``K·tan(δ* + ε)·ω*·C(ω*)`` at the headroom numerator's frequency, not at
+    #: ``min(f)`` — the loss angle that point read plus one phase floor, ε being the
+    #: floor the value-vs-bound label divided by.
     upper_bound: float = float("nan")
     #: Where the ceiling was evaluated, and on what basis — the keys of
     #: :class:`SigmaCeiling`. NaN / ``"unavailable"`` means no ceiling could be
@@ -143,6 +145,14 @@ class SigmaReport:
     #: §3.1(a)); in particular it must never be re-spelled as the ``min(f)`` number.
     upper_bound_f_hz: float = float("nan")
     upper_bound_basis: str = "unavailable"
+    #: The phase floor (degrees) a ``loss_at_numerator`` ceiling widened the reading by
+    #: — the label's own floor, at the label's own ``|Z|``. NaN on every other basis,
+    #: which carries no ε; :meth:`as_text` names it, since the ceiling moves with it.
+    upper_bound_eps_deg: float = float("nan")
+    #: Why no ceiling was stated — :attr:`SigmaCeiling.reason`, carried beside the basis
+    #: it explains. ``""`` whenever a ceiling *was* stated. A bound whose ceiling is NaN
+    #: is rendered by :meth:`as_text` in these words, never as ``≲ nan`` (ruling O3).
+    upper_bound_reason: str = ""
     #: ``cell.sigma(R_reported_ohm)`` — carried in the **bound** branch too, where the
     #: pairing used to be thrown away. A ceiling and the fit that contradicts it are
     #: only comparable if both travel; see :meth:`as_text`.
@@ -261,31 +271,46 @@ class SigmaReport:
     def as_text(self) -> str:
         """Operator-facing rendering — ``1.2e-04 ±8%``, or for a bound::
 
-            σ ≲ 4.2e-06 S/cm @1.03 kHz; fit implies 3.2e-07 (provisional)
+            σ ≲ 4.2e-06 S/cm @1.03 kHz (loss as read + 3.80° floor); fit implies 3.2e-07
             σ ≲ 3.2e-07 S/cm @1.03 kHz; fit implies 4.2e-06 — loss ceiling below the fit
+            σ: bound, no ceiling stated — no phase floor at |Z| 1.3e+08 Ω: …; fit implies …
 
-        (``(provisional)`` is appended last in both cases; it is shown on one line only
-        to keep the other inside the line length.)
+        (``(provisional)`` is appended last whenever it applies.)
 
         The frequency is named because the ceiling is proportional to ω and therefore
-        means nothing without it, and the fit-implied σ is named because the two are
+        means nothing without it. On the ``loss_at_numerator`` basis the floor is named
+        too, because the number is *the loss that point read, widened by one phase
+        floor* — ``K·tan(δ* + ε)·ω*·C(ω*)`` — and ε varies by an order of magnitude
+        across the resistor ladder. The fit-implied σ is named because the two are
         different estimators of different quantities. When the ceiling sits *below*
         the fit it does not cover it, and the text says so rather than choosing — the
-        disagreement is a flag (``ceiling_below_fit``), never a refusal.
+        disagreement is a flag (``ceiling_below_fit``), never a refusal — naming the
+        ceiling by its basis (:func:`ceiling_noun`): only one of them is a loss ceiling.
+
+        **A bound with no finite ceiling is said in words** (ruling O3): ``≲ nan`` is an
+        unknown spelled as a number (``SUBAGENT_RULES`` §3.1(a)). The reason is
+        :attr:`upper_bound_reason`; a report that carries none says *that*, rather than
+        going quiet. No frequency, floor or "below the fit" clause rides with it — each
+        describes a number that is not there.
         """
         if self.mode == "unavailable":
             return "σ unavailable"
         tag = " (provisional)" if self.provisional else ""
         if self.is_bound:
+            fit = self.fit_implied_sigma
+            fit_clause = f"; fit implies {fit:.2g}" if fit == fit else ""
+            ub = self.upper_bound
+            if not math.isfinite(ub):
+                why = self.upper_bound_reason or "reason not recorded"
+                return f"σ: bound, no ceiling stated — {why}{fit_clause}{tag}"
             f_hz = self.upper_bound_f_hz
             at = f" @{_format_hz(f_hz)}" if f_hz == f_hz else ""
-            fit = self.fit_implied_sigma
-            clause = ""
-            if fit == fit:
-                clause = f"; fit implies {fit:.2g}"
-                if self.upper_bound == self.upper_bound and self.upper_bound < fit:
-                    clause += " — loss ceiling below the fit"
-            return f"σ ≲ {self.upper_bound:.2g} S/cm{at}{clause}{tag}"
+            eps = self.upper_bound_eps_deg
+            if eps == eps:
+                at += f" (loss as read + {eps:.2f}° floor)"
+            if fit == fit and ub < fit:
+                fit_clause += f" — {ceiling_noun(self.upper_bound_basis)} below the fit"
+            return f"σ ≲ {ub:.2g} S/cm{at}{fit_clause}{tag}"
         unc = (
             f" ±{self.rel_uncertainty * 100:.0f}%"
             if self.rel_uncertainty == self.rel_uncertainty else ""
@@ -571,6 +596,15 @@ class HeadroomDecision:
     floor_eps_deg: float = float("nan")
     floor_rows_used: int = 0
     floor_z_anchor_ohm: float = float("nan")
+    #: ``source_measurement_id`` of each deciding group's winning row, low ``|Z|``
+    #: first; ``()`` on the legacy single anchor. ``None`` when no floor was looked up
+    #: at all — "not stated" must not read as "named no row" (``SUBAGENT_RULES``
+    #: §3.1(a)); ``data_store._floor_row_ids_json`` draws the same line.
+    floor_row_ids: tuple[int, ...] | None = None
+    #: The ``|Z|`` the floor was looked up at — ``z_med``, the median surviving
+    #: magnitude. Set on every return that got as far as computing it, including the
+    #: no-floor exit, so a ceiling that cannot be stated can name the impedance why.
+    z_lookup_ohm: float = float("nan")
     #: The local *capacitive* rows disagree with the resistive floor by more than the
     #: reference part's own rated loss. **Orthogonal to** :attr:`provisional`, which
     #: means "out of band"; this one means "in band, and the two load classes do not
@@ -720,7 +754,7 @@ def decide_report_mode(
         at = floor_at(z_med)
         in_band = bool(at.in_band)
         floor_eps_deg = float(at.eps_deg)
-        floor_rows_used = len(at.rows_used)
+        floor_row_ids = tuple(int(i) for i in at.rows_used)
         floor_z_anchor_ohm = float(at.z_anchor_ohm)
         floor = (math.tan(math.radians(floor_eps_deg))
                  if floor_eps_deg == floor_eps_deg else float("nan"))
@@ -729,7 +763,7 @@ def decide_report_mode(
             getattr(envelope, "phase_noise_valid_at", lambda _z: False)(z_med))
         floor = getattr(envelope, "tand_floor", float("nan"))
         floor_eps_deg = float(getattr(envelope, "phase_noise_deg", float("nan")))
-        floor_rows_used = 0
+        floor_row_ids = ()
         floor_z_anchor_ohm = float(
             getattr(envelope, "phase_noise_at_ohm", float("nan")))
 
@@ -744,9 +778,32 @@ def decide_report_mode(
         cap_eps_deg, cap_rows = float("nan"), ()
 
     if not measured or not (floor == floor) or floor <= 0:
-        logger.info("eis_reported_as_bound",
-                    reason="phase noise unmeasured", provisional=True)
-        return HeadroomDecision("bound_unqualified", True, float("nan"))
+        # The floor fields stay unset — no floor applies here — but the impedance does
+        # not: it is what a ceiling names when it says why it cannot be stated.
+        no_floor = HeadroomDecision("bound_unqualified", True, float("nan"),
+                                    z_lookup_ohm=z_med)
+        # Two different facts share this exit, and the log said the first for both: a
+        # floor never measured, and a measured ladder with no row at THIS |Z|. The
+        # second is ruling O3's "past the resistor ladder", and the ceiling's own reason
+        # is the one sentence that says it — the log reuses it rather than a third copy.
+        why = ("phase noise unmeasured" if not measured
+               else _no_floor_reason(envelope, no_floor))
+        logger.info("eis_reported_as_bound", reason=why, z_median_ohm=z_med,
+                    provisional=True)
+        return no_floor
+
+    # The floor that applies, carried identically by every return below: the ceiling
+    # (`sigma_loss_ceiling`) reads its ε from here, so label and ceiling share one.
+    floor_fields = dict(
+        floor_tand=float(floor),
+        floor_eps_deg=floor_eps_deg,
+        floor_rows_used=len(floor_row_ids),
+        floor_z_anchor_ohm=floor_z_anchor_ohm,
+        floor_row_ids=floor_row_ids,
+        floor_class_provisional=bool(class_provisional),
+        floor_class_gap_deg=float(class_gap_deg),
+        z_lookup_ohm=z_med,
+    )
 
     if class_provisional:
         from softae.analysis.eis.envelope import PHASE_CLASS_CONSISTENCY_BUDGET_DEG
@@ -773,7 +830,7 @@ def decide_report_mode(
                 "the headroom numerator (see measurability.negative_conductance_count)",
         )
     if tand.size == 0:
-        return HeadroomDecision("bound_unqualified", True, float("nan"))
+        return HeadroomDecision("bound_unqualified", True, float("nan"), **floor_fields)
 
     f_kept = np.asarray(freq, dtype=float).ravel()[keep]
     phase_kept = np.angle(Z, deg=True)[keep]
@@ -812,12 +869,7 @@ def decide_report_mode(
         numerator_phase_saturated=bool(n_saturated),
         n_saturated_in_window=n_saturated,
         n_tand_used=n,
-        floor_tand=float(floor),
-        floor_eps_deg=floor_eps_deg,
-        floor_rows_used=floor_rows_used,
-        floor_z_anchor_ohm=floor_z_anchor_ohm,
-        floor_class_provisional=bool(class_provisional),
-        floor_class_gap_deg=float(class_gap_deg),
+        **floor_fields,
     )
 
     def _decide(mode: str, provisional: bool) -> HeadroomDecision:
@@ -831,12 +883,7 @@ def decide_report_mode(
             window_f_lo_hz=float(f_s[lo]),
             window_f_hi_hz=float(f_s[hi]),
             n_tand_used=n,
-            floor_tand=float(floor),
-            floor_eps_deg=floor_eps_deg,
-            floor_rows_used=floor_rows_used,
-            floor_z_anchor_ohm=floor_z_anchor_ohm,
-            floor_class_provisional=bool(class_provisional),
-            floor_class_gap_deg=float(class_gap_deg),
+            **floor_fields,
         )
 
     # Emitted whatever the mode, because a *value* decided at the rail is exactly as
@@ -896,6 +943,25 @@ def decide_report_mode(
 #: drops its ``@f`` clause.
 ARC_OPEN_CEILING = "admittance_ceiling"
 
+#: How a STATED ceiling is named in operator text, keyed by ``upper_bound_basis`` — the
+#: same mapping-not-conditional shape as :data:`BASIS_TEXT`, for the same reason. Until
+#: 2026-12-03 every ceiling under the fit was called a "loss ceiling", which is one of
+#: five bases: the admittance ceiling is ``K·max(Re Y)`` off the spectrum, the regime
+#: ceilings are ``K`` over a route's resistance, and none of them reads a loss angle.
+CEILING_TEXT = {
+    "loss_at_numerator": "loss ceiling",
+    "magnitude_ceiling": "magnitude ceiling K/|Z|max",
+    ARC_OPEN_CEILING: "admittance ceiling K·max(Re Y)",
+    REGIME_A_PASSIVE: "regime-A passive ceiling K/R_b,min",
+    REGIME_B_NO_ARC: "regime-B no-arc ceiling K/(Re Z_lo − R_x)",
+}
+
+
+def ceiling_noun(basis: str) -> str:
+    """The name of a stated ceiling; an unrecognised basis is said to be one, never
+    re-spelled as a known one (``SUBAGENT_RULES`` §3.1(a), as :data:`BASIS_TEXT`)."""
+    return CEILING_TEXT.get(basis, f"ceiling of unrecognised basis {basis!r}")
+
 
 @dataclass(frozen=True)
 class SigmaCeiling:
@@ -907,14 +973,27 @@ class SigmaCeiling:
     label: only ``magnitude_ceiling`` is a ceiling on σ itself.
     """
 
-    #: ``K·ε·ω*·C(ω*)`` for the loss basis, ``K/Z_max`` for the magnitude basis.
+    #: ``K·tan(δ* + ε)·ω*·C(ω*)`` for the loss basis, ``K/Z_max`` for the magnitude
+    #: basis.
     value: float = float("nan")
     #: The frequency it was evaluated at — a real measured point, not an interpolation.
     f_hz: float = float("nan")
     #: The apparent capacitance **at that frequency**, not the top-decade median.
     c_farad: float = float("nan")
-    #: The ε that went in, recorded even when no ceiling came out.
+    #: The floor ε that went in — the one the value-vs-bound label divided by, read
+    #: from the :class:`HeadroomDecision`, **never** the envelope's headline. Recorded
+    #: whenever a floor applied, even if no ceiling came out; NaN when none did.
     eps_rad: float = float("nan")
+    #: Where that ε came from: the ``|Z|`` it was looked up at (``z_med``), the
+    #: winning row's own ``|Z|``, and the deciding rows' ``source_measurement_id`` s
+    #: (resistive by construction; ``()`` = the legacy single anchor, ``None`` = no
+    #: floor was looked up). ``eps_rad`` alone cannot say any of this.
+    eps_z_ohm: float = float("nan")
+    eps_anchor_ohm: float = float("nan")
+    eps_row_ids: tuple[int, ...] | None = None
+    #: δ*, the loss angle the numerator point read (``atan`` of its ``tan δ``), in
+    #: radians — the half of ``tan(δ* + ε)`` that keeps the ceiling above the reading.
+    delta_rad: float = float("nan")
     #: ``"loss_at_numerator"`` | ``"magnitude_ceiling"`` | :data:`ARC_OPEN_CEILING`
     #: | :data:`REGIME_A_PASSIVE` | :data:`REGIME_B_NO_ARC` | ``"unavailable"``.
     #: ``magnitude_ceiling`` is reachable **only** when ε is
@@ -953,9 +1032,9 @@ def sigma_loss_ceiling(
     *,
     envelope: Any,
     cell: Any,
-    at_f_hz: float,
+    decision: HeadroomDecision,
 ) -> SigmaCeiling:
-    """A ceiling on the dielectric-loss conductance, ``K·ε·ω*·C(ω*)`` (T11.34).
+    """A ceiling on the dielectric-loss conductance, ``K·tan(δ* + ε)·ω*·C(ω*)``.
 
     **This is not a bound on σ_DC, and it is not evaluated at ``min(f)``.** Its
     predecessor, ``sigma_upper_bound``, was a second copy of
@@ -966,22 +1045,40 @@ def sigma_loss_ceiling(
     estimate it was supposed to cap.
 
     The physics fixes ω. The bound branch fires because ``tan δ = G/(ωC)`` fell below
-    the instrument's resolvable floor ε **at one frequency**, so what that licenses is
-    ``G(ω*) ≤ ε·ω*·C(ω*)`` at *that* ω — the headroom numerator's. Asserting it at
-    ``min(f)`` asserts a comparison that was never made, where the threshold is
-    hundreds to thousands of times smaller. Taking the most favourable ω is right for
-    a floor and inverted for a ceiling (``SUBAGENT_RULES`` §3.3).
+    the instrument's resolvable floor **at one frequency** — the headroom numerator's,
+    ``decision.numerator_f_hz`` — so that is the only ω the ceiling may be stated at.
+    Asserting it at ``min(f)`` asserts a comparison that was never made, where the
+    threshold is hundreds to thousands of times smaller. Taking the most favourable ω
+    is right for a floor and inverted for a ceiling (``SUBAGENT_RULES`` §3.3). A
+    missing numerator frequency is therefore ``basis="unavailable"``, never ``min(f)``.
 
-    ``at_f_hz`` is therefore **required and has no fallback**: missing ⇒
-    ``basis="unavailable"``, value NaN. Falling back to ``min(f)`` would spell an
-    unknown with the same token as a checked answer, and it is the specific wrong
-    answer this function exists to remove.
+    **ε is the label's own floor, read from** *decision* — the resistive, per-impedance
+    ``floor_at(z_med)`` the value-vs-bound decision divided by — and **never**
+    ``envelope.eps_rad``, the headline. The headline is a maximum over the table, so it
+    loosened the ceiling by 2.2–12× past what the label licensed (``bound_floor_at_
+    film_impedance_spec.md`` §1.4). One floor, one decision: label and ceiling cannot
+    disagree about which ε applies.
+
+    **The angle the point read, plus one floor** (operator ruling O1, 2026-12-03). The
+    bound fires for any ``headroom < tand_headroom_mult`` (3), i.e. for readings up to
+    three floors deep, so ``K·ε·ω*·C`` would sit *under the spectrum's own measured
+    loss* ``K·tan δ*·ω*·C`` whenever the headroom exceeds 1 — not a ceiling. With
+    ``tan δ* = headroom·tan ε`` (the numerator point's own reading) the ceiling is
+    ``K·tan(δ* + ε)·ω*·C(ω*)``: never below the reading, and reducing to ``K·tan ε·ω*·C``
+    as the reading goes to zero. ``δ* + ε ≥ 90°`` has no finite tangent and is
+    ``unavailable``.
+
+    **No floor, no loss ceiling** (ruling O3). When the decision found no floor at its
+    impedance — past the resistor ladder's one-decade extension — the ceiling is
+    ``unavailable`` and its reason names the impedance and the ladder's edge. It never
+    falls back to the headline and never to the magnitude ceiling.
 
     ``K/Z_max`` survives as the ε-unmeasured branch under ``basis="magnitude_ceiling"``
     — a genuine ceiling on σ, and the only branch entitled to the word. Never the
     withdrawn ``K/Z_φ``, and **never reached for any reason other than an unmeasured
-    ε**: an earlier revision let a missing capacitance fall through to it, which
-    labelled an unknown with the one basis that means *checked*.
+    envelope ε** (``envelope.eps_rad`` NaN — the one thing this function still reads
+    the headline for): an earlier revision let a missing capacitance fall through to
+    it, which labelled an unknown with the one basis that means *checked*.
     """
     if cell is None:
         return SigmaCeiling(reason="no cell constant")
@@ -989,27 +1086,72 @@ def sigma_loss_ceiling(
     if not (K == K):
         return SigmaCeiling(reason="no cell constant")
 
-    eps = float(getattr(envelope, "eps_rad", float("nan")))
-
     # ε unmeasured is the ONLY route to the magnitude ceiling. Every other way of
     # failing to produce a loss ceiling is ``unavailable``: falling through to
     # ``K/Z_max`` because some *other* input was missing would answer a question
     # nobody asked and label it a checked result.
-    if eps != eps:
+    envelope_eps = float(getattr(envelope, "eps_rad", float("nan")))
+    if envelope_eps != envelope_eps:
         z_max = float(getattr(envelope, "z_max_ohm", float("nan")))
         if z_max == z_max and z_max > 0:
-            return SigmaCeiling(value=float(K) / z_max, eps_rad=eps,
-                                basis="magnitude_ceiling")
+            return SigmaCeiling(value=float(K) / z_max, basis="magnitude_ceiling")
         return SigmaCeiling(reason="epsilon unmeasured and no magnitude window")
 
-    if not (at_f_hz == at_f_hz and at_f_hz > 0):
-        return SigmaCeiling(eps_rad=eps, reason="no numerator frequency")
+    eps_deg = float(decision.floor_eps_deg)
+    f_hz = float(decision.numerator_f_hz)
+    f_hz = f_hz if f_hz == f_hz and f_hz > 0 else float("nan")
+    where = dict(eps_z_ohm=float(decision.z_lookup_ohm),
+                 eps_anchor_ohm=float(decision.floor_z_anchor_ohm),
+                 eps_row_ids=decision.floor_row_ids)
+    if not (eps_deg == eps_deg and eps_deg > 0):
+        return SigmaCeiling(f_hz=f_hz, reason=_no_floor_reason(envelope, decision),
+                            **where)
 
-    C = _capacitance_at(freq, Z, at_f_hz)
+    eps = math.radians(eps_deg)
+    if f_hz != f_hz:
+        return SigmaCeiling(eps_rad=eps, reason="no numerator frequency", **where)
+
+    C = _capacitance_at(freq, Z, f_hz)
     if not (C == C and C > 0):
-        return SigmaCeiling(f_hz=float(at_f_hz), eps_rad=eps,
-                            reason="no capacitance at the numerator frequency")
+        return SigmaCeiling(f_hz=f_hz, eps_rad=eps,
+                            reason="no capacitance at the numerator frequency", **where)
 
-    omega = 2.0 * math.pi * float(at_f_hz)
-    return SigmaCeiling(value=float(eps * omega * C * K), f_hz=float(at_f_hz),
-                        c_farad=C, eps_rad=eps, basis="loss_at_numerator")
+    tand_star = float(decision.headroom) * float(decision.floor_tand)
+    if not (tand_star == tand_star and tand_star >= 0):
+        return SigmaCeiling(f_hz=f_hz, c_farad=C, eps_rad=eps,
+                            reason="no loss reading at the numerator frequency", **where)
+    delta = math.atan(tand_star)
+    if delta + eps >= math.pi / 2.0:
+        return SigmaCeiling(
+            f_hz=f_hz, c_farad=C, eps_rad=eps, delta_rad=delta,
+            reason="the reading plus one phase floor reaches 90°: no finite loss "
+                   "ceiling", **where)
+
+    omega = 2.0 * math.pi * f_hz
+    return SigmaCeiling(value=float(K * math.tan(delta + eps) * omega * C), f_hz=f_hz,
+                        c_farad=C, eps_rad=eps, delta_rad=delta,
+                        basis="loss_at_numerator", **where)
+
+
+def _no_floor_reason(envelope: Any, decision: HeadroomDecision) -> str:
+    """Why no floor applied — naming the impedance, and the ladder edge it fell past."""
+    if not bool(getattr(envelope, "phase_noise_measured", False)):
+        return "phase floor marked unmeasured"
+    z = float(decision.z_lookup_ohm)
+    if not (z == z and z > 0):
+        return "no phase floor at the numerator impedance"
+    ladder = sorted(
+        float(r.z_ohm) for r in getattr(envelope, "phase_rows", ())
+        if str(r.load_kind).strip().lower() == "resistive"
+        and r.z_ohm > 0 and r.eps_deg == r.eps_deg)
+    if not ladder:
+        return f"no resistive phase-floor row covers |Z| {z:.3g} Ω"
+    reach = 10.0 ** float(getattr(envelope, "phase_noise_valid_decades", 1.0))
+    if z > ladder[-1]:
+        return (f"no phase floor at |Z| {z:.3g} Ω: past the resistor ladder, whose top "
+                f"row is {ladder[-1]:.3g} Ω (floor valid to {ladder[-1] * reach:.3g} Ω)")
+    if z < ladder[0]:
+        return (f"no phase floor at |Z| {z:.3g} Ω: below the resistor ladder, whose "
+                f"bottom row is {ladder[0]:.3g} Ω (floor valid down to "
+                f"{ladder[0] / reach:.3g} Ω)")
+    return f"no phase floor at |Z| {z:.3g} Ω"

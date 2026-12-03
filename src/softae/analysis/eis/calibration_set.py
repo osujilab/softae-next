@@ -267,24 +267,30 @@ class CalibrationSet:
     def _headline_phase_row(self) -> int | None:
         """Which row of :attr:`phase_acc` becomes the envelope's headline ε and anchor.
 
-        **The largest characterised ε, and its own |Z| as the anchor for it** — not the
-        lowest-|Z| row. That was the shipped rule, justified in a comment as *"the
-        lowest characterised impedance is the conservative headline value"*, and it is
-        wrong on its own terms: on the committed 19-point table the lowest-|Z| row gives
-        tan ε = 0.0761 while the largest-ε row gives 0.1072, so ``argmin(|Z|)`` was the
-        *less* conservative of the two. ε is non-monotonic in |Z| and varies 29× across
-        that table, so a rule that sorts on |Z| optimises neither field.
+        **The largest characterised ε among the resistor rows, and its own |Z| as the
+        anchor for it** (operator ruling O5, 2026-12-03, applying T11.41: resistor rows
+        set the floor, capacitor rows only flag it provisional). Until then this took
+        ``argmax(ε)`` over *both* load classes, and once the re-derives moved the
+        largest ε onto a reference capacitor (3492's 4.536° on 2026-12-01, 4634's
+        8.226° at 1.872e8 Ω on 2026-12-02) the headline was a row T11.41 says must
+        never set a floor. On the committed asset the headline is now the 10 MΩ
+        reference resistor (row 3897, 3.800° at 9.754e6 Ω).
 
-        The **anchor** is the larger consequence, and it is not about conservatism at
-        all. ``phase_noise_at_ohm`` is what
+        A table that does **not** carry per-row classes (``rows()`` empty — an asset
+        predating the column, or a ragged one) cannot say which rows are resistors, so
+        it keeps the rule it always had: ``argmax(ε)`` over every usable row. A table
+        that carries classes but has **no** usable resistor row has no headline:
+        ``None``, exactly as for a table with no usable row at all.
+
+        Largest ε rather than lowest |Z|: on the 19-point table the lowest-|Z| row gave
+        tan ε = 0.0761 against the largest-ε row's 0.1072, so ``argmin(|Z|)`` was the
+        *less* conservative of the two, and ε is non-monotonic in |Z|. The **anchor**
+        ``phase_noise_at_ohm`` is what
         :meth:`~softae.analysis.eis.envelope.InstrumentEnvelope.phase_noise_valid_at`
-        measures decades from, so this one index decides which spectra may quote the
-        floor. ``argmin(|Z|)`` put it at 795.6 Ω — *further* from where films sit than
-        the 9.9 kΩ guess it replaces, making the trust radius worse in the act of
-        replacing an assumption with a measurement. ``argmax(ε)`` puts it at 10.1 MΩ — the commissioned 10 MΩ reference resistor —
-        which brings 10⁶–10⁸ Ω films inside the radius for the first time (measured on
-        the corpus: 896 spectra in band against 320 for the shipped default and 94 for
-        ``argmin(|Z|)``).
+        measures decades from — which on an envelope carrying rows is consulted by
+        nothing on the reporting path, because :meth:`~softae.analysis.eis.envelope.
+        InstrumentEnvelope.floor_at` brackets the rows instead; it remains the legacy
+        single-anchor path's band and the gate message's last-resort impedance.
 
         Selecting both fields from the *same* row is the property that matters:
         whatever else it is, the pair is then coherent.
@@ -300,6 +306,10 @@ class CalibrationSet:
         if n == 0:
             return None
         usable = np.isfinite(eps[:n]) & np.isfinite(z[:n]) & (z[:n] > 0)
+        rows = self.phase_acc.rows()
+        if rows:
+            usable &= np.array([str(r[2]).strip().lower() == "resistive"
+                                for r in rows[:n]], dtype=bool)
         if not usable.any():
             return None
         rows = np.flatnonzero(usable)

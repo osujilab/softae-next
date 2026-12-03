@@ -589,8 +589,8 @@ class TestBoundReporting:
         two estimators' disagreement is visible rather than arithmetic to be done.
         """
         text = SigmaReport(mode="bound_unqualified", upper_bound=4e-7,
-                           upper_bound_f_hz=1033.0, fit_implied_sigma=4.2e-6,
-                           provisional=True).as_text()
+                           upper_bound_f_hz=1033.0, upper_bound_basis="loss_at_numerator",
+                           fit_implied_sigma=4.2e-6, provisional=True).as_text()
         assert "≲" in text and "provisional" in text
         assert "@1.03 kHz" in text and "fit implies 4.2e-06" in text
         assert "loss ceiling below the fit" in text
@@ -2212,10 +2212,14 @@ def test_analyze_spectrum_regime_flag_off_matches_in_process_baseline(monkeypatc
 
 
 def test_analyze_spectrum_regime_flag_off_matches_head_goldens(monkeypatch):
-    """The hard requirement: every pre-slice field byte-identical to HEAD (pinned inputs).
+    """The hard requirement: every pre-slice field byte-identical to the golden (pinned inputs).
 
     Captured by ``docs/SubAgent docs/evidence_regime_slice1/capture_goldens.py`` against
-    pre-slice source. Skips on a fresh clone (``tests/data/`` is gitignored).
+    pre-slice source; re-captured 2026-12-03 for the ``K·tan(δ*+ε)·ω·C`` loss ceiling
+    through this test's own path, the pre-slice field set kept, with only
+    ``sigma.upper_bound`` and the ``ceiling_below_fit`` issue text moving (11 of 22 rows).
+    Re-running the capture script as-is would record every *current* sigma field.
+    Skips on a fresh clone (``tests/data/`` is gitignored).
     """
     import json
 

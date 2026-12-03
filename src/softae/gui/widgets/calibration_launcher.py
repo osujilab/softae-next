@@ -67,9 +67,11 @@ from softae.analysis.eis.calibration import electrode_mode_ok
 # :func:`softae.gui.launch_mode.decide_launch_mode` already make.
 #
 # ``read_run_lock`` asks *is the rig free for the child* — and there, **our own claim
-# counts against us**: the child's ``acquire_run_lock`` is re-entrant only within one
-# process, so a claim this window forgot to release refuses the child outright and it
-# dies with ``EXIT_BUSY`` into a log nobody is watching. It stays load-bearing in
+# counts against us**: a claim is re-entrant only within one process, so to the child a
+# claim this window forgot to release is a foreign holder. A commissioning child checks
+# for one before it writes, records or connects anything, and exits ``EXIT_BUSY``
+# having done none of those; the exit is reported in this dialog's log for
+# ``CHILD_WATCH_S`` and then only in the child's log file. It stays load-bearing in
 # `_after_release`, which is the last gate before the spawn.
 from softae.core.rig_session import release_rig_session
 from softae.core.run_lock import break_run_lock, foreign_run_lock, read_run_lock
@@ -77,7 +79,7 @@ from softae.gui.widgets.jumper_question import JumperQuestion
 
 # The CLI's own exit code and R19 text, imported from the hub rather than retyped, so
 # what the dialog says about a child and about an open blank cannot drift from the CLI.
-from softae.tools.commission import EXIT_DECLINED, _r19_warning
+from softae.tools.commission import EXIT_BUSY, EXIT_DECLINED, _r19_warning
 
 if TYPE_CHECKING:
     from softae.server.manager import InstrumentManager
@@ -127,10 +129,10 @@ SEQUENCES: dict[str, dict[str, Any]] = {
 #:
 #: **True since 2026-08-07.** Every sequence here runs its workflow through
 #: :meth:`~softae.workflows.workflow_executor.WorkflowExecutor.run`, which acquires the
-#: rig lock and releases it after teardown. That is deliberately the *only* acquire
-#: site: wiring each CLI separately would need every current and future entry point to
-#: remember, and the one that forgets does not fail — it silently defeats the lock for
-#: everyone else.
+#: rig lock and releases it after teardown — the backstop that needs no entry point to
+#: remember it. Since 2026-12-03 ``softae-commission run`` also claims the rig itself,
+#: before its first side effect, and holds it until it exits; the executor's lock
+#: re-enters that claim.
 #:
 #: Kept as a named constant rather than deleted, because the claim "the child owns the
 #: rig" is the one this dialog rests on, and it should be checkable in one place if the
@@ -160,16 +162,19 @@ def _commission_role(spec: dict[str, Any]) -> str | None:
 def _exit_meaning(argv: list[str]) -> dict[int, str]:
     """Exit codes the CLI behind *argv* returns **only before measuring anything**.
 
-    Only ``softae.tools.commission``'s ``EXIT_DECLINED`` qualifies: ``_cmd_run``
-    returns it for a declined prompt, an unarmed rig (before the store opens, or at
-    the top of ``WorkflowExecutor.run`` before any step), and argparse exits with the
-    same code on a rejected command line. ``EXIT_FAILED`` does not — an interrupted
-    sweep returns it with partial spectra recorded — so it earns no claim.
+    Only ``softae.tools.commission``'s qualify. ``EXIT_DECLINED``: ``_cmd_run``
+    returns it for a declined prompt, an unarmed rig (before the claim, or at the top
+    of ``WorkflowExecutor.run`` before any step), and argparse exits with the same code
+    on a rejected command line. ``EXIT_BUSY``: returned only by the busy peeks and the
+    rig claim's entry, which precede the sweep scripts, the store and the port-open
+    (``tests/test_commission_rig_claim.py``). ``EXIT_FAILED`` does not — an
+    interrupted sweep returns it with partial spectra recorded — so it earns no claim.
     """
     if argv[:2] != ["-m", "softae.tools.commission"]:
         return {}
     return {EXIT_DECLINED: "returned only before any channel is measured: declined, "
-                           "rig not armed, or a rejected command line"}
+                           "rig not armed, or a rejected command line",
+            EXIT_BUSY: "rig held by another process; nothing was written or measured"}
 
 
 def _log_dir(project_dir: str | Path) -> Path:
@@ -673,8 +678,9 @@ class CalibrationLauncherDialog(QDialog):
         # Explicitly does NOT stop anything: the child is detached, so closing this
         # window is meant to be free.
         #
-        # The child keeps the rig because `WorkflowExecutor.run()` holds the rig lock
-        # for the length of the sequence, not merely because this window disconnected —
+        # The child keeps the rig because it holds the rig claim for the length of the
+        # sequence (its own claim, and `WorkflowExecutor.run()`'s lock inside it), not
+        # merely because this window disconnected —
         # so a third party that tries to start a run mid-sequence is refused rather
         # than colliding.
         self._timer.stop()

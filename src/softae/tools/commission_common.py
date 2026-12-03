@@ -22,6 +22,9 @@ logger = structlog.get_logger("softae.tools.commission")
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_DECLINED = 2
+#: Another live process holds the rig; returned only before anything is written or
+#: measured. Same code as ``softae-campaign``, ``env-hold`` and ``softae-board``.
+EXIT_BUSY = 4
 
 
 def _parse_channels(text: str) -> list[int]:

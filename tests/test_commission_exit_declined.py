@@ -3,14 +3,20 @@
 The GUI calibration launcher (``calibration_launcher._exit_meaning``) tells the operator
 that a child exiting with this code "returned only before any channel is measured". That
 is the claim pinned here. Every path that yields exit code 2 from ``run``, as of
-2026-12-02:
+2026-12-03 (the rig claim moved ahead of every side effect; the order of these paths
+relative to each other is unchanged):
 
 1. argparse rejects the command line (``SystemExit(2)`` from ``main``), before ``_cmd_run``.
-2. "Is the hardware in place?" answered no (``_confirm_at_bench``), before the instruments.
+2. "Is the hardware in place?" answered no (``_confirm_at_bench``), before the instruments,
+   and after the first busy peek (a busy rig exits 4 before any question).
 3. The jumper question answered no (``_confirm_at_bench``), before the instruments.
-4. The interlock refuses in ``_cmd_run``, after ``create_manager`` and before the store.
-5. ``HardwareNotArmedError`` escapes ``asyncio.run(_go())``: raised by
-   ``WorkflowExecutor.run``'s own interlock, after ``start_run`` and before any step.
+4. The interlock refuses in ``_cmd_run``, after ``create_manager`` and before the rig
+   claim, the sweep scripts and the store.
+5. ``HardwareNotArmedError`` escapes ``asyncio.run(execute(...))`` in ``_run_claimed``:
+   raised by ``WorkflowExecutor.run``'s own interlock, inside the claim, after
+   ``start_run`` and before any step.
+
+Exit code 4 (``EXIT_BUSY``) is pinned in ``test_commission_rig_claim.py``.
 
 Path 5's ``except`` is **not scoped** to "before any step": it catches the error wherever
 it comes from. The claim holds only because (a) every interlock call precedes the first

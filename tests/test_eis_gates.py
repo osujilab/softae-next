@@ -1505,8 +1505,9 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         env = self._committed_envelope()
 
         assert env.phase_rows, "the re-derived asset must carry per-row provenance"
-        # 4.3e4 Ω against the single anchor — since the 2026-12-01 re-derive the 4.536°
-        # capacitor row 3492 at 3.0153e7 Ω — is 2.85 decades out of band...
+        # 4.3e4 Ω against the single anchor — the headline row's |Z|, since ruling O5
+        # (2026-12-03) the 10 MΩ resistor 3897 at 9.754e6 Ω — is 2.36 decades out of
+        # band...
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
         # ...and squarely bracketed by the 9.92 kΩ row (3898) and the 100 kΩ replicate
         # group, named by its winner 4593 (99.51 kΩ, the group's largest ε).
@@ -1528,8 +1529,8 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         assert r.metrics["phase_noise_valid"] == 1.0
         assert r.metrics["floor_rows_used"] == 2.0
         # The anchor is the BRACKETING row — 4593, the winner of the 100 kΩ replicate
-        # group at 99.5 kΩ — not the characterisation point (the 30.2 MΩ headline
-        # row), 2.5 decades apart, and the message names the right one.
+        # group at 99.5 kΩ — not the characterisation point (the headline row, 9.75 MΩ
+        # since ruling O5), two decades apart, and the message names the right one.
         upper = next(row for row in env.phase_rows if row.source_measurement_id == 4593)
         assert upper.load_kind == "resistive"
         assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(upper.z_ohm)
@@ -1583,7 +1584,8 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         assert "nan" not in r.detail.lower()
         # The characterisation point is the |Z| of the row the production selection
         # heads the table with — not pinned: the 10 MΩ resistor, then capacitor 3492 at
-        # 3.02e+07 Ω (2026-12-01), then capacitor 4634 at 1.87e+08 Ω (2026-12-02).
+        # 3.02e+07 Ω (2026-12-01), then capacitor 4634 at 1.87e+08 Ω (2026-12-02), and
+        # since ruling O5 (2026-12-03) the largest-ε resistor row, 9.75e+06 Ω.
         idx = cal._headline_phase_row()
         assert idx is not None, "the committed table must have a usable headline row"
         assert f"far from the {cal.phase_acc.z_ohm[idx]:.3g} Ω" in r.detail
