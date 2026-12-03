@@ -321,6 +321,7 @@ expected maturity emits `method_below_maturity` and continues.
 | `softae-run` | Execute a workflow YAML headlessly | [§6](#6-softae-run-and-workflow-yaml) |
 | `softae-campaign` | Run / resume / control an autonomous campaign | [§12](#12-softae-campaign) |
 | `softae-commission` | Acquire and derive the EIS fixture calibration | [§13](#13-softae-commission) |
+| `python -m softae.tools.board_baseline` | Register plates and record bare-board baselines (`softae-board` after reinstall) | [§13](#bare-board-baseline-softae-board) |
 | `softae-deposition` | Standalone deposition-twin GUI | [§11](#11-deposition-twin-and-catalogs) |
 | `softae-method` | Method maturity (`status`, `test`, `promote`, `sign-off`, `versions`) | `docs/METHOD_MATURITY_PIPELINE.md` |
 | `softae-catalog` | `init` — seed `data/` with the placeholder catalog, never overwriting | *Before you start*, above |
@@ -1155,6 +1156,20 @@ implies (`tied_to_ce`, from `--electrode-mode two` or the prompt) and prints the
 `RE connection:  tied_to_ce (from the jumper prompt)`. A contrary value on `blank_open` is warned
 before the hardware prompt and recorded as typed.
 
+**From the GUI.** Tab 1's **Calibration & Bench Sequences…** runs the same `run` command as a
+detached child that survives closing the app. Before any commissioning run it asks two required
+questions: the jumper question (`--electrode-mode`) and what closes the RE loop
+(`--re-connection`). Nothing is pre-selected and confirm stays disabled until both are answered;
+Cancel releases and launches nothing. `three` is refused in the dialog, since every commissioning
+role is two-terminal. An open blank declared anything but `tied_to_ce` gets the R19 warning there
+(warn only: Yes launches with that answer recorded, Cancel goes back). A rig held by another
+process is refused before the questions and again after them. For 30 s after the spawn the dialog
+watches the child, and an exit inside that window is reported with its exit code, elapsed time and
+log path (`<project>/logs/`). The child inherits the GUI's environment, so a GUI-launched run still
+needs `SOFTAE_ALLOW_HARDWARE=1` set in the shell the GUI was started from; without it the child
+exits with code 2, which the dialog labels as returned before any channel is measured (declined,
+rig not armed, or a rejected command line), and the log names the interlock.
+
 | Artifact | Install | Gives you |
 |---|---|---|
 | `blank_short` | Jumpered channel (CE–WE shorted) | `R_fixture`, `L_lead` → unlocks series correction |
@@ -1244,6 +1259,74 @@ measured channel-to-channel spread. Skip both flags and a channel with no consta
 Staleness is by **hardware identity, not clock**: a `hardware_hash` over the board, channel-routing
 and instrument-envelope config. A mismatch means the constants are dropped, not applied. There is
 no expiry.
+
+### Bare-board baseline (`softae-board`)
+
+A per-board record of the **empty** wells of one physical plate, taken before it is cast, and
+compared with the fixture's own per-channel stray. It is a reference for that plate, not a fixture
+calibration: `derive` never reads it (`board_open` is not a commissioning role), and it never
+feeds `C_cell`, the regime classifier or σ. **Report only; nothing is gated.**
+
+```bash
+python -m softae.tools.board_baseline register --board B7 --note "batch 3"
+python -m softae.tools.board_baseline run --board B7 --channels 1-32
+python -m softae.tools.board_baseline report --board B7
+```
+
+It runs as `python -m softae.tools.board_baseline` until the package is reinstalled
+(`pip install -e .`), then as `softae-board`.
+
+| Subcommand | Flags | Does |
+|---|---|---|
+| `register` | `--board` (req), `--pcb` (default `default_pcb`; must be a `[pcb.*]` type), `--note` | Registers a plate's label. A separate step, so a typo cannot mint a board |
+| `list` | — | Every board, in service or retired, with its baseline count and date |
+| `run` | `--board` (req), `--channels` (default `1-32`), `--fixture`, `--preset` (default `Quick`), `--electrode-mode two`, `--yes`/`-y`, `--mock` | Sweeps the bare board and records one baseline row per channel |
+| `report` | `--board` (req), `--history` | The pre-cast report; `--history` also lists superseded rows |
+| `adopt` | `--board`, `--run`, `--reason` (all req), `--fixture` | Records an existing finished open-blank run as this board's baseline |
+| `retire` | `--board` (req), `--reason` | Takes a plate out of service; its baselines are kept |
+
+Every subcommand also takes `--project` and prints `store: <project dir>` first. Labels are free
+text, the label written on the plate, stored as typed and unique ignoring case (`B7` and `b7` are
+one board). `run` and `adopt` refuse an unregistered or retired board.
+
+**`run`** follows `softae-commission run`'s prompt rules: it needs the RE–CE jumper (the jumper
+question, or `--electrode-mode two`, which `--yes` requires) and the hardware interlock
+(`SOFTAE_ALLOW_HARDWARE=1`). It refuses with exit code **4** when another process holds the rig,
+before writing anything; `--mock` claims nothing and records to the mock store. The preset must put
+at least 3 points in 100 Hz–10 kHz. A re-run supersedes a channel's earlier row, which is kept as a
+drift record.
+
+**The report.** Per channel, `C_bare` is the open's stray read over 100 Hz–10 kHz;
+`r = C_bare − C_stray` against the fixture calibration's stray for **that** channel; the board
+offset `m` is the median of `r` (taken over at least 3 referenced channels, always printed); the
+departure is `d = r − m`. A well `departs` when |d| > **2 pF**, a threshold that is
+**provisional**: it was set from the only two known-good 32-channel open sets, so it bounds false
+alarms, and no defective plate has yet been measured. The other verdicts are `ok`,
+`unusable_open`, `no_reference` (no usable fixture stray for the channel) and `uncentred` (too few
+referenced channels for an offset); none of those reads as `ok`. A requested channel with no
+baseline row is named `NOT RECORDED` and counted on the verdict line, and makes `run` and `adopt`
+exit 1. `report` exits 0 even with holes.
+
+**A bad sweep** is marked with `softae-commission invalidate --ids … --reason …`; `report` names it
+and leaves it out.
+
+**`adopt`** re-tags the rows of a finished `blank_open` run, taken under a fixture label other than
+the configured one (an open under the configured fixture is a fixture open that `derive` reads), as
+this board's `board_open` baseline. Every row must be valid and two-electrode, or nothing changes.
+The reason is recorded on an `adopt_board_open` audit run, and anything but `tied_to_ce` gets an
+R19 warning. It is also the **rescue path**: if a finished `run` fails to write its baseline rows,
+it prints the exact `adopt --run <run_id>` command, which records the rows already tagged
+`board_open` without re-tagging them.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done (for `run` and `adopt`: with every requested channel recorded) |
+| 1 | Refused or failed, or `run`/`adopt` done with channels NOT RECORDED |
+| 2 | Declined at a prompt, rig not armed, or a rejected command line |
+| 4 | Another process holds the rig; nothing written |
+
+Not built yet: the board-swap tie-in (binding a label at **Log Board Swap…**, a Final-Check row)
+and a GUI.
 
 ---
 

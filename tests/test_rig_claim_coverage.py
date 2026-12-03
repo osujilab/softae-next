@@ -58,7 +58,7 @@ SRC_ROOT = REPO_ROOT / "src" / "softae"
 # docs/rig_claim_enforcement_scan.md §2). If the AST scan below finds a different
 # number, something about the codebase or the scan itself has changed enough that
 # blind trust in either number is wrong -- investigate before trusting this test.
-EXPECTED_SITE_COUNT = 11
+EXPECTED_SITE_COUNT = 12
 
 
 # ---------------------------------------------------------------------------
@@ -140,8 +140,9 @@ CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
         callee_markers=("claim_rig_session(",),
     ),
     # Mechanism #2: _cmd_run builds a WorkflowExecutor and awaits .run() on
-    # it inside the same function's nested _go() coroutine.
-    ("tools/commission.py", "_cmd_run"): ClaimCheck(
+    # it inside the same function's nested _go() coroutine. (Moved out of the
+    # commission.py hub with the rest of `run`, 2026-12-02.)
+    ("tools/commission_run.py", "_cmd_run"): ClaimCheck(
         same_function_markers=("WorkflowExecutor(", ".run(")
     ),
     # Mechanism #1, one hop: cmd_run() calls the module's _rig_claim() helper,
@@ -160,6 +161,13 @@ CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
     # directly before handing off to _run_hold(), which opens the ports.
     ("tools/env_hold.py", "_cmd_hold"): ClaimCheck(
         same_function_markers=("held_rig_session(",)
+    ),
+    # Mechanism #1, inline (12th site, 2026-12-02): _acquire() peeks
+    # foreign_run_lock() and then enters held_rig_session() before it writes the
+    # sweep scripts, starts the run row or connects; the executor's inline lock
+    # inside _sweep() re-enters that claim rather than taking its own.
+    ("tools/board_baseline.py", "_acquire"): ClaimCheck(
+        same_function_markers=("foreign_run_lock(", "held_rig_session(")
     ),
 }
 
@@ -349,11 +357,11 @@ def test_every_call_site_is_mock_only_claimed_or_a_named_exception():
 
     assert not unclassified, "Unclassified create_manager( site(s):\n" + "\n".join(unclassified)
 
-    # Pin the known-good baseline shape too (3 mock-only + 6 claimed + 2
-    # exception == 11), so a site silently sliding from "claimed" to
+    # Pin the known-good baseline shape too (3 mock-only + 7 claimed + 2
+    # exception == 12), so a site silently sliding from "claimed" to
     # "mock-only" (or vice versa) -- which would not trip the assertion
     # above -- is still visible as a bucket-count change.
-    assert kinds == {"mock_only": 3, "claimed": 6, "exception": 2}, kinds
+    assert kinds == {"mock_only": 3, "claimed": 7, "exception": 2}, kinds
 
 
 @pytest.mark.parametrize("gap_key", sorted(KNOWN_GAPS))

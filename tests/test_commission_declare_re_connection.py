@@ -345,10 +345,12 @@ def test_declare_row_changed_after_check_rolls_back(rows, monkeypatch, capsys):
     The WHERE clause repeats every condition the check applied, so a row another writer
     (the GUI shares this store) changed in between is not swept in by a stale check.
     """
-    import softae.tools.commission as commission
+    # The caller, `_cmd_declare_re_connection`, lives in `commission_records`, so the
+    # patch goes where it looks the name up; the hub's re-export would not reach it.
+    import softae.tools.commission_records as records
 
     ids = [rows.add(ch) for ch in (1, 2)]
-    real = commission._re_declaration_targets
+    real = records._re_declaration_targets
 
     def _check_then_change(store, mids):
         out = real(store, mids)
@@ -358,7 +360,7 @@ def test_declare_row_changed_after_check_rolls_back(rows, monkeypatch, capsys):
         store._conn.commit()
         return out
 
-    monkeypatch.setattr(commission, "_re_declaration_targets", _check_then_change)
+    monkeypatch.setattr(records, "_re_declaration_targets", _check_then_change)
 
     assert _declare(rows.project, f"{ids[0]},{ids[1]}") == EXIT_FAILED
 

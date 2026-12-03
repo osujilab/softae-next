@@ -74,6 +74,9 @@ MEASUREMENT_ROLES = (
     # it is not coerced to ``sample``, but kept out of ``COMMISSIONING_ROLES`` because it
     # derives nothing — it means nothing in the prompts or the capability ladder.
     "reference_r_misplaced_lead",
+    # A bare board's open read, one physical plate's own reference (board_baseline_spec
+    # §2.2). Recognised so it is not coerced to ``sample``; never a commissioning role.
+    "board_open",
 )
 
 #: Roles that are commissioning artifacts rather than data.
@@ -146,6 +149,8 @@ TWO_TERMINAL_ROLES = frozenset({
     # The same two-terminal measurement as ``reference_r`` — the defect is a misplaced
     # lead, not a different electrode topology — so R24 must judge it identically.
     "reference_r_misplaced_lead",
+    # An empty well read with RE tied to CE: the same open topology as ``blank_open``.
+    "board_open",
 })
 
 

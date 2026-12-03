@@ -1,0 +1,101 @@
+"""Helpers shared by the ``softae-commission`` subcommand modules.
+
+The hub is :mod:`softae.tools.commission`; this module and its siblings
+(``commission_rows``, ``commission_run``, ``commission_records``) hold the code it
+dispatches to. Siblings import from here and never from the hub: under
+``python -m softae.tools.commission`` the hub is ``__main__``, and a sibling importing it
+by name would load a second copy with its own globals, so a patch or state on one would
+not be seen through the other.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import structlog
+
+#: One logger object for the hub and every sibling, named as the hub's always was, so a
+#: test patching ``commission.logger`` reaches every caller wherever it now lives.
+logger = structlog.get_logger("softae.tools.commission")
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_DECLINED = 2
+
+
+def _parse_channels(text: str) -> list[int]:
+    """``"1, 3-6"`` → ``[1, 3, 4, 5, 6]`` — the same syntax the GUI accepts.
+
+    Also parses ``--declare-ids``. Channels and measurement ids are both "a list of
+    integers the operator types", and a second copy of this would drift from the
+    syntax the operator has already learned.
+    """
+    out: list[int] = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            out.extend(range(int(lo), int(hi) + 1))
+        else:
+            out.append(int(part))
+    seen: set[int] = set()
+    return [c for c in out if not (c in seen or seen.add(c))]
+
+
+def _open_store(args):
+    """The project store, defaulting to the one the GUI and campaigns already use.
+
+    ``--project`` was originally required, which is a bad demand to make of someone
+    standing at the rig with a jumper in one hand: the answer is not a choice, it is
+    *the same store as everything else*, and the operator has no reason to know its
+    path. Defaulting to ``[data] project_dir`` also makes ``derive`` work across
+    sessions without anyone remembering which directory the last one used — which is
+    the whole point of acquiring artifacts weeks apart.
+    """
+    from softae.config import loader
+    from softae.core.data_store import DataStore
+
+    project = args.project
+    if not project:
+        project = loader.data_project_dir()
+        # A --mock run writes synthetic spectra tagged exactly like real ones. Landing
+        # those in the production store would let a later `derive` build a calibration
+        # from simulated data with nothing in the record to say so — which happened
+        # once during development and had to be deleted by hand. Dry runs get their
+        # own store unless a project is named explicitly.
+        if getattr(args, "mock", False):
+            project = str(Path(project).expanduser() / "mock")
+    return DataStore(project, db_filename=loader.data_db_filename()), project
+
+
+def _r19_warning(re_connection: str) -> str:
+    """R19's text for an open blank not recorded tied; ``import`` and ``run`` share it."""
+    return (f"  ! R19: an open blank floats the RE unless it is tied to CE. Recorded "
+            f"re_connection = '{re_connection}'; if the jumper was in fact fitted, "
+            f"record it with --re-connection tied_to_ce.")
+
+
+def _read_spectrum(store: Any, mid: int, rel_path: str | None) -> Any | None:
+    """One row's stored spectrum, or ``None`` where the load must skip the row.
+
+    The single skip rule — no path, no file, unreadable — so ``status`` and ``derive``
+    cannot disagree about which rows exist.
+    """
+    from softae.analysis.eis_data import EISResult
+
+    if not rel_path:
+        return None
+    path = Path(store.project_dir) / rel_path
+    if not path.exists():
+        logger.warning("commissioning_spectrum_missing", measurement_id=mid,
+                       path=str(path))
+        return None
+    try:
+        return EISResult.load(path)
+    except Exception:
+        logger.warning("commissioning_spectrum_unreadable",
+                       measurement_id=mid, exc_info=True)
+        return None

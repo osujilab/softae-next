@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,6 +48,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
+
+from softae.analysis.eis.calibration import electrode_mode_ok
 
 # Read at the DEFAULT scope -- no argument. Passing ``project_dir`` here was a bug:
 # the rig is one physical object per machine, `WorkflowExecutor.run()` acquires at
@@ -70,6 +73,11 @@ from PySide6.QtWidgets import (
 # `_after_release`, which is the last gate before the spawn.
 from softae.core.rig_session import release_rig_session
 from softae.core.run_lock import break_run_lock, foreign_run_lock, read_run_lock
+from softae.gui.widgets.jumper_question import JumperQuestion
+
+# The CLI's own exit code and R19 text, imported from the hub rather than retyped, so
+# what the dialog says about a child and about an open blank cannot drift from the CLI.
+from softae.tools.commission import EXIT_DECLINED, _r19_warning
 
 if TYPE_CHECKING:
     from softae.server.manager import InstrumentManager
@@ -129,6 +137,40 @@ SEQUENCES: dict[str, dict[str, Any]] = {
 #: acquire site ever moves.
 CHILDREN_ACQUIRE_THE_LOCK = True
 
+#: How long after a spawn the dialog keeps watching the child. The refusals this exists
+#: for (a bad flag, an unarmed rig, a held lock) land within seconds of interpreter
+#: start; a real sweep runs for minutes.
+CHILD_WATCH_S = 30.0
+CHILD_POLL_MS = 1000
+
+#: PID -> handle of each child :func:`spawn_detached` started, so a caller that wants
+#: the exit code can take the handle without the function's PID return changing under
+#: its other callers (:mod:`softae.gui.campaign_launch`).
+_SPAWNED: dict[int, subprocess.Popen] = {}
+
+
+def _commission_role(spec: dict[str, Any]) -> str | None:
+    """The role a ``softae.tools.commission run <role>`` sequence acquires, else None."""
+    argv = list(spec.get("argv", []))
+    if argv[1:3] == ["softae.tools.commission", "run"] and len(argv) > 3:
+        return argv[3]
+    return None
+
+
+def _exit_meaning(argv: list[str]) -> dict[int, str]:
+    """Exit codes the CLI behind *argv* returns **only before measuring anything**.
+
+    Only ``softae.tools.commission``'s ``EXIT_DECLINED`` qualifies: ``_cmd_run``
+    returns it for a declined prompt, an unarmed rig (before the store opens, or at
+    the top of ``WorkflowExecutor.run`` before any step), and argparse exits with the
+    same code on a rejected command line. ``EXIT_FAILED`` does not — an interrupted
+    sweep returns it with partial spectra recorded — so it earns no claim.
+    """
+    if argv[:2] != ["-m", "softae.tools.commission"]:
+        return {}
+    return {EXIT_DECLINED: "returned only before any channel is measured: declined, "
+                           "rig not armed, or a rejected command line"}
+
 
 def _log_dir(project_dir: str | Path) -> Path:
     d = Path(project_dir).expanduser() / "logs"
@@ -162,6 +204,11 @@ def spawn_detached(argv: list[str], *, log_file: Path, cwd: str | None = None) -
         proc = subprocess.Popen(
             [sys.executable, *argv], stdout=fh, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, **kwargs)
+    # Handles nobody took and whose child has exited are dropped, so a long GUI
+    # session does not accumulate them.
+    for done in [p for p, h in _SPAWNED.items() if h.poll() is not None]:
+        del _SPAWNED[done]
+    _SPAWNED[proc.pid] = proc
     logger.info("headless_sequence_launched", pid=proc.pid, argv=argv,
                 log=str(log_file))
     return proc.pid
@@ -266,6 +313,11 @@ class CalibrationLauncherDialog(QDialog):
         self._timer.start(2000)
         self._refresh_state()
 
+        # A child that dies at once must not leave "Started as PID" as the last word.
+        self._watched: list[tuple[subprocess.Popen, Path, float, dict[int, str]]] = []
+        self._child_timer = QTimer(self)
+        self._child_timer.timeout.connect(self._poll_children)
+
     # ── state ────────────────────────────────────────────────────────────────
 
     def _on_sequence_changed(self, name: str) -> None:
@@ -368,22 +420,90 @@ class CalibrationLauncherDialog(QDialog):
                 return None
             argv += ["--plan", text]
         argv += ["--project", str(self._project)]
-        if "commission" in " ".join(argv):
-            argv += ["--yes"]          # the dialog already prompted
+        role = _commission_role(spec)
+        if role is not None:
+            flags = self._jumper_flags(role, str(spec.get("hint", "")))
+            if flags is None:
+                return None
+            # --yes is honest only because the jumper question was just asked: the CLI
+            # refuses it for a two-terminal role without an explicit --electrode-mode.
+            argv += [*flags, "--yes"]
         return argv
 
+    def _ask_jumper(self, role: str, install: str) -> tuple[str, str] | None:
+        """The operator's ``(electrode_mode, re_connection)``; None if cancelled."""
+        question = JumperQuestion(role, install, self)
+        if question.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return question.answers()
+
+    def _jumper_flags(self, role: str, install: str) -> list[str] | None:
+        """Ask, then refuse what the CLI would refuse — before anything is released.
+
+        Cancelled means undeclared, and undeclared launches nothing: there is no
+        default to fall back on. The refusal is :func:`electrode_mode_ok`, the
+        predicate the CLI guard and the store both enforce, so it cannot drift from
+        theirs.
+        """
+        answer = self._ask_jumper(role, install)
+        if answer is None:
+            return None
+        mode, re_connection = answer
+        ok, why = electrode_mode_ok(role, mode)
+        if not ok:
+            QMessageBox.warning(
+                self, "Not launched",
+                f"{why}\n\nThe command-line run refuses {mode}-electrode for "
+                f"'{role}', so nothing was launched.")
+            return None
+        if not self._open_blank_confirmed(role, re_connection):
+            return None
+        return ["--electrode-mode", mode, "--re-connection", re_connection]
+
+    def _open_blank_confirmed(self, role: str, re_connection: str) -> bool:
+        """R19, warn only: the CLI's condition and text, shown where the question was.
+
+        With ``--yes`` the CLI's own warning goes to the detached child's log, which
+        nobody reads before the sweep runs. The answer stands if the operator proceeds:
+        R19 is a warning by standing ruling, never a refusal.
+        """
+        if role != "blank_open" or re_connection == "tied_to_ce":
+            return True
+        reply = QMessageBox.warning(
+            self, "Open blank — RE not tied to CE",
+            f"{_r19_warning(re_connection).strip()}\n\n"
+            f"Yes launches with '{re_connection}' recorded. Cancel goes back; "
+            "nothing is released or launched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _refused_busy(self) -> bool:
+        """Warn and return True if somebody **else** holds the rig.
+
+        Foreign only — our own session claim is not a second owner, it is what we are
+        about to give back.
+        """
+        lock = foreign_run_lock()
+        if lock is None:
+            return False
+        QMessageBox.warning(self, "Rig is busy", lock.describe())
+        self._refresh_state()
+        return True
+
     def _on_launch(self) -> None:
+        # The button reflects a 2 s poll. Checked before the jumper question so an
+        # operator is not asked about the bench only to be told the rig is busy...
+        if self._refused_busy():
+            return
         argv = self._argv()
         if argv is None:
             return
-
-        # The button reflects a 2 s poll; this is the check that decides. Foreign
-        # only — our own session claim is not a second owner, it is what we are
-        # about to give back.
-        lock = foreign_run_lock()
-        if lock is not None:
-            QMessageBox.warning(self, "Rig is busy", lock.describe())
-            self._refresh_state()
+        # ...and again after it, because this is the check that decides: the question
+        # is modal and may stay open for minutes, and a foreign claim taken meanwhile
+        # must refuse here, before our instruments are disconnected for nothing.
+        if self._refused_busy():
             return
 
         try:
@@ -504,11 +624,47 @@ class CalibrationLauncherDialog(QDialog):
             return
 
         self._append(f"launched PID {pid}\n  log: {log_file}")
+        self._watch_child(pid, log_file, argv)
         QMessageBox.information(
             self, "Running",
             f"Started as PID {pid}.\n\nIt keeps running if you close this dialog or "
             f"the application.\n\nLog:\n{log_file}")
         self._refresh_state()
+
+    def _watch_child(self, pid: int, log_file: Path,
+                     argv: list[str] | None = None) -> None:
+        """Poll *pid*'s handle for :data:`CHILD_WATCH_S`; started before the modal
+        "Running" box so an early exit is already in the log when it closes."""
+        proc = _SPAWNED.pop(pid, None)
+        if proc is None:
+            return
+        self._watched.append(
+            (proc, log_file, time.monotonic(), _exit_meaning(argv or [])))
+        self._child_timer.start(CHILD_POLL_MS)
+
+    def _poll_children(self) -> None:
+        """Say what is known about an exit: its code, when, and where the log is.
+
+        Not "the sequence did not run": a non-zero exit 25 s in may be a sweep that
+        failed or was interrupted part-way. Only a code the CLI returns exclusively
+        before measuring earns more (:func:`_exit_meaning`).
+        """
+        still = []
+        for proc, log_file, started, meaning in self._watched:
+            rc = proc.poll()
+            elapsed = time.monotonic() - started
+            if rc is None and elapsed < CHILD_WATCH_S:
+                still.append((proc, log_file, started, meaning))
+            elif rc is None:
+                self._append(f"PID {proc.pid} still running after {elapsed:.0f} s; "
+                             f"no longer watched here.\n  log: {log_file}")
+            else:
+                note = f" ({meaning[rc]})" if rc in meaning else ""
+                self._append(f"PID {proc.pid} exited with code {rc} after "
+                             f"{elapsed:.0f} s{note}; read the log: {log_file}")
+        self._watched = still
+        if not still:
+            self._child_timer.stop()
 
     def _append(self, text: str) -> None:
         self._log.appendPlainText(text)
@@ -522,4 +678,5 @@ class CalibrationLauncherDialog(QDialog):
         # so a third party that tries to start a run mid-sequence is refused rather
         # than colliding.
         self._timer.stop()
+        self._child_timer.stop()
         super().closeEvent(event)

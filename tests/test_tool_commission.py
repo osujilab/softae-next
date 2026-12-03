@@ -148,7 +148,10 @@ class TestManagerConstruction:
         from softae.server.manager import InstrumentManager
 
         assert not hasattr(InstrumentManager, "from_config")
-        for module in ("softae.tools.commission", "softae.tools.campaign"):
+        # `commission_run` holds commission's `_cmd_run`, the call site this guards;
+        # scanning only the hub would pass without reading it.
+        for module in ("softae.tools.commission", "softae.tools.commission_run",
+                       "softae.tools.campaign"):
             source = Path(__import__(module, fromlist=["x"]).__file__).read_text(
                 encoding="utf-8")
             calls = [ln for ln in source.splitlines()
