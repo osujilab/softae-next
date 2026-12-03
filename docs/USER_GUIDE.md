@@ -1132,11 +1132,19 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 | `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
 | `history` | `--fixture`, `--project` |
 | `invalidate` | `--ids "4583,3487-3488"` (req), `--reason TEXT` or `--undo` (one required), `--project` |
+| `declare-re-connection` | `--ids "4600-4631"` (req), `--re-connection {tied_to_ce,…}` (req; not `unverified`), `--reason TEXT` (req), `--project` |
 
 `invalidate` marks commissioning rows that were recorded with the part not in circuit (a "short"
 that is really an open), so `derive` skips them and prints their ids; `status` lists them per role
 and `--undo` restores them. It changes nothing else about the row, refuses `sample` and
 `drift_repeat` ids, and writes nothing if any id in the call is refused.
+
+`declare-re-connection` corrects `re_connection` on stored open blanks whose jumper was fitted but
+recorded `unverified` (opens taken by `run` before 2026-12-02). It first prints the store it acts
+on (`store: <project dir>`; without `--project` that is the `[data] project_dir` default). It
+changes only valid `blank_open` rows still `unverified`, writes nothing if any id fails that, prints
+each row's transition, and re-derives nothing. The reason is recorded as a `commissioning` run whose annotation names the ids,
+the states and the reason. There is no `--undo`.
 
 `--fixture` and `--project` must match across `run`, `import` and `derive`, or `derive` looks for
 spectra where none were written. On `run`, `--yes` skips the hardware-in-place prompt and `--mock`
@@ -1158,6 +1166,12 @@ before the hardware prompt and recorded as typed.
 The phase floor at a spectrum's |Z| is the larger phase figure of the nearest `reference_r` rows
 below and above it. Reference reads of one nominal value (within 3 % in |Z|) act as one row carrying
 the largest phase figure among them; a running GUI picks this rule up on restart.
+
+A short blank reading outside **6–9 Ω** (the seated-jumper band measured on mux16) is warned about,
+never refused: `run blank_short` names each short it just recorded that falls outside the band, or
+that `derive` will refuse, and `derive` names each applied short outside it and leaves the derived
+constants unchanged. High usually means contact resistance at the jumper: re-seat it and re-run
+`blank_short`, since the newer short on a channel replaces the older one (or `invalidate` the row).
 
 An open blank is judged only on its points at or above 100 Hz, the band its stray capacitance is read from, so a correct open that goes over range at the bottom of a long preset (Extended, Longest) is still usable, while one over range inside that band, or one with fewer than two points in it, is refused.
 

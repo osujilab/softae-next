@@ -31,8 +31,21 @@ def derive_short(f: np.ndarray, Z: np.ndarray) -> tuple[float, float]:
     """``(R_fixture, L_lead)`` from a shorted channel.
 
     ``R`` is the median ``Re Z`` — median rather than mean because a single railed
-    point should not move a fixture constant. ``L`` comes from the slope of
-    ``Im Z`` against ``ω``, which is what a series inductance *is*.
+    point should not move a fixture constant. ``L`` is the slope of ``Im Z`` against
+    ``ω`` through the origin, which is what a series inductance *is*, fitted by least
+    **absolute** deviations: the ω-weighted median of the per-point ``Im Z / ω``.
+
+    Least squares was right about the noise (roughly constant in ``Im Z``) and wrong
+    about its breakdown: a point's pull was ``ω·Im Z``, unbounded, so on short blank
+    4632 one railed point at 21 Hz drove a 1 µH lead to −17 µH and the blank was
+    refused. Under absolute deviations a point weighs ω however wild it is — below
+    100 Hz, where ``ωL`` is buried in the noise anyway, that is under 0.05 % of the
+    weight on every valid stored short — and a wild point near the top moves the median
+    by one rank onto an honest neighbour, provided it holds under half the weight (the
+    top point holds 20–33 % on the valid stored shorts; a sweep of ≲3 points per decade
+    would not). An exact half-weight tie takes the lower ratio. On clean ``R + jωL``
+    every ratio is ``L``, so the estimate is exact. See
+    ``docs/SubAgent docs/short_inductance_fit_spec.md``.
 
     R11 exists because F5 recorded fitted inductances of 400–500 µH against a short
     blank's true 4.18 µH: a HF phase artifact absorbed as inductance. Measuring L here
@@ -50,11 +63,13 @@ def derive_short(f: np.ndarray, Z: np.ndarray) -> tuple[float, float]:
     im = Zc.imag[good]
     if omega.size < 2:
         return R, float("nan")
-    # Slope through the origin: L = <ωX>/<ω²>, least squares with no intercept, since
-    # a short has no reason to carry one and fitting one absorbs real inductance.
-    denom = float(np.sum(omega ** 2))
-    L = float(np.sum(omega * im) / denom) if denom > 0 else float("nan")
-    return R, L
+    # No intercept: a short has no reason to carry one, and fitting one absorbs real
+    # inductance. Σ|X − ωL| = Σ ω·|X/ω − L|, so the minimiser is the weighted median.
+    ratio = im / omega
+    order = np.argsort(ratio)
+    cumulative = np.cumsum(omega[order])
+    k = int(np.searchsorted(cumulative, 0.5 * cumulative[-1]))
+    return R, float(ratio[order][k])
 
 
 #: Low edge of the open blank's judged band, shared by :func:`derive_open` (the verdict)

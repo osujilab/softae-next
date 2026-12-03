@@ -71,6 +71,21 @@ def mux16_table() -> PhaseAccuracyTable:
     )
 
 
+def _bracketed_eps(z_rows, eps_rows, z):
+    """``(lower row, upper row, ε)``: ε linear in ``log10|Z|`` between the rows bracketing *z*.
+
+    Written out by hand rather than through ``np.interp`` or ``epsilon_deg``, so the
+    expectation does not share a code path with the lookup it checks. Raises when *z* is
+    not strictly inside the table — a clamp is not an interpolation.
+    """
+    rows = sorted(zip(z_rows, eps_rows))
+    for (lo_z, lo_eps), (hi_z, hi_eps) in zip(rows, rows[1:]):
+        if lo_z <= z < hi_z:
+            frac = (math.log10(z) - math.log10(lo_z)) / (math.log10(hi_z) - math.log10(lo_z))
+            return (lo_z, lo_eps), (hi_z, hi_eps), lo_eps + frac * (hi_eps - lo_eps)
+    raise AssertionError(f"|Z| = {z:.4g} Ω is not strictly inside the table")
+
+
 # ── Synthetic construction ───────────────────────────────────────────────────
 
 F = np.logspace(0.0, 5.0, 41)
@@ -418,12 +433,30 @@ class TestRealOpenBlanks:
 
     def test_s2_on_a_real_blank_interpolates_inside_the_committed_table(
             self, ch25, mux16_table):
-        margin = M.tand_margin(ch25[0], ch25[1], mux16_table)
+        # The spectrum side is pinned; the table side is recomputed from the table, because
+        # mux16.toml is re-derived as the bench adds rows and its eps at 3.86e7 Ω moves
+        # with them. A pinned ε would test the table's revision, not the lookup.
+        f, Z = ch25
+        margin = M.tand_margin(f, Z, mux16_table)
         assert margin.characterised
         assert not M.eps_is_clamped(mux16_table, margin.z_at_min)
         assert margin.z_at_min == pytest.approx(3.86e7, rel=0.01)
-        assert margin.eps_deg == pytest.approx(1.3517, rel=1e-3)
-        assert margin.margin == pytest.approx(0.593, rel=0.01)
+
+        (lo_z, lo_eps), (hi_z, hi_eps), eps_expected = _bracketed_eps(
+            mux16_table.z_ohm, mux16_table.eps_deg, margin.z_at_min)
+        assert lo_z < margin.z_at_min < hi_z
+        assert margin.eps_deg == pytest.approx(eps_expected, rel=1e-9)
+        # Strictly between the bracketing rows: an endpoint- or nearest-row lookup lands
+        # exactly on one of them, which no tolerance on the line above would forgive.
+        assert min(lo_eps, hi_eps) < margin.eps_deg < max(lo_eps, hi_eps)
+
+        # tan δ = Z'/(−Z''), minimised over the points where it is positive and finite.
+        tand = Z.real / -Z.imag
+        k = int(np.nanargmin(np.where(np.isfinite(tand) & (tand > 0), tand, np.nan)))
+        assert tand[k] == pytest.approx(0.0140, rel=1e-3)
+        assert abs(Z[k]) == pytest.approx(margin.z_at_min, rel=1e-12)
+        assert margin.margin == pytest.approx(
+            tand[k] / math.tan(math.radians(eps_expected)), rel=1e-9)
 
     def test_s2_on_the_other_real_blank_is_clamped_to_the_tables_last_point(
             self, ch17, mux16_table):

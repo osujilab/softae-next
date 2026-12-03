@@ -35,13 +35,19 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
 
-from softae.analysis.eis.calibration import COMMISSIONING_ROLES, short_is_plausible
+from softae.analysis.eis.calibration import (
+    COMMISSIONING_ROLES,
+    SHORT_R_BAND_HI_OHM,
+    SHORT_R_BAND_LO_OHM,
+    short_is_plausible,
+    short_resistance_in_band,
+)
 from softae.core.deposition_steps import eis_measure_step
 from softae.workflows.workflow_model import Workflow, WorkflowStep
 
@@ -272,6 +278,36 @@ def phase_reference_is_plausible(
     return True, ""
 
 
+def _warn_shorts_out_of_band(
+    R_short: dict[int, float],
+    source_id: dict[int, int | None],
+    notify: Callable[[str], None] | None,
+) -> None:
+    """One warning naming every APPLIED short outside the seated-contact band.
+
+    Warn only: nothing here touches what is derived. *R_short* must be the short loop's
+    own result, before channel inheritance, so each short is named once at its source.
+    """
+    offending: list[tuple[int, int | None, float, str]] = []
+    for ch, R in sorted(R_short.items()):
+        ok, why = short_resistance_in_band(R)
+        if not ok:
+            offending.append((ch, source_id.get(ch), R, why))
+    if not offending:
+        return
+    logger.warning("commissioning_short_resistance_out_of_band",
+                   channels=[ch for ch, _mid, _R, _why in offending],
+                   measurement_ids=[mid for _ch, mid, _R, _why in offending],
+                   R_ohm=[R for _ch, _mid, R, _why in offending],
+                   band_ohm=[SHORT_R_BAND_LO_OHM, SHORT_R_BAND_HI_OHM],
+                   reasons=[why for _ch, _mid, _R, why in offending],
+                   msg="warn only — derived unchanged")
+    if notify is None:
+        return
+    for ch, mid, _R, why in offending:
+        notify(f"short blank ch{ch} #{mid if mid is not None else '?'}: {why}")
+
+
 def derive_calibration(
     artifacts: dict[str, list[Any]],
     *,
@@ -284,6 +320,7 @@ def derive_calibration(
     representative_channel: int | None = None,
     all_channels: Sequence[int] | None = None,
     electrode_modes: dict[str, str] | None = None,
+    notify: Callable[[str], None] | None = None,
 ) -> Any:
     """Turn acquired commissioning spectra into a :class:`CalibrationSet`.
 
@@ -315,6 +352,10 @@ def derive_calibration(
     not "any artifact": a channel measured open but never shorted inherits its series
     pair and is listed as doing so, which means ``channels_assumed`` and
     ``channels_measured`` are **not** disjoint.
+
+    *notify*, when given, receives one human-readable line per warn-only finding the
+    caller should show the operator (today: an applied short outside the seated-contact
+    band). It never changes what is derived.
     """
     from softae.analysis.eis.calibration import (
         CalibrationSet,
@@ -390,6 +431,7 @@ def derive_calibration(
     measured: set[int] = set()
 
     rejected_shorts: list[tuple[int, str]] = []
+    short_source: dict[int, int | None] = {}
     for acq in artifacts.get("blank_short", []):
         ch, f, Z = acq.channel, acq.freq_hz, acq.Z
         R, L = derive_short(f, Z)
@@ -405,6 +447,7 @@ def derive_calibration(
             continue
         R_short[int(ch)] = R
         L_lead[int(ch)] = L
+        short_source[int(ch)] = acq.measurement_id
         measured.add(int(ch))
 
     if rejected_shorts and not R_short:
@@ -414,6 +457,7 @@ def derive_calibration(
                 f"ch{ch}: {reason}" for ch, reason in rejected_shorts)
             + "\nCheck the jumper and the channel selection, then re-run."
         )
+    _warn_shorts_out_of_band(R_short, short_source, notify)
 
     for acq in artifacts.get("blank_open", []):
         ch, f, Z = acq.channel, acq.freq_hz, acq.Z

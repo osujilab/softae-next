@@ -31,6 +31,7 @@ at 3.800°, headline now the 4.536° capacitive row); only
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -419,11 +420,36 @@ class TestTheCapacitiveCheckFlagsWithoutDeciding:
         assert fired == [1.0e3, 1.0e4, FILM_Z_OHM, 1.0e5]
 
 
+#: What the DataStore says about every acquisition the committed asset has carried rows
+#: from: ``measurement_id: (role, nominal_value)``, transcribed read-only on 2026-12-02.
+#: Literal on purpose: the tests never open the store, and neither a row's role nor its
+#: part's nominal can be recovered from the asset. A re-derive that brings in a NEW
+#: acquisition fails the tests that use this by name, until its two facts are added.
+COMMITTED_SOURCE_FACTS: dict[int, tuple[str, float]] = {
+    4291: ("reference_r", 100.0),
+    4292: ("reference_r", 1.0e3),
+    3898: ("reference_r", 1.0e4),
+    4293: ("reference_r", 1.0e5),       # ch25
+    4593: ("reference_r", 1.0e5),       # ch11
+    4595: ("reference_r", 1.0e5),       # ch19
+    4599: ("reference_r", 1.0e5),       # ch27
+    3896: ("reference_r", 2.2e5),
+    3897: ("reference_r", 1.0e7),
+    3491: ("reference_cap", 1.0e-10),   # ch25
+    3492: ("reference_cap", 1.0e-10),   # ch25, a re-sweep of 3491's part
+    3493: ("reference_cap", 1.0e-9),    # ch25; ruled invalid 2026-12-02 (two-level spectrum)
+    4634: ("reference_cap", 1.0e-10),   # ch27, a second 100 pF part
+}
+#: The commissioning role each per-row load class is measured on.
+ROLE_OF_LOAD_KIND = {"resistive": "reference_r", "capacitive": "reference_cap"}
+
+
 class TestTheCommittedAssetOnceItIsReDerived:
-    """Against ``calibration/eis/mux16.toml`` itself, as re-derived on 2026-12-01.
+    """Against ``calibration/eis/mux16.toml`` itself, as it stands after any re-derive.
 
     Expected values are recomputed here from the rows they come from, by the rule under
-    test, rather than copied from the floor the code returns.
+    test (or by the production selection, where one exists), rather than copied from the
+    floor the code returns or pinned to whichever row a particular re-derive produced.
     """
 
     def _committed(self) -> CalibrationSet:
@@ -453,34 +479,50 @@ class TestTheCommittedAssetOnceItIsReDerived:
         assert env.floor_at(1.0e7).rows_used == (3897,)
 
     def test_the_committed_rows_carry_the_provenance_the_derive_knew(self):
-        rows = self._committed().phase_acc.rows()
+        """Every row names a real acquisition of the role its own load class comes from.
 
-        # 2026-12-01: the 22 rows of 2026-09-20 plus three 100 kOhm reference_r rows
-        # (4593, 4595, 4599), each contributing one resistive row.
-        assert len(rows) == 22 + 3
-        resistive = {mid for _z, _e, kind, mid in rows if kind == "resistive"}
-        capacitive = {mid for _z, _e, kind, mid in rows if kind == "capacitive"}
-        assert resistive <= {4291, 4292, 3898, 4293, 3896, 3897, 4593, 4595, 4599}
-        assert capacitive <= {3491, 3492, 3493}
-        # id 1933 measured 26.22 nF against a 100 pF marking at eps 29-59 deg;
-        # `phase_reference_is_plausible` refused it, so it is in neither set.
-        assert 1933 not in resistive | capacitive
-
-    def test_the_committed_table_publishes_the_headline_rows_own_load_kind(self):
-        """The headline is the largest-ε row, and its load kind is that row's own.
-
-        The table's scalar ``load`` is last-branch-wins and once called the 6.120° 10 MΩ
-        resistor anchor "capacitive". Since the 2026-12-01 re-derive the 10 MΩ row reads
-        3.800°, so the largest ε is the 4.536° row of reference capacitor 3492 at
-        3.015e7 Ω, and the headline must now say capacitive — the same property, with
-        the opposite answer, so a hardcoded "resistive" would now be the mislabel.
+        Checked against the store facts and the asset's own ``[sources]``, not against
+        the id list one re-derive happened to use (2026-12-02 swapped 3493 for 4634).
         """
         cal = self._committed()
-        env = cal.envelope()
-        z, eps, kind, _mid = max(cal.phase_acc.rows(), key=lambda r: r[1])
+        rows = cal.phase_acc.rows()
 
-        assert eps == pytest.approx(4.5356, rel=1e-4)
-        assert kind == "capacitive"
-        assert env.phase_noise_deg == eps
-        assert env.phase_noise_at_ohm == z
-        assert env.phase_noise_load == kind
+        # All-or-nothing: every tabulated point carries a class and a provenance id.
+        assert rows and len(rows) == len(cal.phase_acc.z_ohm)
+        ids = {mid for _z, _e, _kind, mid in rows}
+        # id 1933 measured 26.22 nF against a 100 pF marking at eps 29-59 deg;
+        # `phase_reference_is_plausible` refused it, so no row may name it.
+        assert 1933 not in ids
+        unknown = ids - COMMITTED_SOURCE_FACTS.keys()
+        assert not unknown, f"transcribe role and nominal_value for {sorted(unknown)}"
+        for _z, _e, kind, mid in rows:
+            assert COMMITTED_SOURCE_FACTS[mid][0] == ROLE_OF_LOAD_KIND[kind], (mid, kind)
+        # The asset agrees with itself: the reference [sources] names for each role
+        # contributed rows of that role's class, and no blank contributed any row.
+        for kind, role in ROLE_OF_LOAD_KIND.items():
+            assert cal.sources[role] in {m for _z, _e, k, m in rows if k == kind}, role
+        assert not ids & {v for k, v in cal.sources.items() if k.startswith("blank_")}
+
+    def test_the_committed_table_publishes_the_headline_rows_own_load_kind(self):
+        """The headline is one row, and its load kind is that row's own.
+
+        The table's scalar ``load`` is last-branch-wins and once called the 6.120° 10 MΩ
+        resistor anchor "capacitive". WHICH row heads the table is the production
+        selection's call (``_headline_phase_row``) and moves with re-derives — 10 MΩ
+        resistor, then capacitor 3492 (2026-12-01), then capacitor 4634 (2026-12-02).
+        What is pinned is that ε, |Z| and load kind all come from that one row. The
+        committed scalar has agreed with the headline row since 2026-12-01, which cannot
+        tell the row's kind from the scalar, so the scalar is also flipped in memory.
+        """
+        cal = self._committed()
+        idx = cal._headline_phase_row()
+        assert idx is not None, "the committed table must have a usable headline row"
+        z, eps, kind, _mid = cal.phase_acc.rows()[idx]
+        other = {"resistive": "capacitive", "capacitive": "resistive"}[kind]
+        flipped = replace(cal, phase_acc=replace(cal.phase_acc, load=other))
+
+        for variant in (cal, flipped):
+            env = variant.envelope()
+            assert env.phase_noise_deg == eps
+            assert env.phase_noise_at_ohm == z
+            assert env.phase_noise_load == kind, f"table scalar {variant.phase_acc.load!r}"

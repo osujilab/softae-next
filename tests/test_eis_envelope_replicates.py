@@ -31,7 +31,12 @@ from softae.analysis.eis.envelope import (
     replicate_groups,
 )
 from softae.analysis.eis.report import decide_report_mode
-from tests.test_eis_phase_floor_rows import CELL, FILM_Z_OHM, _spectrum_at
+from tests.test_eis_phase_floor_rows import (
+    CELL,
+    COMMITTED_SOURCE_FACTS,
+    FILM_Z_OHM,
+    _spectrum_at,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -248,29 +253,36 @@ def test_class_consistency_compares_grouped_capacitive_against_grouped_resistive
 def test_replicate_tolerance_partitions_the_committed_table_by_nominal():
     """The tolerance must fit real data (``SUBAGENT_RULES`` §3.2), not only fixtures.
 
-    The nominal map is literal, transcribed from the DataStore's ``nominal_value`` — the
-    test never reads the store.
+    The nominal map is literal, transcribed from the DataStore's ``nominal_value``
+    (``COMMITTED_SOURCE_FACTS``) — the test never reads the store. Two directions:
+    no group spans two nominals (no over-merging), and a resistor — whose |Z| is its
+    nominal at every frequency — forms exactly one group per nominal however many
+    channels read it (no under-merging). A capacitor's |Z| moves with frequency, so for
+    capacitive rows only the first direction is a prediction: on 2026-12-02 the 100 pF
+    reads 3491/3492 (ch25) merge at three decades, and 4634 (ch27) joins them at two.
     """
     env = _committed_envelope()
+    ids = {r.source_measurement_id for r in env.phase_rows}
+    unknown = ids - COMMITTED_SOURCE_FACTS.keys()
+    assert not unknown, f"transcribe nominal_value for {sorted(unknown)}"
+    nominal = {mid: facts[1] for mid, facts in COMMITTED_SOURCE_FACTS.items()}
+    groups = {kind: replicate_groups(_rows(env, kind))
+              for kind in ("resistive", "capacitive")}
 
-    resistive = [frozenset(r.source_measurement_id for r in g)
-                 for g in replicate_groups(_rows(env, "resistive"))]
-    assert resistive == [
-        {4291},                         # 100 Ω
-        {4292},                         # 1 kΩ
-        {3898},                         # 10 kΩ
-        {4293, 4593, 4595, 4599},       # 100 kΩ, four channels
-        {3896},                         # 220 kΩ
-        {3897},                         # 10 MΩ
-    ]
+    # Premise (§3.2): real data reaches the merging branch at all.
+    assert any(len(g) > 1 for gs in groups.values() for g in gs)
+    for kind, gs in groups.items():
+        for g in gs:
+            parts = {nominal[r.source_measurement_id] for r in g}
+            assert len(parts) == 1, f"{kind} group spans nominals {sorted(parts)}"
 
-    capacitive = replicate_groups(_rows(env, "capacitive"))
-    merged = [frozenset(r.source_measurement_id for r in g) for g in capacitive if len(g) > 1]
-    # Only the 3491/3492 re-sweeps of the one 100 pF part merge, at three decades.
-    assert merged == [{3491, 3492}] * 3
-    # 1 nF at 2.342 MΩ and 100 pF at 2.444 MΩ are 4.35 % apart: two parts, not one.
-    near = next(g for g in capacitive if any(2.3e6 < r.z_ohm < 2.36e6 for r in g))
-    assert [r.source_measurement_id for r in near] == [3493]
+    resistive = {frozenset(r.source_measurement_id for r in g) for g in groups["resistive"]}
+    by_nominal: dict[float, set[int]] = {}
+    for r in _rows(env, "resistive"):
+        by_nominal.setdefault(nominal[r.source_measurement_id], set()).add(
+            r.source_measurement_id)
+    assert len(groups["resistive"]) == len(by_nominal)
+    assert resistive == {frozenset(mids) for mids in by_nominal.values()}
 
 
 def test_floor_at_committed_film_floor_is_the_100k_group_maximum():

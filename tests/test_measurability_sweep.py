@@ -51,6 +51,7 @@ import csv
 import json
 import math
 import sqlite3
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -1248,9 +1249,12 @@ def test_sweep_over_the_real_ch25_blank_emits_its_measured_scalars(tmp_path):
     """A healthy RE/CE-tied open PCB blank from 2026-08-06 — the source spectrum for the
     committed ``mux16.toml`` — swept end to end.
 
-    The values are the ones measured from that file and asserted in the engine's own
-    tests: lift 1.42x over a 2.49-decade plateau at 50 pF, tan δ margin 0.593 against an
-    interpolated ε at 3.86x10^7 Ω, and 6 of 35 points outside the passive quadrant. The
+    The spectrum's own values are pinned, as measured from that file and asserted in the
+    engine's own tests: lift 1.42x over a 2.49-decade plateau at 50 pF, minimum tan δ
+    0.0140 at 3.86x10^7 Ω, and 6 of 35 points outside the passive quadrant. ε and the
+    margin are **not** pinned: they are properties of the phase table as much as of the
+    spectrum, and the table is re-derived as the bench adds rows, so they are recomputed
+    here from the table file and the spectrum file, read without the sweep's loaders. The
     row is inserted with an **absolute** path, which is also how the eight absolute-path
     rows in the live store resolve.
     """
@@ -1269,11 +1273,37 @@ def test_sweep_over_the_real_ch25_blank_emits_its_measured_scalars(tmp_path):
     assert row.s2_provisional is False
     assert row.eps_clamped is False
     assert row.s2_z_at_min_ohm == pytest.approx(3.86003e7, rel=1e-4)
-    assert row.s2_eps_deg == pytest.approx(1.35166, rel=1e-4)
-    assert row.s2_margin == pytest.approx(0.59348, rel=1e-4)
+
+    tand_min, eps_expected = _ch25_s2_expected(row.s2_z_at_min_ohm)
+    assert tand_min == pytest.approx(0.0140, rel=1e-3)
+    assert row.s2_eps_deg == pytest.approx(eps_expected, rel=1e-9)
+    assert row.s2_margin == pytest.approx(
+        tand_min / math.tan(math.radians(eps_expected)), rel=1e-9)
 
     assert row.s3_n_negative == 6
     assert row.s3_frac == pytest.approx(6 / 35, rel=1e-9)
+
+
+def _ch25_s2_expected(z_at_min: float) -> tuple[float, float]:
+    """``(min tan δ, ε)`` for the ch25 blank, from the two files rather than the sweep.
+
+    The table is read with ``tomllib`` and ε is interpolated by hand, linearly in
+    ``log10|Z|`` between the two rows that bracket *z_at_min* — the same construction
+    :func:`_s2_expected` writes out for the synthetic table. Raises unless *z_at_min* is
+    strictly inside the table, so a clamped lookup cannot be what this reproduces.
+    """
+    result = EISResult.load(CH25_BLANK)
+    tand = result.z_real / result.z_imag_neg
+    tand_min = float(np.min(tand[np.isfinite(tand) & (tand > 0)]))
+
+    pa = tomllib.loads((REPO_CALIBRATION / "mux16.toml").read_text(encoding="utf-8"))
+    rows = sorted(zip(pa["phase_acc"]["z_ohm"], pa["phase_acc"]["eps_deg"]))
+    for (lo_z, lo_e), (hi_z, hi_e) in zip(rows, rows[1:]):
+        if lo_z <= z_at_min < hi_z:
+            span = math.log10(hi_z) - math.log10(lo_z)
+            eps = lo_e + (math.log10(z_at_min) - math.log10(lo_z)) / span * (hi_e - lo_e)
+            return tand_min, eps
+    raise AssertionError(f"|Z| = {z_at_min:.4g} Ω is not strictly inside mux16.toml")
 
 
 @requires_ch25_blank

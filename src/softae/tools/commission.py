@@ -12,6 +12,7 @@ The subcommands map onto the things an operator actually does::
     softae-commission derive --fixture mux16     # spectra -> CalibrationSet -> TOML
     softae-commission history --fixture mux16    # successive sets = drift
     softae-commission invalidate --ids 4583 --reason "jumper not seated"
+    softae-commission declare-re-connection --ids 4600 --re-connection tied_to_ce --reason "…"
 
 ``run`` acquires and tags; ``derive`` reads the tagged spectra back and writes the
 canonical ``calibration/eis/<fixture_id>.toml``. They are separate because acquisition
@@ -248,6 +249,37 @@ def _resolve_re_connection(
                           else "from --electrode-mode two")
 
 
+def _warn_acquired_shorts(store: Any, run_id: str) -> None:
+    """Judge the shorts this run just recorded, while the jumper can still be re-seated.
+
+    Warn only, and the same two judgements ``derive`` makes: a short it will refuse is
+    named as such, and an accepted one outside the seated-contact band gets the band's
+    advice. Nothing is derived or written here.
+    """
+    from softae.analysis.eis.calibration import (
+        derive_short,
+        short_is_plausible,
+        short_resistance_in_band,
+    )
+
+    rows = store._conn.execute(
+        "SELECT measurement_id, channel, eis_file_path FROM measurements "
+        "WHERE run_id = ? AND role = 'blank_short' ORDER BY measurement_id",
+        (run_id,)).fetchall()
+    for mid, channel, rel_path in rows:
+        eis = _read_spectrum(store, mid, rel_path)
+        if eis is None:
+            continue
+        R, L = derive_short(eis.frequency, eis.z_complex)
+        ok, why = short_is_plausible(R, L)
+        if not ok:
+            why = f"derive will refuse this short: {why}"
+        else:
+            ok, why = short_resistance_in_band(R)
+        if not ok:
+            print(f"  ⚠ short blank ch{channel} #{mid}: {why}")
+
+
 def _cmd_run(args) -> int:
     from softae.workflows.workflow_executor import WorkflowExecutor
 
@@ -470,6 +502,8 @@ def _cmd_run(args) -> int:
         return EXIT_FAILED
     else:
         finalize("done")
+        if args.role == "blank_short":
+            _warn_acquired_shorts(store, run_id)
     finally:
         # The catch-all, and it must run before `store.close()` — a closed
         # connection cannot record anything. Idempotent, so it is a no-op unless
@@ -913,6 +947,7 @@ def _cmd_derive(args) -> int:
         _warn_missing_nominals(artifacts, nominals, overrides)
         _warn_open_re_connection(store, args.fixture, artifacts.get("blank_open", []))
 
+        notes: list[str] = []
         try:
             cal = derive_calibration(
                 artifacts,
@@ -925,6 +960,7 @@ def _cmd_derive(args) -> int:
                 all_channels=_parse_channels(args.channels) if args.channels else None,
                 representative_channel=args.representative,
                 electrode_modes=modes,
+                notify=notes.append,
             )
         except CommissioningError as exc:
             # A setup mistake, not a crash: the operator can fix it and re-run, so
@@ -933,6 +969,12 @@ def _cmd_derive(args) -> int:
             print(str(exc), file=sys.stderr)
             return EXIT_FAILED
 
+        if notes:
+            print()
+            for line in notes:
+                print(f"  ⚠ {line}")
+            print("    Derived unchanged (warn only). A newer short on the channel "
+                  "replaces it; or mark the row with softae-commission invalidate.")
         print()
         print(cal.describe())
         print()
@@ -1045,6 +1087,114 @@ def _cmd_invalidate(args) -> int:
     return EXIT_OK
 
 
+# ── declare-re-connection ────────────────────────────────────────────────────
+
+#: The only rows the declaration may change, as SQL. The check and the UPDATE both use
+#: it, so a row that stops qualifying in between is left alone rather than swept in.
+_DECLARABLE = ("role = 'blank_open' AND re_connection = 'unverified' "
+               "AND invalid_reason IS NULL")
+
+
+class _RowsMoved(Exception):
+    """The UPDATE matched fewer rows than the check approved; rolls the call back."""
+
+
+def _re_declaration_targets(store: Any, ids: list[int]) -> tuple[list[dict], list[str]]:
+    """The rows *ids* name, and every reason each refused id may not be declared."""
+    rows: list[dict] = []
+    refusals: list[str] = []
+    for mid in ids:
+        row = store._conn.execute(
+            "SELECT measurement_id, role, channel, timestamp, re_connection, "
+            "invalid_reason FROM measurements WHERE measurement_id = ?",
+            (mid,)).fetchone()
+        if row is None:
+            refusals.append(f"#{mid}: no such measurement")
+            continue
+        why = []
+        if row["role"] != "blank_open":
+            why.append(f"role '{row['role']}', not blank_open")
+        if row["re_connection"] != "unverified":
+            why.append(f"re_connection is '{row['re_connection']}', not 'unverified'")
+        if row["invalid_reason"] is not None:
+            why.append(f"marked invalid ({row['invalid_reason']!r})")
+        if why:
+            refusals.append(f"#{mid}: {'; '.join(why)}")
+        else:
+            rows.append(dict(row))
+    return rows, refusals
+
+
+def _cmd_declare_re_connection(args) -> int:
+    """Correct the RE state of stored open blanks, all or nothing, with a recorded reason.
+
+    For opens whose jumper answer was given but never copied into ``re_connection``
+    (``run`` before 2026-12-02). An operator assertion, like ``--declare-electrode-mode``,
+    so it moves rows only out of ``unverified``: a recorded state is never overwritten.
+    The record is a ``commissioning`` run whose annotation names the ids, the states and
+    the reason; it is opened first and finished ``done`` in the same commit as the rows.
+    Nothing is re-derived.
+    """
+    try:
+        ids = _parse_channels(args.ids)
+    except ValueError:
+        ids = []
+    if not ids:
+        print(f"--ids {args.ids!r} names no measurement id.", file=sys.stderr)
+        return EXIT_FAILED
+    reason = str(args.reason).strip()
+    if not reason:
+        print("--reason must say how the RE connection is known.", file=sys.stderr)
+        return EXIT_FAILED
+    to_state = args.re_connection
+
+    store, _project = _open_store(args)
+    # First, on every path past here: --project defaults to the production store, so
+    # the operator sees which one a correction lands in before reading what it did.
+    print(f"store: {store.project_dir}", flush=True)
+    try:
+        rows, refusals = _re_declaration_targets(store, ids)
+        if refusals:
+            for line in refusals:
+                print(f"  ! {line}", file=sys.stderr)
+            print("Nothing was changed.", file=sys.stderr)
+            return EXIT_FAILED
+        spec = format_channel_spec(ids)
+        run_id = store.start_run(
+            "declare_re_connection", mode="commissioning",
+            annotation=(f"re_connection declared on {len(ids)} row(s), blank_open "
+                        f"#{spec}: unverified -> {to_state}; reason: {reason}"))
+        finalize = run_finalizer(store, run_id)
+        try:
+            with store._conn:       # the rows and the run's 'done': both or neither
+                cur = store._conn.execute(
+                    f"UPDATE measurements SET re_connection = ? WHERE {_DECLARABLE} "
+                    f"AND measurement_id IN ({', '.join('?' * len(ids))})",
+                    (to_state, *ids))
+                if cur.rowcount != len(ids):
+                    raise _RowsMoved(cur.rowcount)
+                store.finish_run(run_id, "done")
+        except _RowsMoved as moved:
+            finalize("error")
+            print(f"  ! {moved.args[0]} of {len(ids)} row(s) still qualified at write "
+                  f"time; another writer changed the rest.", file=sys.stderr)
+            print("Nothing was changed.", file=sys.stderr)
+            return EXIT_FAILED
+        except BaseException:
+            finalize("error")
+            raise
+        for row in rows:
+            print(f"  #{row['measurement_id']} blank_open ch{row['channel']} "
+                  f"{row['timestamp']}: unverified -> {to_state}")
+        logger.warning("commissioning_re_connection_declared", run_id=run_id,
+                       measurement_ids=ids, from_state="unverified", to_state=to_state,
+                       reason=reason, msg="operator assertion, not a measured fact")
+    finally:
+        store.close()
+    print(f"{len(ids)} row(s) declared {to_state}; recorded as run {run_id}.")
+    return EXIT_OK
+
+
 # ── import ───────────────────────────────────────────────────────────────────
 
 def _cmd_import(args) -> int:
@@ -1104,9 +1254,9 @@ def _cmd_import(args) -> int:
 
         run_id = store.start_run(f"import_{args.role}", mode="commissioning",
                                  annotation=f"imported {src.name}")
-        # The second of this module's two `start_run` sites. They are
-        # alternatives, not nested — `import` opens its own store and never runs
-        # a workflow — so it needs its own finalizer rather than sharing one.
+        # One of this module's three `start_run` sites (`run`, `declare-re-connection`,
+        # `import`). They are alternatives, not nested — `import` opens its own store
+        # and never runs a workflow — so it needs its own finalizer rather than sharing one.
         finalize = run_finalizer(store, run_id)
         try:
             # The row must name the store's own copy, not the source: `load` points
@@ -1273,7 +1423,21 @@ def build_parser() -> argparse.ArgumentParser:
                      help="project directory (default: [data] project_dir)")
     inv.set_defaults(func=_cmd_invalidate)
 
-    for parser in (st, run, imp, der, hist, inv):
+    dre = sub.add_parser(
+        "declare-re-connection",
+        help="record how stored open blanks' RE was connected (from 'unverified' only)")
+    dre.add_argument("--ids", required=True, metavar="IDS",
+                     help='blank_open measurement ids, e.g. "4600-4631"')
+    dre.add_argument("--re-connection", dest="re_connection", required=True,
+                     choices=[s for s in RE_STATES if s != "unverified"],
+                     help="the state to record (R19: tied_to_ce for a jumpered open)")
+    dre.add_argument("--reason", required=True,
+                     help="how the connection is known (recorded with the change)")
+    dre.add_argument("--project",
+                     help="project directory (default: [data] project_dir)")
+    dre.set_defaults(func=_cmd_declare_re_connection)
+
+    for parser in (st, run, imp, der, hist, inv, dre):
         add_verbosity_flag(parser)
     return p
 

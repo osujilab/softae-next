@@ -175,14 +175,51 @@ def electrode_mode_ok(role: str, mode: str) -> tuple[bool, str]:
         f"(F17). Re-measure with RE tied to CE, or re-import declaring the mode."
     )
 
-#: Largest resistance (Ω) a *short* blank may plausibly show. The measured fixture is
-#: ≈5.4 Ω; three orders of headroom above that still leaves anything above this
-#: unambiguously not a short.
+#: Largest resistance (Ω) a *short* blank may plausibly show. The valid stored shorts
+#: on the mux16 fixture read 6.46–7.81 Ω (see ``SHORT_R_BAND_*_OHM`` below); two orders
+#: of headroom above that still leaves anything above this unambiguously not a short.
 MAX_PLAUSIBLE_SHORT_OHM = 1.0e3
 #: Largest lead inductance (H) a short blank may plausibly show. The measured value is
 #: 4.18 µH, and F5's *fitted* 400–500 µH was already an artifact — so a millihenry is
 #: far beyond anything real on this fixture.
 MAX_PLAUSIBLE_L_LEAD_H = 1.0e-3
+#: Resistance band (Ω) of a WELL-SEATED short blank on the **mux16** fixture — a
+#: description of that fixture, not a property of shorts. Operator ruling 2026-12-02
+#: ("6-9 Ohm"). Evidence: the valid stored shorts read 6.458, 7.732, 7.805, 7.701,
+#: 7.709 and 7.439 Ω; poor contact read 10.02 Ω (#4591, ch27, re-run at 7.44) and 38 Ω
+#: (#4585, ch11). Both of those pass ``short_is_plausible`` and were applied as fixture
+#: constants. Outside the band is WARNED, never refused (see
+#: :func:`short_resistance_in_band`), so a different fixture stays derivable.
+SHORT_R_BAND_LO_OHM = 6.0
+SHORT_R_BAND_HI_OHM = 9.0
+
+
+def short_resistance_in_band(
+    R_ohm: float,
+    *,
+    lo_ohm: float = SHORT_R_BAND_LO_OHM,
+    hi_ohm: float = SHORT_R_BAND_HI_OHM,
+) -> tuple[bool, str]:
+    """Whether a short blank's resistance looks like a seated jumper: ``(ok, reason)``.
+
+    A warning's judgement, not a refusal's — kept apart from :func:`short_is_plausible`
+    so that "implausible" keeps meaning "refused". The band edges are inside. A value
+    that cannot be judged is reported as such, never passed (SUBAGENT_RULES §3.1a).
+    """
+    band = f"{lo_ohm:g}–{hi_ohm:g} Ω band of a seated short on this fixture"
+    if not math.isfinite(R_ohm):
+        return False, f"resistance {R_ohm} cannot be judged against the {band}"
+    if R_ohm > hi_ohm:
+        return False, (
+            f"{R_ohm:.4g} Ω is above the {band} — likely contact resistance at the "
+            f"jumper; re-seat it and re-run blank_short"
+        )
+    if R_ohm < lo_ohm:
+        return False, (
+            f"{R_ohm:.4g} Ω is below the {band} — contact resistance only adds, so "
+            f"check the channel and the fixture id, then re-run blank_short"
+        )
+    return True, ""
 
 
 def short_is_plausible(R_ohm: float, L_H: float) -> tuple[bool, str]:
@@ -601,6 +638,8 @@ __all__ = [
     "MAX_PLAUSIBLE_L_LEAD_H",
     "MAX_PLAUSIBLE_SHORT_OHM",
     "MEASUREMENT_ROLES",
+    "SHORT_R_BAND_HI_OHM",
+    "SHORT_R_BAND_LO_OHM",
     "TUNING_KEYS",
     "TWO_TERMINAL_ROLES",
     "CalibrationCapabilities",
@@ -609,6 +648,7 @@ __all__ = [
     "electrode_mode_ok",
     "hardware_hash",
     "short_is_plausible",
+    "short_resistance_in_band",
     *sorted(_REEXPORTS),
 ]
 

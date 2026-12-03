@@ -1477,7 +1477,7 @@ class TestPhaseNoiseConsultsThePerRowFloor:
     the reporting side and flagged *extrapolated* here, in one run.
     """
 
-    def _committed_envelope(self):
+    def _committed_calibration(self):
         """The tracked asset, loaded **by path**.
 
         Not ``resolve_calibration``: that one drops the rows when the hardware hash has
@@ -1491,7 +1491,10 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         root = Path(__file__).resolve().parents[1] / "calibration" / "eis"
         cal = load_calibration("mux16", root=root)
         assert cal is not None, "the committed mux16 calibration travels with the code"
-        return cal.envelope()
+        return cal
+
+    def _committed_envelope(self):
+        return self._committed_calibration().envelope()
 
     def test_the_two_predicates_genuinely_disagree_on_the_committed_asset(self):
         """POSITIVE CONTROL. Without this divergence the tests below cannot fail.
@@ -1559,8 +1562,13 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         from softae.analysis.eis.gates import gate_phase_noise_extrapolated
         from softae.analysis.eis.report import decide_report_mode
 
-        env = self._committed_envelope()
-        freq, Z = _spectrum_at(1.0e10, 0.05)      # >1 decade past the 1.45e8 Ω top row
+        cal = self._committed_calibration()
+        env = cal.envelope()
+        z_probe = 1.0e10
+        top = max(row.z_ohm for row in env.phase_rows)
+        assert np.log10(z_probe / top) > env.phase_noise_valid_decades, (
+            "premise: the probe sits more than one trust radius past the top row")
+        freq, Z = _spectrum_at(z_probe, 0.05)
         ctx = _ctx()
         ctx["envelope"] = env
 
@@ -1573,9 +1581,9 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         # No row means a NaN anchor, and a NaN must never reach the operator's message:
         # the single characterisation point is the one impedance left worth naming.
         assert "nan" not in r.detail.lower()
-        # The characterisation point is the largest-ε row: since the 2026-12-01
-        # re-derive, reference capacitor 3492's 4.536° at 3.015e7 Ω (was the 10 MΩ
-        # resistor at 1.01e+07 Ω).
-        headline = max(env.phase_rows, key=lambda row: row.eps_deg)
-        assert f"{headline.z_ohm:.3g}" == "3.02e+07"
-        assert "far from the 3.02e+07 Ω" in r.detail
+        # The characterisation point is the |Z| of the row the production selection
+        # heads the table with — not pinned: the 10 MΩ resistor, then capacitor 3492 at
+        # 3.02e+07 Ω (2026-12-01), then capacitor 4634 at 1.87e+08 Ω (2026-12-02).
+        idx = cal._headline_phase_row()
+        assert idx is not None, "the committed table must have a usable headline row"
+        assert f"far from the {cal.phase_acc.z_ohm[idx]:.3g} Ω" in r.detail

@@ -328,8 +328,11 @@ class TestTheCommittedCalibrationAsset:
     of the file-wide ``Z_MIN``/``Z_MAX`` above, which several *other* tests in this
     module use as an arbitrary synthetic gate-boundary value and must not move with the
     real asset. The 2026-12-01 re-derive (25 rows) re-measured the 10 MΩ resistor row at
-    3.7998° (9.754e6 Ω), so ``argmax(ε)`` moved back onto a ``reference_cap``: the
-    headline is now capacitor row 3492, 4.5356° at 3.0153e7 Ω.
+    3.7998° (9.754e6 Ω), so ``argmax(ε)`` moved back onto a ``reference_cap``: capacitor
+    row 3492, 4.5356° at 3.0153e7 Ω. The 2026-12-02 re-derive moved it again, onto
+    capacitor 4634's 8.226° at the table's top, 1.872e8 Ω. So the headline and window
+    tests below take their expectations from the file's rows through the production
+    selection, rather than pinning the row of the day.
     """
 
     #: The committed asset's own ``z_min_ohm`` as of the 2026-09-17 re-derivation
@@ -343,17 +346,21 @@ class TestTheCommittedCalibrationAsset:
 
     def test_the_committed_table_selects_its_largest_epsilon_row_a_reference_capacitor(
             self):
-        # Renamed 2026-12-01 from ``..._selects_the_ten_megohm_reference_resistor``: the
-        # re-derive took the 10 MOhm row from 6.120 deg to 3.800 deg, so argmax(eps) is
-        # now reference capacitor 3492's 4.536 deg row at 3.015e7 Ohm. The expected
-        # anchor is found from the rows by the rule, then pinned to that row.
+        # Renamed 2026-12-01 from ``..._selects_the_ten_megohm_reference_resistor``. The
+        # selected row is not pinned (3492 on 2026-12-01, 4634 on 2026-12-02): it is
+        # whatever the production selection picks from the file's own rows.
         cal = self._committed()
-        env = cal.envelope()
-        z, eps, kind, mid = max(cal.phase_acc.rows(), key=lambda r: r[1])
+        rows = cal.phase_acc.rows()
+        idx = cal._headline_phase_row()
+        assert idx is not None, "the committed table must have a usable headline row"
+        z, eps, kind, _mid = rows[idx]
 
-        assert (mid, kind) == (3492, "capacitive")
-        assert z == pytest.approx(3.0153e7, rel=1e-4)
-        assert eps == pytest.approx(4.5356, rel=1e-4)
+        # The rule this test is named for, stated once: no finite row has a larger ε.
+        # The one line a change of selection rule must revisit.
+        assert eps == max(e for _z, e, _k, _m in rows if math.isfinite(e))
+        # ... and, as the name says, a reference capacitor's row on this asset.
+        assert kind == "capacitive"
+        env = cal.envelope()
         assert env.phase_noise_at_ohm == z
         assert env.phase_noise_deg == eps
         assert env.phase_noise_load == kind
@@ -365,9 +372,15 @@ class TestTheCommittedCalibrationAsset:
         assert cal.envelope().phase_noise_at_ohm != pytest.approx(lowest)
 
     def test_the_committed_window_is_the_one_the_wiring_publishes(self):
-        env = self._committed().envelope()
-        assert env.z_min_ohm == pytest.approx(self.COMMITTED_Z_MIN)
-        assert env.z_max_ohm == pytest.approx(Z_MAX)
+        cal = self._committed()
+        # The derive's window is the span of the surviving phase rows. That rule is
+        # inline in ``derive_calibration``, not a function, so it is restated here.
+        assert cal.z_min_ohm == min(cal.phase_acc.z_ohm)
+        assert cal.z_max_ohm == max(cal.phase_acc.z_ohm)
+        # ... and the wiring publishes exactly the file's window, flagged measured.
+        env = cal.envelope()
+        assert env.z_min_ohm == cal.z_min_ohm
+        assert env.z_max_ohm == cal.z_max_ohm
         assert env.magnitude_window_measured is True
 
 
