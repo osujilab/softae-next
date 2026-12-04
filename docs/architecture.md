@@ -59,6 +59,11 @@ graph TD
     DEP_STEPS[core.deposition_steps]
     LAUNCH[gui.widgets.calibration_launcher]
     JQ[gui.widgets.jumper_question]
+    WF_CLI["workflows.__main__ (softae-run)"]
+    CCELL[tools.c_cell]
+    REGB[tools.regime_b_replay]
+    THICK[tools.thickness]
+    OBS[analysis.eis.observation]
 
     CFG --> DRV
     CFG --> PIEZO_DRV
@@ -143,6 +148,7 @@ graph TD
     COMM_REC --> CAL
     COMM_REC --> CHSPEC
     COMM_REC --> TOOLS_PKG
+    COMM_COMMON --> CHSPEC
     COMM_COMMON -. lazy .-> CFG
     COMM_COMMON -. lazy .-> CORE
 
@@ -172,6 +178,14 @@ graph TD
     JQ --> POLICY
     GUI_WIDGETS -. includes .-> LAUNCH
     GUI_WIDGETS -. includes .-> JQ
+
+    WF_CLI --> WF_PARSE
+    WF_CLI --> WF_EXEC
+    WF_CLI -. lazy .-> RIG
+    CCELL --> CHSPEC
+    THICK --> CHSPEC
+    REGB -- _parse_channels --> CCELL
+    CORE -- sigma_observation, bound_provenance --> OBS
 ```
 
 **Commissioning and board baseline (added 2026-12-03).** The diagram's other nodes are package families; this cluster goes down to individual modules because the 2026-12-03 split (`76c3d56`) is a module-level structure. Edges come from the `import` statements. Notes:
@@ -180,6 +194,12 @@ graph TD
 - `core.board_registry` has **no** `softae` imports (standard library `sqlite3` only), so it is a leaf; `analysis.eis.board_baseline` depends only on `calibration_derive`.
 - Dotted `lazy` edges are imports inside function bodies, not at module load.
 - Further lazy imports are omitted for readability: `analysis.eis_data` from `commission_common` and `commission_records`, `workflows.commissioning` from `commission_rows`, `core.eis_scripts`, `config.loader`, `drivers.factory` and `workflows.workflow_executor` from `commission_run`, and `config.loader`, `drivers.factory` from `board_baseline`.
+
+**Channel lists, the rig claim and floor provenance (added 2026-12-03, uncommitted).** Edges checked against the `import` statements in the working tree:
+
+- **One list parser.** `core.channel_spec.parse_channel_spec` now serves every command-line `--channels`, `--ids` and `--declare-ids`: `commission_common` (whose `_parse_or_refuse` the commission siblings and `tools.board_baseline` use), `tools.c_cell` (whose `_parse_channels` `tools.regime_b_replay` imports) and `tools.thickness`. `max_ch=None` serves measurement ids. `tools.equilibration` and `tools.eis_validate` already used it and are not drawn. A fourth private copy remains in `core.dropcast`.
+- **Rig claim coverage.** `tests/test_rig_claim_coverage.py` scans every `create_manager(` call site under `src/softae/`: 12 sites, 3 mock-only and 9 claimed, and its known-gap list is empty. `workflows.__main__` claims through `core.rig_session.held_rig_session` (lazy import) before `connect_all`, before the experiment log file exists, and exits 4 when the rig is held; `tools.equilibration` peeks before its first prompt and claims before `_open_store`.
+- **Floor provenance.** `core.data_store` imports `bound_provenance` from `analysis.eis.observation`, the same reader that fills `SigmaObservation.provenance`, so a `fit_results` row and a campaign's `observation_json` record one reading. `SpectrumReport` gained `headroom` and `headroom_source` (`analysis.eis.report`), set by `engine.analyze_spectrum` to the decision that set the label. Six nullable `fit_results` columns (`floor_source`, `floor_z_lookup_ohm`, `ceiling_basis`, `ceiling_f_hz`, `ceiling_eps_deg`, `ceiling_reason`) are added by `_migrate_bound_provenance_columns` on first open; no backfill and no new schema epoch. `floor_source` takes one of `observation.FLOOR_SOURCES`: `sweep` (all surviving points), `regime_a_plateau` (taken regime-A route), `regime_b` (regime-B route decided; no phase floor, floor fields empty), `none` (report read, no floor decision), `unlabelled` (decision carried without a source); NULL or an absent key is not recorded.
 
 ## Workflow Execution Flowchart (DAG-Tier Executor)
 

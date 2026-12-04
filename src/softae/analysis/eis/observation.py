@@ -105,13 +105,16 @@ No I/O and no config reads (a warning is logged on an unreadable report); never 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import structlog
 
 from softae.analysis.eis.regime import A, B, C, U
 from softae.analysis.eis.report import (
+    HEADROOM_REGIME_A_PLATEAU,
+    HEADROOM_REGIME_B,
+    HEADROOM_SWEEP,
     REGIME_A_FIT_RB,
     REGIME_A_FOOT_LOWER,
     REGIME_A_PASSIVE,
@@ -173,12 +176,40 @@ UNROUTED_REPORT_FIELDS = ("mode", "value", "upper_bound", "upper_bound_f_hz",
                           "upper_bound_basis", "R_reported_ohm", "R_reported_se_ohm",
                           "R_basis", "rho", "cross_check_pct", "fit_implied_sigma",
                           "rel_uncertainty", "provisional")
+#: What :func:`bound_provenance` reads off a report, in order: which floor the label was
+#: judged against, and the ceiling a bound states or why it states none
+#: (``floor_provenance_persist_spec.md`` §3.2). The same names are ``fit_results``
+#: columns and the keys of ``observation_json``'s ``bound_provenance`` record.
+BOUND_PROVENANCE_FIELDS = ("floor_source", "floor_z_lookup_ohm", "tand_floor",
+                           "phase_noise_at_ohm", "floor_row_ids",
+                           "floor_class_provisional", "ceiling_basis", "ceiling_f_hz",
+                           "ceiling_eps_deg", "ceiling_reason")
+#: ``floor_source`` of a report that was read and carried no deciding decision (legacy
+#: engine, reject path). Distinct from ``None``/NULL, which means *not recorded*.
+FLOOR_SOURCE_NONE = "none"
+#: ``floor_source`` of a report carrying a decision whose source it does not name
+#: (``headroom_source`` absent, ``""`` or an unknown token — a hand-built or
+#: ``provenance=`` object). Never presumed to be the sweep's: nothing guarantees it.
+FLOOR_SOURCE_UNLABELLED = "unlabelled"
+#: Every value :func:`bound_provenance` gives ``floor_source``, listed once. The first two
+#: name the decision whose floor the other floor fields carry; ``regime_b`` and ``none``
+#: carry no floor (a taken B route's label read none; no decision was made);
+#: ``unlabelled`` carries a floor of unknown origin. ``None`` (NULL) is *not recorded*
+#: — no report, or one that could not be read — and ``""`` is never written.
+FLOOR_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU, HEADROOM_REGIME_B,
+                 FLOOR_SOURCE_NONE, FLOOR_SOURCE_UNLABELLED)
+_DECISION_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU)
+_FLOOR_FIELDS = BOUND_PROVENANCE_FIELDS[:6]
+_FLOOR_KEYS = BOUND_PROVENANCE_FIELDS[1:6]
+_CEILING_FIELDS = BOUND_PROVENANCE_FIELDS[6:]
 
 __all__ = ["VALUE", "LOWER_BOUND", "UPPER_BOUND", "KINDS", "CLASSIFIED_REGIMES",
            "U_SHAPE_REASONS", "U_BAD_DATA_REASONS", "VALUE_WITHHELD_REGIMES",
            "VALUE_ADMITTED_BASES", "WITHHELD_REGIME", "WITHHELD_BASIS", "WITHHELD_GATES",
            "WITHHELD_REASONS", "UNROUTED_OBSERVATION_FIELDS", "UNROUTED_REPORT_FIELDS",
-           "SigmaObservation", "is_classified", "sigma_observation", "unmeasured"]
+           "BOUND_PROVENANCE_FIELDS", "FLOOR_SOURCE_NONE", "FLOOR_SOURCE_UNLABELLED",
+           "FLOOR_SOURCES", "SigmaObservation",
+           "bound_provenance", "is_classified", "sigma_observation", "unmeasured"]
 
 
 @dataclass(frozen=True)
@@ -214,6 +245,11 @@ class SigmaObservation:
     #: or not a value). In memory and on the ``result_untold`` event only: it is not one
     #: of ``DataStore.DOE_OBSERVATION_FIELDS``, so ``observation_json`` does not carry it.
     withheld: str = ""
+    #: :func:`bound_provenance` of the report, as ``((field, value), ...)`` over
+    #: :data:`BOUND_PROVENANCE_FIELDS`; attached by :func:`sigma_observation` on every
+    #: return, a kind-``None`` one included, so a bound with no ceiling still records
+    #: why. ``None`` = not read (built by :func:`unmeasured` alone, or unreadable).
+    provenance: tuple[tuple[str, Any], ...] | None = field(default=None, compare=False)
 
     @property
     def counts_as_measured(self) -> bool:
@@ -265,7 +301,18 @@ def _regime_aware(report: Any) -> bool:
 
 
 def sigma_observation(report: Any) -> SigmaObservation:
-    """Map a ``SpectrumReport`` to its :class:`SigmaObservation`. Never raises."""
+    """Map a ``SpectrumReport`` to its :class:`SigmaObservation`. Never raises.
+
+    Every return carries :attr:`SigmaObservation.provenance`, the kind-``None`` ones
+    too: a ceiling-less bound states nothing and is exactly the row that most needs
+    to say why.
+    """
+    prov = bound_provenance(report)
+    record = None if prov is None else tuple(prov.items())
+    return replace(_sigma_observation(report), provenance=record)
+
+
+def _sigma_observation(report: Any) -> SigmaObservation:
     regime, reason = _label(report, "regime"), _label(report, "regime_reason")
     aware = _regime_aware(report)
     try:
@@ -279,6 +326,112 @@ def sigma_observation(report: Any) -> SigmaObservation:
         return replace(unmeasured(regime, reason, regime_aware=aware), classified=False)
     record = _unrouted_record(report.sigma, ok, regime, reason, aware)
     return obs if record is None else replace(obs, unrouted=record)
+
+
+def _finite(x: Any) -> float | None:
+    """``float(x)`` when finite, else ``None`` — a NaN never leaks into a record."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _text(x: Any) -> str | None:
+    return x if isinstance(x, str) else None
+
+
+def _row_ids(ids: Any) -> tuple[int, ...] | None:
+    """``None`` = no floor was looked up; ``()`` = the legacy single anchor (T11.43)."""
+    if ids is None:
+        return None
+    try:
+        return tuple(int(i) for i in ids)
+    except (TypeError, ValueError):
+        return None
+
+
+def _flag(x: Any) -> bool | None:
+    return bool(x) if isinstance(x, (bool, int)) and x in (0, 1) else None
+
+
+def _floor_fields(report: Any) -> dict[str, Any]:
+    """Which floor the label was judged against, off ``report.headroom``.
+
+    ``floor_source`` is always one of :data:`FLOOR_SOURCES` — never ``None`` once a
+    report is read, since it is what tells a recorded row from an unrecorded one.
+    """
+    h = getattr(report, "headroom", None)
+    source = getattr(report, "headroom_source", None)
+    if h is None:
+        no_floor = HEADROOM_REGIME_B if source == HEADROOM_REGIME_B else FLOOR_SOURCE_NONE
+        return {"floor_source": no_floor, **dict.fromkeys(_FLOOR_KEYS)}
+    return {
+        "floor_source": source if source in _DECISION_SOURCES else FLOOR_SOURCE_UNLABELLED,
+        "floor_z_lookup_ohm": _finite(getattr(h, "z_lookup_ohm", None)),
+        "tand_floor": _finite(getattr(h, "floor_tand", None)),
+        "phase_noise_at_ohm": _finite(getattr(h, "floor_z_anchor_ohm", None)),
+        "floor_row_ids": _row_ids(getattr(h, "floor_row_ids", None)),
+        "floor_class_provisional": _flag(getattr(h, "floor_class_provisional", None)),
+    }
+
+
+def _ceiling_fields(s: Any) -> dict[str, Any]:
+    """The ceiling a bound states, or why it states none. ``""`` = not a bound."""
+    if getattr(s, "mode", None) not in ("bound", "bound_unqualified"):
+        return {"ceiling_basis": "", "ceiling_f_hz": None, "ceiling_eps_deg": None,
+                "ceiling_reason": ""}
+    return {
+        "ceiling_basis": _text(getattr(s, "upper_bound_basis", None)),
+        "ceiling_f_hz": _finite(getattr(s, "upper_bound_f_hz", None)),
+        "ceiling_eps_deg": _finite(getattr(s, "upper_bound_eps_deg", None)),
+        "ceiling_reason": _text(getattr(s, "upper_bound_reason", None)),
+    }
+
+
+def _report_ceiling_fields(report: Any) -> dict[str, Any]:
+    """:func:`_ceiling_fields` of ``report.sigma``; all ``None`` (*not recorded*) without one.
+
+    No ``sigma`` is a report shape, not an error: a ``provenance=`` object may carry the
+    floor alone. Its ceiling is unknown, which is ``None`` — not ``""`` ("not a bound").
+    """
+    sigma = getattr(report, "sigma", None)
+    if sigma is None:
+        return dict.fromkeys(_CEILING_FIELDS)
+    return _ceiling_fields(sigma)
+
+
+def _read_part(read: Any, report: Any, fields: tuple[str, ...]) -> dict[str, Any] | None:
+    """``read(report)``, or ``None`` after a warning when it raises."""
+    try:
+        return read(report)
+    except Exception:  # noqa: BLE001 - never raises, by contract
+        logger.warning("bound_provenance_unreadable", part=fields[0], exc_info=True)
+        return None
+
+
+def bound_provenance(report: Any) -> dict[str, Any] | None:
+    """The floor and ceiling provenance of one report, keyed by
+    :data:`BOUND_PROVENANCE_FIELDS`. Never raises.
+
+    The floor (``report.headroom`` / ``headroom_source``) and the ceiling
+    (``report.sigma``) are read independently, so a part that is missing or cannot be
+    read costs its own fields only — ``None`` each, *not recorded* — never the other
+    part's. ``None`` overall only when *both* parts are unreadable, or for no report.
+
+    One reading for ``fit_results`` and ``observation_json`` alike, as
+    :func:`sigma_observation` is for the stated σ. No ceiling row ids are kept: on a
+    ``loss_at_numerator`` ceiling they *are* ``floor_row_ids`` (the same tuple, passed
+    through ``sigma_loss_ceiling``), and every other basis used no ε.
+    """
+    if report is None:
+        return None
+    floor = _read_part(_floor_fields, report, _FLOOR_FIELDS)
+    ceiling = _read_part(_report_ceiling_fields, report, _CEILING_FIELDS)
+    if floor is None and ceiling is None:
+        return None
+    return {**(floor or dict.fromkeys(_FLOOR_FIELDS)),
+            **(ceiling or dict.fromkeys(_CEILING_FIELDS))}
 
 
 def _unrouted_record(s: Any, ok: bool, regime: str, reason: str,

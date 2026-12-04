@@ -479,6 +479,50 @@ async def test_router_provenance_stores_regime_aware_gate_columns_unchanged(
         "unknown", None, "split")
 
 
+@pytest.mark.asyncio
+async def test_router_record_fit_bound_provenance_filled_gate_columns_unchanged(
+    connected_manager, data_store, monkeypatch
+):
+    """floor_provenance_persist: the router's ``provenance=report`` fills the floor and
+    ceiling columns from a real gated report, and still never the gate columns (P.18).
+
+    The engine is forced gated (gates observing) because the shipped config is legacy,
+    whose report carries no decision and would pass with ``floor_source = 'none'``.
+    """
+    from softae.analysis.eis import router as eis_router
+    from softae.analysis.eis.settings import EISSettings, GateSettings
+
+    real = eis_router.analyze_spectrum
+    seen = []
+
+    def _gated(*args, **kwargs):
+        seen.append(real(*args, engine="gated", settings=EISSettings(
+            engine="gated", gates=GateSettings(enabled=False)), **kwargs))
+        return seen[-1]
+
+    monkeypatch.setattr(eis_router, "analyze_spectrum", _gated)
+    run_id = data_store.start_run("bound_provenance")
+    step = WorkflowStep(
+        name="measure", instrument="pico1", method="sendscript_getdata",
+        params={"mscrpath": "f.mscr", "outdir": "out", "chan": 1,
+                "circuit_model": "simpleSalt", "electrode_L_cm": 0.5,
+                "electrode_t_cm": 0.001, "electrode_w_cm": 0.1},
+    )
+    executor = WorkflowExecutor(connected_manager, data_store=data_store,
+                               run_id=run_id)
+    await executor.run(Workflow(name="bound_provenance", setup=[step]))
+
+    assert executor.state == ExecutorState.COMPLETED
+    (fit,) = data_store.query_fits(run_id=run_id)
+    (report,) = seen
+    assert report.headroom is not None, "premise: the gated engine ran"
+    assert fit["floor_source"] == report.headroom_source == "sweep"
+    assert fit["floor_z_lookup_ohm"] == pytest.approx(report.headroom.z_lookup_ohm)
+    assert fit["ceiling_basis"] is not None and fit["ceiling_reason"] is not None
+    assert (fit["engine"], fit["gate_verdict"], fit["report_mode"],
+            fit["sigma_is_bound"]) == ("unknown", None, "split", 0)
+
+
 # ── The spectrum file carries the conditions it was measured under ──────────
 
 

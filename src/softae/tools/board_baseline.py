@@ -43,7 +43,7 @@ from softae.tools.commission import (
     _default_fixture,
     _describe_sweep,
     _open_store,
-    _parse_channels,
+    _parse_or_refuse,
     _read_spectrum,
     _resolve_preset,
     _write_sweep_scripts,
@@ -238,9 +238,8 @@ def _jumper_and_hardware(args) -> int | None:
 def _cmd_run(args) -> int:
     from softae.workflows.workflow_executor import WorkflowExecutor
 
-    channels = _parse_channels(args.channels)
-    if not channels:
-        print("No channels parsed from --channels.", file=sys.stderr)
+    channels = _parse_or_refuse("--channels", args.channels)
+    if channels is None:
         return EXIT_FAILED
     resolved = _resolve_preset(args.preset)
     if resolved is None:

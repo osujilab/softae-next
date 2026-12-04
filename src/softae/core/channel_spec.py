@@ -7,6 +7,7 @@ sorted, de-duplicated list of channels, validated against ``[min_ch, max_ch]``.
 Two keywords relax that default for callers that need it — ``on_invalid="drop"``
 for a forgiving free-text field, and ``order="as-written"`` where channel order
 is measurement order — and both default to the strict contract above.
+``max_ch=None`` serves integer lists that are not channels (measurement ids).
 
 :func:`format_channel_spec` is the inverse, and it lives here rather than in any
 one tool because the display need recurs everywhere the parse need does — and
@@ -26,11 +27,20 @@ class ChannelSpecError(ValueError):
     """Raised when a channel spec is empty, malformed, or out of range."""
 
 
+#: Members one range may expand to when ``max_ch`` is ``None``. Measurement ids run in
+#: the low thousands; without a cap a typo like ``"1-99999999999"`` would try to build
+#: the list before any later check could refuse it.
+UNBOUNDED_RANGE_CAP = 100_000
+#: The ceiling ``max_ch=None`` still keeps: a measurement id is a SQLite INTEGER, and a
+#: larger one would pass the parse only to fail in ``sqlite3`` as an ``OverflowError``.
+ID_MAX = 2**63 - 1
+
+
 def parse_channel_spec(
     spec: str,
     *,
     min_ch: int = 1,
-    max_ch: int = 32,
+    max_ch: int | None = 32,
     on_invalid: Literal["raise", "drop"] = "raise",
     order: Literal["sorted", "as-written"] = "sorted",
 ) -> list[int]:
@@ -42,7 +52,10 @@ def parse_channel_spec(
         Comma-separated channels and ``lo-hi`` inclusive ranges, e.g.
         ``"1, 3, 5-8"``.  Whitespace around tokens and hyphens is ignored.
     min_ch, max_ch :
-        Inclusive bounds every parsed channel must fall within.
+        Inclusive bounds every parsed channel must fall within. ``max_ch=None``
+        relaxes the upper bound to :data:`ID_MAX` (``min_ch`` still applies), and
+        then a single range wider than :data:`UNBOUNDED_RANGE_CAP` members is refused.
+        A number is ASCII digits only (a lone channel may carry a leading ``-``).
     on_invalid :
         ``"raise"`` (default) refuses anything malformed or out of range.
         ``"drop"`` is the *forgiving* mode a free-text GUI field wants: an
@@ -95,18 +108,24 @@ def parse_channel_spec(
                 if dropping:
                     # Clamp to the bounds; a reversed range yields an empty
                     # range() and so contributes nothing, without erroring.
-                    for ch in range(max(min_ch, lo), min(max_ch, hi) + 1):
-                        _keep(ch)
+                    lo, hi = max(min_ch, lo), min(_upper(max_ch), hi)
+                    if hi - lo + 1 <= UNBOUNDED_RANGE_CAP:
+                        for ch in range(lo, hi + 1):
+                            _keep(ch)
                     continue
                 if lo > hi:
                     raise ChannelSpecError(f"reversed range '{token}' (low > high)")
+                if max_ch is None and hi - lo + 1 > UNBOUNDED_RANGE_CAP:
+                    raise ChannelSpecError(
+                        f"range '{token}' spans {hi - lo + 1} values; at most "
+                        f"{UNBOUNDED_RANGE_CAP} per range")
                 for ch in range(lo, hi + 1):
                     _check_bounds(ch, min_ch, max_ch)
                     _keep(ch)
             else:
-                ch = _as_int(token, token)
+                ch = _as_int(token, token, signed=True)
                 if dropping:
-                    if min_ch <= ch <= max_ch:
+                    if _in_bounds(ch, min_ch, max_ch):
                         _keep(ch)
                     continue
                 _check_bounds(ch, min_ch, max_ch)
@@ -154,13 +173,31 @@ def format_channel_spec(channels: Iterable[int]) -> str:
     return ",".join(parts)
 
 
-def _as_int(text: str, token: str) -> int:
-    try:
-        return int(text.strip())
-    except (TypeError, ValueError):
-        raise ChannelSpecError(f"invalid channel token '{token}'") from None
+def _as_int(text: str, token: str, *, signed: bool = False) -> int:
+    """ASCII digits only — ``int()`` alone also takes ``"1_0"``, ``"+3"`` and any Unicode
+    digit. *signed* admits one leading ``-`` (a lone negative channel, refused later as
+    out of range); a range's halves are unsigned, so ``"1--3"`` is malformed, not
+    reversed."""
+    digits = text.strip()
+    body = digits[1:] if signed and digits.startswith("-") else digits
+    if not (body.isascii() and body.isdigit()):
+        raise ChannelSpecError(f"invalid channel token '{token}'")
+    return int(digits)
 
 
-def _check_bounds(ch: int, min_ch: int, max_ch: int) -> None:
-    if ch < min_ch or ch > max_ch:
-        raise ChannelSpecError(f"channel {ch} out of range [{min_ch}, {max_ch}]")
+def _upper(max_ch: int | None) -> int:
+    return ID_MAX if max_ch is None else max_ch
+
+
+def _in_bounds(ch: int, min_ch: int, max_ch: int | None) -> bool:
+    return min_ch <= ch <= _upper(max_ch)
+
+
+def _check_bounds(ch: int, min_ch: int, max_ch: int | None) -> None:
+    if _in_bounds(ch, min_ch, max_ch):
+        return
+    if max_ch is None and ch > ID_MAX:
+        raise ChannelSpecError(f"{ch} out of range (an id cannot exceed 2**63 - 1)")
+    if max_ch is None:
+        raise ChannelSpecError(f"{ch} out of range (must be >= {min_ch})")
+    raise ChannelSpecError(f"channel {ch} out of range [{min_ch}, {max_ch}]")

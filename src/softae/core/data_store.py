@@ -49,7 +49,12 @@ from softae.analysis.eis.calibration import (
 from softae.analysis.eis.cell_capacitance import preferred_record
 from softae.analysis.eis.geometry import THICKNESS_METHODS, CellConstant
 from softae.analysis.eis.observation import KINDS as OBSERVATION_KINDS
-from softae.analysis.eis.observation import VALUE, SigmaObservation, sigma_observation
+from softae.analysis.eis.observation import (
+    VALUE,
+    SigmaObservation,
+    bound_provenance,
+    sigma_observation,
+)
 from softae.analysis.eis_data import EISResult
 
 # The liveness predicate is IMPORTED, not re-implemented. `softae.core.run_lock`
@@ -451,7 +456,23 @@ CREATE TABLE IF NOT EXISTS fit_results (
     phase_noise_at_ohm      REAL,
     floor_row_ids           TEXT,
     floor_class_provisional INTEGER,
-    regime_aware            INTEGER
+    regime_aware            INTEGER,
+    -- Floor and ceiling provenance (floor_provenance_persist_spec.md), from
+    -- `observation.bound_provenance(report)` via `_fit_provenance_columns`. Declared
+    -- here as well as in `_migrate_bound_provenance_columns`, verbatim. All nullable,
+    -- no default. `floor_source` is the discriminator for the floor group: NULL means
+    -- NOT RECORDED (no report passed, or the row predates it), never "no floor";
+    -- 'none' means a report was read and carried no deciding decision. With it set, a
+    -- NULL `tand_floor` beside a `floor_z_lookup_ohm` means the floor was looked up at
+    -- that |Z| and none applied. `ceiling_basis` '' = not a bound, 'unavailable' = a
+    -- bound with no ceiling, whose `ceiling_reason` says why; '' is never coerced to
+    -- NULL in either.
+    floor_source            TEXT,
+    floor_z_lookup_ohm      REAL,
+    ceiling_basis           TEXT,
+    ceiling_f_hz            REAL,
+    ceiling_eps_deg         REAL,
+    ceiling_reason          TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_fit_results_measurement_id ON fit_results(measurement_id);
@@ -1006,6 +1027,12 @@ FIT_PROVENANCE_COLUMNS: tuple[str, ...] = (
     "phase_noise_at_ohm", "floor_row_ids", "floor_class_provisional",
     "regime_aware",
 )
+#: The ``fit_results`` columns :func:`_fit_provenance_columns` adds for floor and
+#: ceiling provenance (``floor_provenance_persist_spec.md`` §3.3).
+BOUND_PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "floor_source", "floor_z_lookup_ohm", "ceiling_basis", "ceiling_f_hz",
+    "ceiling_eps_deg", "ceiling_reason",
+)
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -1024,13 +1051,12 @@ def _flag_or_none(value: Any) -> int | None:
     return None
 
 
-def _floor_row_ids_json(headroom: Any) -> str | None:
+def _floor_row_ids_json(ids: Any) -> str | None:
     """``floor_row_ids`` as a JSON list, or ``None`` when the decision names none.
 
-    Absent attribute → ``None``, never ``"[]"``: a count-only decision (today's
-    ``HeadroomDecision``) did not say *which* rows, and ``"[]"`` would claim none did.
+    ``None`` stays ``None``, never ``"[]"``: a decision that looked up no floor did not
+    say *which* rows, and ``"[]"`` (the legacy single anchor) would claim none did.
     """
-    ids = getattr(headroom, "floor_row_ids", None)
     if ids is None:
         return None
     try:
@@ -1040,26 +1066,38 @@ def _floor_row_ids_json(headroom: Any) -> str | None:
 
 
 def _fit_provenance_columns(source: Any | None) -> dict[str, Any]:
-    """Calibration + phase-floor provenance for one ``fit_results`` row (T11.43).
+    """Calibration, phase-floor and ceiling provenance for one ``fit_results`` row.
 
     *source* is report-shaped — the ``report=`` or ``provenance=`` handed to
-    ``record_fit`` — and is read only by ``getattr``, so no ``analysis`` type is
-    imported into ``core`` and a field the engine has not grown yet lands as NULL
-    rather than raising. **Never raises**: the router's fit row is worth more than
-    its provenance. All NULL with no *source*.
+    ``record_fit``. The floor and ceiling come from
+    :func:`~softae.analysis.eis.observation.bound_provenance`, the one reading
+    ``observation_json`` also takes, which reads the two parts independently: a
+    *source* without ``sigma`` keeps its floor columns and leaves the ceiling's NULL.
+    The calibration pair and ``regime_aware`` are read by ``getattr`` with a default
+    (T11.43). **Never raises**: the router's fit row is worth more than its
+    provenance. All NULL with no *source* — ``floor_source`` NULL is *not recorded*,
+    which is what a row with no report honestly is; the values it takes otherwise are
+    :data:`~softae.analysis.eis.observation.FLOOR_SOURCES`.
     """
-    headroom = getattr(source, "headroom", None)
+    if source is None:
+        return dict.fromkeys(FIT_PROVENANCE_COLUMNS + BOUND_PROVENANCE_COLUMNS)
+    bp = bound_provenance(source) or {}
     return {
         "calibration_hash": _str_or_none(getattr(source, "calibration_hash", None)),
         "calibration_stale_reason": _str_or_none(
             getattr(source, "calibration_stale_reason", None)),
-        "tand_floor": _f_or_none(getattr(headroom, "floor_tand", None)),
-        "phase_noise_at_ohm": _f_or_none(getattr(headroom, "floor_z_anchor_ohm", None)),
-        "floor_row_ids": _floor_row_ids_json(headroom),
-        "floor_class_provisional": _flag_or_none(
-            getattr(headroom, "floor_class_provisional", None)),
+        "tand_floor": _f_or_none(bp.get("tand_floor")),
+        "phase_noise_at_ohm": _f_or_none(bp.get("phase_noise_at_ohm")),
+        "floor_row_ids": _floor_row_ids_json(bp.get("floor_row_ids")),
+        "floor_class_provisional": _flag_or_none(bp.get("floor_class_provisional")),
         "regime_aware": _flag_or_none(
             getattr(getattr(source, "sigma", None), "regime_aware", None)),
+        "floor_source": _str_or_none(bp.get("floor_source")),
+        "floor_z_lookup_ohm": _f_or_none(bp.get("floor_z_lookup_ohm")),
+        "ceiling_basis": _str_or_none(bp.get("ceiling_basis")),
+        "ceiling_f_hz": _f_or_none(bp.get("ceiling_f_hz")),
+        "ceiling_eps_deg": _f_or_none(bp.get("ceiling_eps_deg")),
+        "ceiling_reason": _str_or_none(bp.get("ceiling_reason")),
     }
 
 
@@ -1233,6 +1271,8 @@ class DataStore:
         self._migrate_cell_capacitance()
         # A commissioning read recorded with the part out of circuit, marked unusable.
         self._migrate_measurement_invalid_reason()
+        # Which floor a label was judged against, and a bound's ceiling or its absence.
+        self._migrate_bound_provenance_columns()
         # LAST, always: the ledger records the epochs every migration above has
         # just finished establishing, so it must not claim them before they hold.
         self._migrate_schema_version()
@@ -1857,9 +1897,10 @@ class DataStore:
         what the same call without it writes. ``sigma_S_per_cm`` is untouched either
         way: still ``K/R1`` from the legacy geometry, and NULL on a reported bound.
 
-        :data:`FIT_PROVENANCE_COLUMNS` (T11.43) record the calibration and phase
-        floor the row was read against, from *report* or, failing that, from
-        *provenance* — a report-shaped object consulted for **those seven columns
+        :data:`FIT_PROVENANCE_COLUMNS` (T11.43) and :data:`BOUND_PROVENANCE_COLUMNS`
+        record the calibration and phase floor the row was read against and the
+        ceiling a bound states (or why none), from *report* or, failing that, from
+        *provenance* — a report-shaped object consulted for **those thirteen columns
         plus** ``phase_headroom`` **and nothing else**, so the router can annotate a
         row without passing ``report=`` and moving the gate columns (P.18).
 
@@ -1930,13 +1971,16 @@ class DataStore:
                 R_film_ohm, R_film_basis,
                 calibration_hash, calibration_stale_reason, tand_floor,
                 phase_noise_at_ohm, floor_row_ids, floor_class_provisional,
-                regime_aware)
+                regime_aware,
+                floor_source, floor_z_lookup_ohm, ceiling_basis, ceiling_f_hz,
+                ceiling_eps_deg, ceiling_reason)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?,
                        ?, ?, ?, ?, ?,
                        ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?)""",
+                       ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?)""",
             (
                 measurement_id,
                 run_id,
@@ -1984,6 +2028,7 @@ class DataStore:
                 extra["residual_max_pct"],
                 *(extra[name] for name in SIGMA_OBSERVATION_COLUMNS),
                 *(extra[name] for name in FIT_PROVENANCE_COLUMNS),
+                *(extra[name] for name in BOUND_PROVENANCE_COLUMNS),
             ),
         )
         self._conn.commit()
@@ -2233,12 +2278,21 @@ class DataStore:
         the report, holding the statement it displaced (the observation's ``unrouted``
         record). Non-finite numbers become ``null`` at the JSON boundary
         (:func:`_safe_json`).
+
+        ``"bound_provenance"`` is always written, last: the observation's
+        :attr:`~softae.analysis.eis.observation.SigmaObservation.provenance` as a dict
+        keyed by ``BOUND_PROVENANCE_FIELDS``, or ``null`` when it carries none (built
+        by ``unmeasured`` alone, a replicate merge). A row **without** the key predates
+        it — not recorded, which is a different fact from ``null`` and from a dict whose
+        ``floor_source`` is ``"none"`` (read, no deciding floor).
         """
         record = {name: getattr(observation, name, None)
                   for name in self.DOE_OBSERVATION_FIELDS}
         unrouted = getattr(observation, "unrouted", None)
         if unrouted is not None:
             record["unrouted"] = dict(unrouted)
+        provenance = getattr(observation, "provenance", None)
+        record["bound_provenance"] = None if provenance is None else dict(provenance)
         self._conn.execute(
             "UPDATE doe_parameters SET observation_json = ? WHERE doe_id = ?",
             (_safe_json(record), int(doe_id)),
@@ -4341,6 +4395,27 @@ class DataStore:
         if "invalid_reason" not in cols:
             self._conn.execute(
                 "ALTER TABLE measurements ADD COLUMN invalid_reason TEXT")
+        self._conn.commit()
+
+    def _migrate_bound_provenance_columns(self) -> None:
+        """Floor and ceiling provenance on ``fit_results`` (``BOUND_PROVENANCE_COLUMNS``).
+
+        All nullable, no default, no backfill and no new :data:`SCHEMA_EPOCHS` row, for
+        :meth:`_migrate_fit_provenance_columns`' reason: a shape change, and no stored
+        number changes meaning. A pre-feature row reads ``floor_source IS NULL`` — *not
+        recorded* — which is the discriminator that keeps it from reading as "no floor".
+        """
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(fit_results)").fetchall()}
+        for column, sql_type in (("floor_source", "TEXT"),
+                                 ("floor_z_lookup_ohm", "REAL"),
+                                 ("ceiling_basis", "TEXT"),
+                                 ("ceiling_f_hz", "REAL"),
+                                 ("ceiling_eps_deg", "REAL"),
+                                 ("ceiling_reason", "TEXT")):
+            if column not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE fit_results ADD COLUMN {column} {sql_type}")
         self._conn.commit()
 
     def _migrate_schema_version(self) -> None:

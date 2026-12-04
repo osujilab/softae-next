@@ -32,6 +32,7 @@ from typing import Any
 
 import structlog
 
+from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 from softae.core.thickness_series import (
     DEFAULT_MAX_CORRELATION,
     ThicknessPlanError,
@@ -45,22 +46,6 @@ logger = structlog.get_logger(__name__)
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_CONFOUNDED = 3
-
-
-def _parse_channels(text: str) -> list[int]:
-    """``"1, 3-6"`` → ``[1, 3, 4, 5, 6]`` — the same syntax every other tool accepts."""
-    out: list[int] = []
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            out.extend(range(int(lo), int(hi) + 1))
-        else:
-            out.append(int(part))
-    seen: set[int] = set()
-    return [c for c in out if not (c in seen or seen.add(c))]
 
 
 def _parse_levels(text: str) -> list[float]:
@@ -80,7 +65,11 @@ def _open_store(args):
 
 def _cmd_plan(args) -> int:
     levels = _parse_levels(args.levels)
-    channels = _parse_channels(args.channels)
+    try:
+        channels = parse_channel_spec(args.channels, order="as-written")
+    except ChannelSpecError as exc:
+        print(f"--channels {args.channels!r}: {exc}", file=sys.stderr)
+        return EXIT_FAILED
     plan_id = args.id or f"geo-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
     try:

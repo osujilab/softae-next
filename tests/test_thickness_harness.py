@@ -364,6 +364,5 @@ class TestCLI:
         self._run(tmp_path, "list")
         assert "101.50" in capsys.readouterr().out
 
-    def test_channel_syntax_matches_the_other_tools(self):
-        assert cli._parse_channels("1, 3-6") == [1, 3, 4, 5, 6]
-        assert cli._parse_channels("5,5,5") == [5]
+    # Channel syntax and its refusals are covered through `plan` in
+    # tests/test_tool_channel_parsing.py, beside every other tool's.

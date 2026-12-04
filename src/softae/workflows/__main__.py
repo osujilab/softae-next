@@ -14,12 +14,16 @@ Flags
 --validate   Like --dry-run, but also checks instrument & method names.
 --log-dir    Directory for JSON-lines experiment logs (default: ``./logs``).
 --verbose    Print step-by-step progress to stdout.
+
+Exit codes: 0 ok, 1 workflow error, 2 bad arguments or file, 3 validation
+failure, 4 rig busy (another live process holds it; retryable), 130 SIGINT.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 import time
 
@@ -34,6 +38,11 @@ from softae.workflows.workflow_model import WorkflowStep
 from softae.workflows.workflow_parser import parse_file
 
 logger = structlog.get_logger(__name__)
+
+#: The rig is held by another live process. The value the other rig tools
+#: (``softae-campaign``, ``softae-commission``, equilibration, env-hold) use, so a
+#: wrapper reading exit codes can tell "busy, retry later" from "failed".
+EXIT_BUSY = 4
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     -------
     int
         Exit code: 0 for success, 1 for workflow error, 2 for bad args,
-        3 for validation failures.
+        3 for validation failures, 4 for rig busy.
     """
     use_utf8_console()
     parser = build_parser()
@@ -196,22 +205,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ── 2. Dry-run: validate and exit ────────────────────────────────
     if args.dry_run or args.validate:
-        resolved = workflow.resolve_steps()
-        print("\n  [dry-run] Resolved steps:")
-        for i, step in enumerate(resolved):
-            print(f"    {i + 1}. {step.name} → {step.instrument}.{step.method}()")
-
-        if args.validate:
-            errors = _validate_steps(resolved)
-            if errors:
-                print(f"\n  [validate] {len(errors)} error(s):")
-                for err in errors:
-                    print(f"    ✗ {err}", file=sys.stderr)
-                return 3
-            print("\n  [validate] ✓ All instruments and methods valid.")
-
-        print("\n  Validation passed. No execution.")
-        return 0
+        return _dry_run(workflow, validate=args.validate)
 
     # ── 3. Create instrument manager ─────────────────────────────────
     if args.real:
@@ -221,10 +215,105 @@ def main(argv: list[str] | None = None) -> int:
     else:
         mock_flag = None  # auto-detect
 
-    manager = create_manager(mock=mock_flag)
+    # Builds drivers only; no port opens until `connect_all`. `--real` raises here
+    # when a driver is missing, which used to escape as a traceback.
+    try:
+        manager = create_manager(mock=mock_flag)
+    except Exception as exc:
+        print(f"Could not open the instruments: {exc}", file=sys.stderr)
+        return 1
 
-    # ── 4. Connect instruments ───────────────────────────────────────
+    # ── 3b. Claim the rig before any side effect ─────────────────────
+    from softae.core.rig_session import held_rig_session, session_is_simulated
+    from softae.core.run_lock import RunLockHeld, foreign_run_lock
+
+    # Before the ports, the log file and the run: the executor's own lock comes
+    # after all three and re-enters this claim rather than taking its own. Auto
+    # mode may fall back to mocks driver by driver, so the flag cannot decide;
+    # the built manager does, and any real driver (a mixed manager too) claims.
+    # A simulated session is refused over nothing and claims nothing.
+    simulated = args.mock or session_is_simulated(manager)
+    if not simulated and (holder := foreign_run_lock()) is not None:
+        return _busy(workflow.name, holder)
+    claim = (contextlib.nullcontext() if simulated
+             else held_rig_session(manager, what=f"workflow:{workflow.name}"))
+
+    with contextlib.ExitStack() as held:
+        # Only the claim's ENTRY answers EXIT_BUSY; a RunLockHeld from inside
+        # the run is the executor's, and is reported as a workflow failure.
+        try:
+            held.enter_context(claim)
+        except RunLockHeld as exc:
+            return _busy(workflow.name, exc.lock)
+        return _run_workflow(manager, workflow, args, c_hash, c_path)
+
+
+def _dry_run(workflow, *, validate: bool) -> int:
+    """``--dry-run`` / ``--validate``: print the resolved steps, check them, run nothing."""
+    resolved = workflow.resolve_steps()
+    print("\n  [dry-run] Resolved steps:")
+    for i, step in enumerate(resolved):
+        print(f"    {i + 1}. {step.name} → {step.instrument}.{step.method}()")
+
+    if validate:
+        errors = _validate_steps(resolved)
+        if errors:
+            print(f"\n  [validate] {len(errors)} error(s):")
+            for err in errors:
+                print(f"    ✗ {err}", file=sys.stderr)
+            return 3
+        print("\n  [validate] ✓ All instruments and methods valid.")
+
+    print("\n  Validation passed. No execution.")
+    return 0
+
+
+def _busy(name: str, holder) -> int:
+    """Refuse to start, naming who holds the rig and what to do about it."""
+    from softae.core.run_lock import busy_rig_message
+
+    print(f"\n!! NOT STARTING '{name}'\n\n"
+          f"{busy_rig_message(holder, action='This workflow')}", flush=True)
+    return EXIT_BUSY
+
+
+def _disconnect_best_effort(loop, manager) -> None:
+    """Close whatever ``connect_all`` opened, while the rig is still claimed.
+
+    Best effort: a disconnect failure is logged and swallowed, so the error that
+    ended the run stays the one reported and the exit code does not change.
+    """
+    try:
+        loop.run_until_complete(manager.disconnect_all())
+    except Exception:
+        logger.warning("disconnect_best_effort_failed", exc_info=True)
+
+
+def _run_workflow(manager, workflow, args, c_hash, c_path) -> int:
+    """Connect, run and disconnect. The caller holds the rig for all of it.
+
+    Every exit once ``connect_all`` is attempted — success, a connect or run error,
+    a log directory that cannot be made, Ctrl-C at any point — disconnects (best
+    effort) and closes the loop *here*, before the caller releases the claim, so the
+    rig is never handed back with a port open.
+    """
     loop = asyncio.new_event_loop()
+    try:
+        return _connect_and_run(loop, manager, workflow, args, c_hash, c_path)
+    except KeyboardInterrupt:
+        # Ctrl-C outside the run's own handler (connecting, opening the log).
+        print("\n  Interrupted — disconnecting.", file=sys.stderr)
+        return 130  # standard SIGINT exit code
+    finally:
+        try:
+            _disconnect_best_effort(loop, manager)
+        finally:
+            loop.close()
+
+
+def _connect_and_run(loop, manager, workflow, args, c_hash, c_path) -> int:
+    """Connect, open the log, run. Disconnecting is :func:`_run_workflow`'s, on every exit."""
+    # ── 4. Connect instruments ───────────────────────────────────────
     try:
         loop.run_until_complete(manager.connect_all())
     except Exception as exc:
@@ -232,7 +321,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # ── 5. Set up executor + logger ──────────────────────────────────
-    exp_logger = ExperimentLogger(args.log_dir, workflow.name)
+    try:
+        exp_logger = ExperimentLogger(args.log_dir, workflow.name)
+    except OSError as exc:
+        print(f"Could not open the experiment log in '{args.log_dir}': {exc}",
+              file=sys.stderr)
+        return 1
+    try:
+        return _execute(loop, manager, workflow, args, exp_logger, c_hash, c_path)
+    finally:
+        exp_logger.close()
+
+
+def _execute(loop, manager, workflow, args, exp_logger, c_hash, c_path) -> int:
+    """Build the executor over *exp_logger* and run *workflow* once."""
     exp_logger.log_event(
         "config_hash",
         hash=c_hash,
@@ -267,11 +369,6 @@ def main(argv: list[str] | None = None) -> int:
         elapsed = time.monotonic() - t0
         print(f"\n  Workflow failed after {elapsed:.1f}s: {exc}", file=sys.stderr)
         exit_code = 1
-
-    finally:
-        exp_logger.close()
-        loop.run_until_complete(manager.disconnect_all())
-        loop.close()
 
     if exit_code == 0:
         print(f"  Log: {exp_logger.log_path}")

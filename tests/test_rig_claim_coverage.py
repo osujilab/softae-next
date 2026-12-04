@@ -11,11 +11,11 @@ checks each one against that classification:
 * **mock-only** — the call is ``create_manager(mock=True)`` with a literal
   ``True``, so it can never reach real hardware and needs no claim.
 * **claimed** — a claim mechanism (``core.rig_session.held_rig_session`` /
-  ``claim_rig_session``, or the inline ``run_lock`` acquisition inside
-  ``WorkflowExecutor.run()``) appears, by a textual proxy described below, in
-  a position that precedes the real port-open in the same code path.
-* **exception** — a named, cited, two-entry list of real gaps this session
-  does not own and is not fixing here (see ``KNOWN_GAPS`` below).
+  ``claim_rig_session``, or ``run_lock.held_run_lock``) appears, by a textual
+  proxy described below, in a position that precedes the real port-open in the
+  same code path.
+* **exception** — a named, cited list of real gaps nobody is fixing yet (see
+  ``KNOWN_GAPS`` below). Empty since 2026-12-03, when the last two closed.
 
 Anything that is none of the three is **unclassified**, and the test fails
 loudly on it. That is the one property this file exists to guarantee: a new
@@ -27,18 +27,23 @@ What this test does **not** prove (mirrors spec §4, "what this is not"):
 
 * It is not a data-flow prover. "Claimed" is decided by a **textual proxy** —
   does a claim-mechanism marker string appear in the enclosing function's
-  source text (and, for two sites, in one named callee's source text) — not
-  by tracing execution order. A function that imports ``held_rig_session``
-  in a docstring example and never calls it would false-positive as claimed;
-  none of the 11 real sites do this today (checked by hand against the spec's
-  §2 table when this file was written), but the proxy is a heuristic, not a
-  proof, and is documented as one everywhere it is used below.
-* It does not fix, or attempt to fix, either of the two named gaps. Both are
-  owned by parallel-session and handed over, not patched, per the spec.
-* It does not unify the three claim mechanisms (``rig_session``'s
-  session-scoped lock, the inline ``run_lock`` in ``WorkflowExecutor.run()``,
-  and the campaign-level lock in ``autonomous_wiring.py``) into one. All
-  three are legitimate today; see spec §1.
+  *code* (and, for two sites, in one named callee's code), and, where a
+  ``ClaimCheck`` names ``before`` markers, does it appear *textually earlier*
+  than them — not by tracing execution order. "Code" means the source with every
+  comment and string literal (docstrings and f-strings included) blanked first
+  (``_code_only``, by ``tokenize``), so a marker that is only prose — a comment,
+  a docstring example, a message string — never counts, for presence or for
+  order; ``test_scan_claim_marker_in_comment_or_string_is_not_claimed`` pins
+  that. What still false-positives: a marker that *is* code but never runs on
+  the port-opening path — a call in a dead branch, in a nested function nobody
+  calls, or a claim textually first whose execution comes later (a callback).
+  None of the real sites do this today (checked by hand against the spec's §2
+  table), but the proxy is a heuristic, not a proof, and is documented as one
+  everywhere it is used below.
+* It does not unify the claim mechanisms (``rig_session``'s session-scoped
+  lock, ``held_run_lock``, the inline ``run_lock`` in ``WorkflowExecutor.run()``,
+  and the campaign-level lock in ``autonomous_wiring.py``) into one. All are
+  legitimate today; see spec §1.
 * It never imports or instantiates a real driver. This is source inspection
   only — ``ast.parse`` over files on disk — and touches no hardware.
 """
@@ -47,6 +52,8 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import io
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -62,29 +69,20 @@ EXPECTED_SITE_COUNT = 12
 
 
 # ---------------------------------------------------------------------------
-# Known-gap exception list (spec §2 "Two genuine gaps"; this session's mail
-# post [e82] hands both to parallel-session rather than patching them here).
+# Known-gap exception list. Empty since 2026-12-03
+# (docs/SubAgent docs/rig_claim_three_sites_spec.md): its two entries,
+# equilibration and campaign `_cmd_run`, both claim before their side effects
+# now and are proxied in CLAIM_CHECKS below. The list is kept so a future gap
+# is added by name, cited, rather than left unclassified.
 # No expiry logic by design -- CLAUDE.md's shared-tree ownership rule treats a
-# quietly-fixed note as unauditable; this list is removed from only by someone
+# quietly-fixed note as unauditable; an entry is removed only by someone
 # deleting the line once the gap is actually closed.
 #
 # Keyed by (path relative to src/softae, POSIX separators, enclosing function
 # name) rather than line number -- SUBAGENT_RULES.md §2: "locate by symbol,
 # never by line number", because anchors drift.
 # ---------------------------------------------------------------------------
-KNOWN_GAPS: dict[tuple[str, str], str] = {
-    ("tools/equilibration.py", "_cmd_run"): (
-        "No claim of any kind. EquilibrationRun.run() drives the real "
-        "heater/RH controller for potentially hours with zero multi-process "
-        "protection. Owned by parallel-session (p-tool-equilibration)."
-    ),
-    ("tools/campaign.py", "_cmd_run"): (
-        "foreign_run_lock() at the site is a read-only peek, not a claim; "
-        "connect_all() inside _go() runs before the eventual campaign-level "
-        "claim in autonomous_wiring.py. Owned by parallel-session "
-        "(p-attach-tranche)."
-    ),
-}
+KNOWN_GAPS: dict[tuple[str, str], str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -104,32 +102,62 @@ MOCK_ONLY_SITES: frozenset[tuple[str, str]] = frozenset(
 class ClaimCheck:
     """A textual proxy for "a claim mechanism precedes the port-open".
 
-    ``same_function_markers``: substrings that must all appear in the source
-    text of the function directly enclosing the ``create_manager(`` call.
+    Every marker is matched against code only — comments and string literals
+    blanked (``_code_only``) — never against raw source text.
+
+    ``same_function_markers``: substrings that must all appear in the code of
+    the function directly enclosing the ``create_manager(`` call.
 
     ``callee``: optionally, the name of one other function in the same module
-    that the enclosing function calls, whose own source text must contain
+    that the enclosing function calls, whose own code must contain
     ``callee_markers``. Used for the two sites where the claim is one hop
     away (a named helper), not inline.
+
+    ``before``: optionally, side-effect markers (a port-open, a store, the
+    helper that does them) that must each appear in the function's code,
+    and *after* the first appearance of every ``same_function_markers``
+    entry. Presence alone is what let ``workflows/__main__.py::main`` pass on
+    an executor lock taken after ``connect_all``; order is what the bugs were.
+    A ``before`` marker that is absent fails the check: an order that cannot
+    be read is not an order that was confirmed.
     """
 
     same_function_markers: tuple[str, ...]
     callee: str | None = None
     callee_markers: tuple[str, ...] = ()
+    before: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
-# Claimed sites: one entry per non-exception, non-mock-only site (6 of the
-# 11). Each check is the mechanical proxy used to confirm the spec's §2
+# Claimed sites: one entry per non-exception, non-mock-only site (9 of the
+# 12). Each check is the mechanical proxy used to confirm the spec's §2
 # classification still holds -- see the module docstring for what "textual
 # proxy" does and does not prove.
 # ---------------------------------------------------------------------------
 CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
-    # Mechanism #2 (inline run_lock in WorkflowExecutor.run()): main()
-    # constructs a WorkflowExecutor and calls .run() on it in the same
-    # function that opened the manager.
+    # Mechanism #1, inline (2026-12-03): main() peeks foreign_run_lock() and
+    # enters held_rig_session() before _run_workflow(), which connects, writes
+    # the experiment log and runs. It used to pass here on ("WorkflowExecutor(",
+    # ".run(") -- the executor's inline lock, taken after connect_all and the
+    # log file; that lock now re-enters this claim.
     ("workflows/__main__.py", "main"): ClaimCheck(
-        same_function_markers=("WorkflowExecutor(", ".run(")
+        same_function_markers=("foreign_run_lock(", "held_rig_session("),
+        before=("_run_workflow(",),
+    ),
+    # held_run_lock, inline (since 8f199d8): _cmd_run() peeks
+    # foreign_run_lock() and claims with held_run_lock() before the DataStore,
+    # the ledgers, the head prompt and connect_all inside the nested _go().
+    ("tools/campaign.py", "_cmd_run"): ClaimCheck(
+        same_function_markers=("foreign_run_lock(", "held_run_lock("),
+        before=("DataStore(", "connect_all("),
+    ),
+    # Mechanism #1, inline (2026-12-03): _cmd_run() peeks foreign_run_lock()
+    # before the prompts and again after them, then enters held_rig_session()
+    # before _execute_claimed(), which opens the store, starts the run row and
+    # connects. The claim is retitled with the run id once it exists.
+    ("tools/equilibration.py", "_cmd_run"): ClaimCheck(
+        same_function_markers=("foreign_run_lock(", "held_rig_session("),
+        before=("_execute_claimed(",),
     ),
     # Mechanism #1, one hop: run_app() calls _begin_owner_session(), which
     # (in the same module) calls claim_rig_session() before scheduling
@@ -267,14 +295,57 @@ def _is_literal_mock_true(call: ast.Call) -> bool:
     return False
 
 
+def _code_only(source: str) -> str:
+    """*source* with every comment and string literal (docstrings, f-strings) blanked.
+
+    Blanked to spaces of the same extent, so what is left is the code at its own
+    offsets. A marker that survives this appears as code, not as prose about code.
+    Raises on source that does not tokenize: a scan that cannot read its input must
+    not answer as though it had (``SUBAGENT_RULES`` §3.1(a)).
+    """
+    lines = source.splitlines(keepends=True)
+    blank = [list(line) for line in lines]
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type not in (tokenize.COMMENT, tokenize.STRING):
+            continue
+        (r0, c0), (r1, c1) = tok.start, tok.end
+        for row in range(r0 - 1, r1):
+            lo = c0 if row == r0 - 1 else 0
+            hi = c1 if row == r1 - 1 else len(blank[row])
+            for col in range(lo, hi):
+                if blank[row][col] not in "\r\n":
+                    blank[row][col] = " "
+    return "".join("".join(chars) for chars in blank)
+
+
+def _claims_precede(source: str, check: ClaimCheck) -> bool:
+    """Every claim marker's first appearance *in code* precedes every ``before`` marker's.
+
+    An absent marker on either side fails: an order that cannot be read is not an
+    order that was confirmed.
+    """
+    if not check.before:
+        return True
+    code = _code_only(source)
+    claimed = [code.find(marker) for marker in check.same_function_markers]
+    side_effects_at = [code.find(marker) for marker in check.before]
+    if min(claimed) < 0:
+        return False
+    return all(at > max(claimed) for at in side_effects_at)
+
+
 def _claim_check_passes(site: CallSite, check: ClaimCheck) -> bool:
-    if not all(marker in site.func_source for marker in check.same_function_markers):
+    code = _code_only(site.func_source)
+    if not all(marker in code for marker in check.same_function_markers):
+        return False
+    if not _claims_precede(site.func_source, check):
         return False
     if check.callee is not None:
         callee_source = _find_function_source(site.tree, site.module_source, check.callee)
         if callee_source is None:
             return False
-        if not all(marker in callee_source for marker in check.callee_markers):
+        callee_code = _code_only(callee_source)
+        if not all(marker in callee_code for marker in check.callee_markers):
             return False
     return True
 
@@ -286,8 +357,7 @@ def classify_site(
 
     ``kind`` is one of ``"mock_only"``, ``"exception"``, ``"claimed"``, or
     ``"unclassified"``. ``gaps`` is passed in (rather than read as a module
-    global) so the positive control (below) can call this with an empty dict
-    and observe the two known gaps fall through to "unclassified".
+    global) so a test can classify against an exception list of its choosing.
     """
     key = (site.rel_path, site.func_name or "")
 
@@ -344,9 +414,14 @@ def test_discovers_exactly_the_known_call_site_count():
 def test_every_call_site_is_mock_only_claimed_or_a_named_exception():
     """The check this module exists to provide: no unclassified site.
 
-    A 12th ``create_manager(`` call added anywhere under ``src/`` that is
-    neither ``mock=True`` literal, nor behind one of the two proxied claim
-    mechanisms, nor added by name to ``KNOWN_GAPS`` fails this test.
+    Every one of the ``EXPECTED_SITE_COUNT`` sites is either a literal
+    ``mock=True`` or has a ``CLAIM_CHECKS`` entry whose proxy holds (a
+    ``rig_session`` claim or ``held_run_lock``, inline or one named hop away,
+    and textually ahead of any side-effect markers the entry names);
+    ``KNOWN_GAPS`` is empty. A new ``create_manager(`` call anywhere under
+    ``src/`` that is none of these fails as unclassified. One added to
+    ``KNOWN_GAPS`` by name, with its citation, is classified, but it still
+    moves the bucket counts pinned below, so the test is edited on purpose.
     """
     sites = discover_call_sites(SRC_ROOT)
     unclassified = []
@@ -359,11 +434,14 @@ def test_every_call_site_is_mock_only_claimed_or_a_named_exception():
 
     assert not unclassified, "Unclassified create_manager( site(s):\n" + "\n".join(unclassified)
 
-    # Pin the known-good baseline shape too (3 mock-only + 7 claimed + 2
+    # Pin the known-good baseline shape too (3 mock-only + 9 claimed + 0
     # exception == 12), so a site silently sliding from "claimed" to
     # "mock-only" (or vice versa) -- which would not trip the assertion
-    # above -- is still visible as a bucket-count change.
-    assert kinds == {"mock_only": 3, "claimed": 7, "exception": 2}, kinds
+    # above -- is still visible as a bucket-count change. `kinds` has no
+    # "exception" key when nothing classified as one, hence the .get().
+    assert {k: kinds.get(k, 0) for k in ("mock_only", "claimed", "exception")} == {
+        "mock_only": 3, "claimed": 9, "exception": 0}, kinds
+    assert set(kinds) <= {"mock_only", "claimed", "exception"}, kinds
 
 
 @pytest.mark.parametrize("gap_key", sorted(KNOWN_GAPS))
@@ -373,6 +451,10 @@ def test_each_named_gap_actually_matches_its_site(gap_key: tuple[str, str]):
     Catches a stale exception entry (the gap was fixed, or the function was
     renamed) sitting in the list doing nothing -- silent staleness in the
     other direction from the one this file mainly guards against.
+
+    With ``KNOWN_GAPS`` empty the parameter set is empty and pytest reports
+    this test as skipped. That skip is expected; the test is kept to guard
+    the next entry.
     """
     sites = discover_call_sites(SRC_ROOT)
     site_keys = {(s.rel_path, s.func_name or "") for s in sites}
@@ -382,31 +464,148 @@ def test_each_named_gap_actually_matches_its_site(gap_key: tuple[str, str]):
     )
 
 
-def test_positive_control_empty_exception_list_fails_on_exactly_the_two_known_gaps():
-    """Proves the check is not vacuously green (spec §5).
+#: The three entries this file's 2026-12-03 revision added or replaced.
+THREE_SITES = (
+    ("workflows/__main__.py", "main"),
+    ("tools/campaign.py", "_cmd_run"),
+    ("tools/equilibration.py", "_cmd_run"),
+)
 
-    Calls ``classify_site`` directly with an empty exception dict -- not a
-    monkeypatch of module state, so this is a clean unit-level exercise of
-    the classification function -- and asserts the *only* sites that fall to
-    "unclassified" are exactly the two named gaps. Every other site must
-    still resolve via mock-only or claimed, proving those two buckets do not
-    depend on the exception list at all.
+
+@pytest.mark.parametrize("key", THREE_SITES)
+def test_scan_claimed_site_missing_its_check_falls_through_to_unclassified(
+        monkeypatch, key: tuple[str, str]):
+    """Positive control: without its entry, each of the three sites is unclassified.
+
+    Replaces the old empty-exception-list control, which became vacuous once
+    ``KNOWN_GAPS`` emptied (it would assert ``unclassified == set()`` whatever
+    the code did). Removing a site's ``ClaimCheck`` must turn it red, and every
+    other site must still classify, so the scan is shown to be reading these
+    sites rather than passing them by default.
     """
-    sites = discover_call_sites(SRC_ROOT)
-    unclassified_keys = set()
-    other_kinds = set()
-    for site in sites:
-        kind, _detail = classify_site(site, gaps={})
-        key = (site.rel_path, site.func_name or "")
-        if kind == "unclassified":
-            unclassified_keys.add(key)
-        else:
-            other_kinds.add(kind)
+    monkeypatch.delitem(CLAIM_CHECKS, key)
+    kinds = {(s.rel_path, s.func_name or ""): classify_site(s, KNOWN_GAPS)[0]
+             for s in discover_call_sites(SRC_ROOT)}
 
-    assert unclassified_keys == set(KNOWN_GAPS), (
-        f"With an empty exception list, expected exactly {set(KNOWN_GAPS)} to "
-        f"fall through as unclassified; got {unclassified_keys}"
-    )
-    # And nothing else was pulled down with them: mock-only and claimed
-    # sites classify identically regardless of the exception list.
-    assert other_kinds == {"mock_only", "claimed"}
+    assert kinds[key] == "unclassified"
+    assert {k for k, kind in kinds.items() if kind == "unclassified"} == {key}
+
+
+def _synthetic_site(source: str) -> CallSite:
+    tree = ast.parse(source)
+    _attach_parents(tree)
+    call = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and _callee_name(n) == "create_manager")
+    return CallSite(rel_path="synthetic.py", line=call.lineno, func_name="go",
+                    call_node=call, func_source=source, module_source=source,
+                    tree=tree)
+
+
+_CLAIM_FIRST = """\
+def go():
+    manager = create_manager(mock=False)
+    with held_rig_session(manager):
+        manager.connect_all()
+"""
+
+_CONNECT_FIRST = """\
+def go():
+    manager = create_manager(mock=False)
+    manager.connect_all()
+    with held_rig_session(manager):
+        pass
+"""
+
+
+def test_scan_claim_marker_after_side_effect_is_not_claimed():
+    """Negative control for the order proxy: a claim after the port-open is refused.
+
+    The same two markers in the opposite order is the shape the old workflows
+    entry certified. The first assertion proves the proxy can pass, so the
+    second is a discrimination rather than a check that refuses everything;
+    the third proves an unreadable order is not read as a confirmed one.
+    """
+    check = ClaimCheck(same_function_markers=("held_rig_session(",),
+                       before=("connect_all(",))
+
+    assert _claim_check_passes(_synthetic_site(_CLAIM_FIRST), check)
+    assert not _claim_check_passes(_synthetic_site(_CONNECT_FIRST), check)
+    absent = dataclasses.replace(check, before=("_never_written(",))
+    assert not _claim_check_passes(_synthetic_site(_CLAIM_FIRST), absent)
+
+
+#: Shapes whose only claim marker is not code, or whose only marker ahead of the
+#: side effect is not code. Each passed the raw-text proxy (``str.find``/``in``).
+_NOT_CODE = {
+    "comment_only": """\
+def go():
+    manager = create_manager(mock=False)
+    # held_rig_session(manager) would go here
+    manager.connect_all()
+""",
+    "string_only": """\
+def go():
+    manager = create_manager(mock=False)
+    note = "held_rig_session(manager) is taken by the caller"
+    manager.connect_all()
+""",
+    "docstring_only": '''\
+def go():
+    """Wrap in held_rig_session(manager) before connecting."""
+    manager = create_manager(mock=False)
+    manager.connect_all()
+''',
+    "comment_ahead_of_late_claim": """\
+def go():
+    manager = create_manager(mock=False)
+    # held_rig_session( is taken below
+    manager.connect_all()
+    with held_rig_session(manager):
+        pass
+""",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_NOT_CODE))
+def test_scan_claim_marker_in_comment_or_string_is_not_claimed(shape):
+    """Negative controls for F6: a marker in a comment, a string or a docstring is not a
+    claim, for the presence check and the order check alike. ``_CLAIM_FIRST`` passing
+    the same check is the positive control: the stripping removes text, not code."""
+    check = ClaimCheck(same_function_markers=("held_rig_session(",),
+                       before=("connect_all(",))
+    presence_only = ClaimCheck(same_function_markers=("held_rig_session(",))
+
+    assert _claim_check_passes(_synthetic_site(_CLAIM_FIRST), check)
+    assert not _claim_check_passes(_synthetic_site(_NOT_CODE[shape]), check)
+    if shape != "comment_ahead_of_late_claim":      # that one does call it, late
+        assert not _claim_check_passes(_synthetic_site(_NOT_CODE[shape]), presence_only)
+
+
+def test_scan_callee_marker_only_in_comment_is_not_claimed():
+    """The one-hop check reads the callee through the same stripping."""
+    source = """\
+def _claim(manager):
+    # claim_rig_session(manager) -- not yet
+    return None
+
+def go():
+    manager = create_manager(mock=False)
+    _claim(manager)
+    manager.connect_all()
+"""
+    check = ClaimCheck(same_function_markers=("_claim(",), callee="_claim",
+                       callee_markers=("claim_rig_session(",))
+    site = _synthetic_site(source)
+    real = source.replace("# claim_rig_session(manager) -- not yet",
+                          "claim_rig_session(manager)")
+
+    assert not _claim_check_passes(site, check)
+    assert _claim_check_passes(_synthetic_site(real), check)
+
+
+def test_scan_three_sites_claim_before_their_side_effects():
+    """Each of the three entries carries an order proxy, and it holds on the real source."""
+    sites = {(s.rel_path, s.func_name or ""): s for s in discover_call_sites(SRC_ROOT)}
+    for key in THREE_SITES:
+        assert CLAIM_CHECKS[key].before, f"{key} lost its order proxy"
+        assert _claims_precede(sites[key].func_source, CLAIM_CHECKS[key]), key

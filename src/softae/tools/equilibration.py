@@ -175,11 +175,12 @@ CLI = f"python -m {MODULE}"
 
 #: ``<kind>:<name>:<run_id>`` — the grammar ``core.rig_session`` documents, whose
 #: shipped siblings are ``campaign:<name>:<run_id>`` and ``tool:env-hold:<run_id>``.
-#: The third field is filled rather than left trailing: a bare
-#: ``tool:equilibration:`` in a lock file asserts "there is a run id and it is
-#: blank", which is what a campaign that failed to stamp its run looks like, and
-#: the two must not be indistinguishable to a human reading that file at 3 a.m. to
-#: decide whether to take the rig.
+#: The claim is taken before the run row exists, so it first reads the bare
+#: ``tool:equilibration`` and is retitled ``tool:equilibration:<run_id>`` a moment
+#: later. Never a trailing ``tool:equilibration:``: that asserts "there is a run
+#: id and it is blank", which is what a campaign that failed to stamp its run
+#: looks like, and the two must not be indistinguishable to a human reading that
+#: file at 3 a.m. to decide whether to take the rig.
 CLAIM_KIND = "tool:equilibration"
 
 #: Status-line budget. Deliberately narrow: the rig console is whatever window
@@ -1741,6 +1742,16 @@ def _cmd_run(args) -> int:
         print("Re-run with --execute to drive the chamber.")
         return EXIT_OK
 
+    from softae.core.rig_session import held_rig_session
+    from softae.core.run_lock import RunLockHeld, foreign_run_lock
+
+    # A courtesy peek before the two prompts: without it an operator can type
+    # `yes` to a nine-hour heat and only then be told the rig was busy all along.
+    # Gated on `args.mock`, as every lock step here is: a run that takes no lock
+    # must not be refused over one it never wanted.
+    if not args.mock and (holder := foreign_run_lock()) is not None:
+        return _refuse_busy(holder)
+
     # Before any driver is created: a declined run must leave the rig untouched,
     # and "are you sure you meant no geometry?" is a question about the design,
     # not about the hardware.
@@ -1775,39 +1786,52 @@ def _cmd_run(args) -> int:
                            plan_overrides=overrides):
         return EXIT_DECLINED
 
-    from softae.core.rig_session import held_rig_session
-    from softae.core.run_lock import RunLockHeld, busy_rig_message, foreign_run_lock
+    # Peek again (the prompts above may have stayed open for minutes), then claim
+    # BEFORE `_open_store`: a refusal must leave no `experiments` row, and an
+    # `aborted` one is byte-for-byte what a run that started and failed leaves.
+    # Both sit after `confirm_thermal`, which stays the last thing a human reads
+    # before the chamber is driven; neither is a decision, only a machine fact.
+    #
+    # `--mock` claims nothing, and the gate is **this tool's own flag** rather
+    # than `held_rig_session`'s `session_is_simulated` exemption, which would
+    # otherwise reach the same answer here today. `tools/env_hold.py` carries the
+    # argument in full and it is not restated; its two live halves are that the
+    # `foreign_run_lock` peek consults no predicate at all, so only this flag
+    # stops a run claiming nothing from being refused over a lock it never
+    # wanted, and that `_mock_driver_classes` is a hand-maintained registry whose
+    # own documented failure direction is "a mock forgotten there reads as real".
+    if not args.mock and (holder := foreign_run_lock()) is not None:
+        return _refuse_busy(holder)
+    # The run id does not exist yet, so the claim names only the kind; it is
+    # retitled with the id as soon as `start_run` mints one.
+    claim = (contextlib.nullcontext() if args.mock
+             else held_rig_session(manager, what=CLAIM_KIND))
 
-    # Ask who holds the rig **before** `_open_store`, which is the ordering
-    # `assert_hardware_armed` above already keeps and for the same reason it
-    # states: a refusal must leave no orphan `experiments` row. Here the point is
-    # sharper than an orphan — a refusal over hardware this run never touched
-    # would leave an `aborted` row, and that row is byte-for-byte what a run that
-    # started and failed looks like. `tools/env_hold.py` and `tools/campaign.py`
-    # both order it this way, for this.
-    #
-    # And as LATE as that ordering allows: after `confirm_thermal`, which stays
-    # the last thing a human reads before the chamber is driven. This peek is a
-    # machine fact rather than a decision, so it does not displace the barrier —
-    # and the two remaining invariants above are untouched, because it opens no
-    # instrument (the rig stays untouched by a declined run) and no store.
-    #
-    # Gated on `args.mock`, the same flag the claim below is gated on and for the
-    # same reason: a mock run that takes no lock must not be *refused* over one it
-    # never wanted.
-    #
-    # The residual race is deliberately accepted: a holder arriving between this
-    # peek and the claim below still raises `RunLockHeld` after the row exists,
-    # and that path keeps its `aborted` finalization. The peek does not close the
-    # window — `acquire_run_lock`'s exclusive create is what makes the claim
-    # itself safe — it only makes the stray `aborted` row rare instead of the
-    # routine outcome of starting this run while the rig is busy.
-    if not args.mock:
-        holder = foreign_run_lock()
-        if holder is not None:
-            print(f"\n!! NOT STARTING THIS RUN\n\n"
-                  f"{busy_rig_message(holder, action='This run')}", flush=True)
-            return EXIT_BUSY
+    # Held around the WHOLE of `_go`, not around `connect_all`. `_go` connects,
+    # runs for nine to fifteen hours and disconnects, and the thing being
+    # excluded is a second process driving the same heater for those hours — not
+    # a collision at the moment the ports open. Released last, after the store.
+    with contextlib.ExitStack() as held:
+        # Only the claim's ENTRY answers EXIT_BUSY: nothing has been written yet.
+        try:
+            held.enter_context(claim)
+        except RunLockHeld as exc:
+            return _refuse_busy(exc.lock)
+        return _execute_claimed(args, config, manager)
+
+
+def _refuse_busy(holder) -> int:
+    """Refuse to start, naming who holds the rig and what to do about it."""
+    from softae.core.run_lock import busy_rig_message
+
+    print(f"\n!! NOT STARTING THIS RUN\n\n"
+          f"{busy_rig_message(holder, action='This run')}", flush=True)
+    return EXIT_BUSY
+
+
+def _execute_claimed(args, config: EquilibrationConfig, manager: Any) -> int:
+    """Store, run row, the run itself, record. The caller holds the rig."""
+    from softae.core.run_lock import retitle_run_lock
 
     store, _project = _open_store(args)
     print(f"  recording to: {store.project_dir}")
@@ -1817,6 +1841,12 @@ def _cmd_run(args) -> int:
     run_id = store.start_run("equilibration_characterization", mode="characterization",
                              annotation=f"{config.rh_setpoint_pct:g}%RH, peak "
                                         f"{config.peak_temperature_C:g}C")
+    # `<kind>:<run_id>` now that the id exists. Renames only a claim this process
+    # holds, so on `--mock` (no claim) False is expected and not reported. On a real
+    # run False leaves the claim intact under its kind alone; say so and proceed.
+    if not retitle_run_lock(what=f"{CLAIM_KIND}:{run_id}") and not args.mock:
+        print(f"  ! rig claim could not be renamed to '{CLAIM_KIND}:{run_id}'; it "
+              f"stands as '{CLAIM_KIND}' and the run proceeds.")
     finalize = run_finalizer(store, run_id)
     runner = EquilibrationRun(config, manager, data_store=store, run_id=run_id)
     renderer = ProgressRenderer(
@@ -1833,24 +1863,7 @@ def _cmd_run(args) -> int:
             await manager.disconnect_all()
 
     try:
-        # `--mock` claims nothing, and the gate is **this tool's own flag** rather
-        # than `held_rig_session`'s `session_is_simulated` exemption, which would
-        # otherwise reach the same answer here today. `tools/env_hold.py` carries
-        # the argument in full and it is not restated; its two live halves are that
-        # the `foreign_run_lock` peek above consults no predicate at all, so only
-        # this flag stops a run claiming nothing from being refused over a lock it
-        # never wanted, and that `_mock_driver_classes` is a hand-maintained
-        # registry whose own documented failure direction is "a mock forgotten
-        # there reads as real".
-        claim = (contextlib.nullcontext() if args.mock
-                 else held_rig_session(manager, what=f"{CLAIM_KIND}:{run_id}"))
-        # Around the WHOLE of `_go`, not around `connect_all`. `_go` connects,
-        # runs for nine to fifteen hours and disconnects, and the thing being
-        # excluded is a second process driving the same heater for those hours —
-        # not a collision at the moment the ports open. A claim released anywhere
-        # inside that span is a rig two processes may share for the rest of it.
-        with claim:
-            asyncio.run(_go())
+        asyncio.run(_go())
     except EquilibrationAbort as exc:
         finalize("aborted")
         print(f"\nABORTED ({exc.kind}): {exc}", file=sys.stderr)
@@ -1861,17 +1874,6 @@ def _cmd_run(args) -> int:
         print("\nInterrupted.", file=sys.stderr)
         _print_teardown(runner)
         return EXIT_FAILED
-    except RunLockHeld as held:
-        # The race the peek above leaves open, arriving with the row already
-        # started. `aborted` rather than `error`, and no `_print_teardown`: the
-        # runner never ran, so there is no ambient restore and no sidecar to
-        # report on, and printing the teardown lines here would assert a chamber
-        # was brought down that was never driven. `store.close()` is left to the
-        # `finally` below, which already does it in the right order.
-        finalize("aborted")
-        print(f"\n!! NOT STARTING THIS RUN\n\n"
-              f"{busy_rig_message(held.lock, action='This run')}", flush=True)
-        return EXIT_BUSY
     else:
         finalize("done")
     finally:

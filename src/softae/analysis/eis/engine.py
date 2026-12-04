@@ -55,6 +55,9 @@ from softae.analysis.eis.policy import build_context, reduce_gates
 from softae.analysis.eis.regime_route import regime_settings
 from softae.analysis.eis.report import (
     ARC_OPEN_CEILING,
+    HEADROOM_REGIME_A_PLATEAU,
+    HEADROOM_REGIME_B,
+    HEADROOM_SWEEP,
     REGIME_B_ARC_LOWER,
     REGIME_B_FILM_ARC,
     REGIME_B_NO_ARC,
@@ -839,9 +842,11 @@ def _regime_a_sigma(verdict: Any, today: SigmaReport, *, cell: CellConstant | No
     def sig(R: float) -> float:
         return _sigma_or_nan(cell, R)
 
+    # ``plateau`` rides in the log so the 3-tuple shape stays; ``_regime_report`` pops it
+    # before ``log_shadow``. It is the decision a taken route's label came from.
     log = dict(estimates=est, plateau_mode=plateau.mode, route_detail=detail,
                sigma_value=sig(est.R_fit), sigma_sum=sig(est.R_fit + est.R_fit_s),
-               sigma_lower=sig(est.R_foot))
+               sigma_lower=sig(est.R_foot), plateau=plateau)
     # The settle observable is 1/R_fit and needs no K, so it is judged on the kind
     # BEFORE the no-cell override below (spec §4; ``regime_b.film_arc_resistance`` alike).
     film = kind in (rr.VALUE, rr.BOUND) and est.R_fit == est.R_fit and est.R_fit > 0
@@ -897,10 +902,14 @@ def _regime_a_sigma(verdict: Any, today: SigmaReport, *, cell: CellConstant | No
 def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaReport,
                    ceiling: SigmaCeiling, mode: str, *, arc_open: bool,
                    route_b: bool = False, c_cell: float | None = None,
-                   **a_kwargs: Any) -> tuple[SigmaReport, SigmaCeiling, str]:
+                   **a_kwargs: Any) -> tuple[SigmaReport, SigmaCeiling, str, Any]:
     """Shadow always; a route's answer replaces today's only when that route is live.
 
-    Returns ``(sigma, ceiling, mode)``. With the flags off, ``sigma`` is *today* with the
+    Returns ``(sigma, ceiling, mode, deciding)``. *deciding* is what set a taken route's
+    label, as ``(headroom, headroom_source)``: the regime-A plateau decision, or
+    ``(None, HEADROOM_REGIME_B)`` for a taken B route, whose label is the two-feature
+    fit's and read no phase floor. ``None`` when no route was taken — the sweep decision
+    decided. With the flags off, ``sigma`` is *today* with the
     additive regime fields set, so every pre-slice field is today's exactly — and with
     ``route_b`` off, every pre-slice-2 field is too: the B route then writes only its own
     additive fields. Any failure returns *today* untouched — on the A route too, which is
@@ -912,11 +921,12 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
     from softae.analysis.eis.regime_route import b_routed, log_shadow
 
     if verdict is None:
-        return today, ceiling, mode
+        return today, ceiling, mode, None
     try:
         a_sigma, a_ceiling, log = None, ceiling, {}
         if verdict.is_a:
             a_sigma, a_ceiling, log = _regime_a_sigma(verdict, today, **a_kwargs)
+        plateau = log.pop("plateau", None)
         b_sigma, b_ceiling, b_shadow, b_log = None, None, {}, None
         if b_routed(verdict):
             b_sigma, b_ceiling, b_shadow, b_log = _regime_b_sigma(
@@ -936,11 +946,13 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
         # The no-route statement. A taken route keeps it as ``unrouted`` (keep-legacy
         # spec §2.1; operator Q1 extends it to route A), so arming loses no claim.
         unrouted = replace(today, **shadow)
+        deciding = None
         if route_a and a_sigma is not None:
             chosen = replace(a_sigma, regime_active=True, unrouted=unrouted)
-            taken_ceiling = a_ceiling
+            taken_ceiling, deciding = a_ceiling, (plateau, HEADROOM_REGIME_A_PLATEAU)
         elif route_b and b_sigma is not None:
             chosen, taken_ceiling = replace(b_sigma, unrouted=unrouted), b_ceiling
+            deciding = (None, HEADROOM_REGIME_B)
         else:
             chosen, taken_ceiling = unrouted, ceiling
         log_shadow(getattr(eis_result, "channel", None), verdict, chosen, today,
@@ -949,10 +961,10 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
         logger.warning("eis_regime_shadow_failed", error=str(exc),
                        channel=getattr(eis_result, "channel", None), route_a=route_a,
                        msg="regime shadow not computed; today's report stands")
-        return today, ceiling, mode
+        return today, ceiling, mode, None
     if chosen.regime_active:
-        return chosen, taken_ceiling, chosen.mode
-    return chosen, ceiling, mode
+        return chosen, taken_ceiling, chosen.mode, deciding
+    return chosen, ceiling, mode, None
 
 
 def analyze_spectrum(
@@ -1381,12 +1393,16 @@ def analyze_spectrum(
         numerator_phase_saturated=decision.numerator_phase_saturated,
         headroom_window=decision.window,
     )
-    sigma, ceiling, mode = _regime_report(
+    sigma, ceiling, mode, taken = _regime_report(
         eis_result, verdict, route_a, sigma, ceiling, mode, arc_open=arc_open,
         route_b=route_b, c_cell=cell_capacitance,
         cell=cell, envelope=env, tand_headroom_mult=gate_cfg.tand_headroom_mult,
         R_engine=R if fit.success else float("nan"),
     )
+    # What set the label travels with the report, so the floor stored beside
+    # ``phase_headroom`` is the one that headroom was divided by — and a taken B route,
+    # whose label no floor decided, stores none rather than the sweep's.
+    deciding, deciding_source = taken or (decision, HEADROOM_SWEEP)
     # Refusal (a) is BYPASSED on a taken regime route (A: spec §4; B: slice 2 §3.2): an
     # A foot is the arc's end and the CPE spike below it is the electrode, and on B
     # today's admittance ceiling *is* K/R_x. Today's answer is still computed — it is the
@@ -1460,5 +1476,5 @@ def analyze_spectrum(
         engine="gated", fit=fit, sigma=sigma, quality=quality,
         gate_log=tuple(log), mask=mask, cell=cell, envelope=env,
         correction=corr, correction_outcome=corr_outcome,
-        fitter=fitter_used,
+        fitter=fitter_used, headroom=deciding, headroom_source=deciding_source,
     )

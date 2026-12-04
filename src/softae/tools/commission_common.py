@@ -10,10 +10,13 @@ not be seen through the other.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 import structlog
+
+from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 
 #: One logger object for the hub and every sibling, named as the hub's always was, so a
 #: test patching ``commission.logger`` reaches every caller wherever it now lives.
@@ -27,25 +30,24 @@ EXIT_DECLINED = 2
 EXIT_BUSY = 4
 
 
-def _parse_channels(text: str) -> list[int]:
-    """``"1, 3-6"`` → ``[1, 3, 4, 5, 6]`` — the same syntax the GUI accepts.
+def _parse_channels(text: str, *, ids: bool = False) -> list[int]:
+    """``"1, 3-6"`` → ``[1, 3, 4, 5, 6]`` in entry order, through the shared parser.
 
-    Also parses ``--declare-ids``. Channels and measurement ids are both "a list of
-    integers the operator types", and a second copy of this would drift from the
-    syntax the operator has already learned.
+    Entry order because ``run`` measures channels in the order typed. ``ids=True``
+    parses measurement ids (``--declare-ids``, ``--ids``): the same syntax, no
+    32-channel ceiling, but none past SQLite's INTEGER (``channel_spec.ID_MAX``). Raises :class:`ChannelSpecError` on an empty, malformed,
+    reversed or out-of-range spec — never a silent empty list.
     """
-    out: list[int] = []
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            out.extend(range(int(lo), int(hi) + 1))
-        else:
-            out.append(int(part))
-    seen: set[int] = set()
-    return [c for c in out if not (c in seen or seen.add(c))]
+    return parse_channel_spec(text, max_ch=None if ids else 32, order="as-written")
+
+
+def _parse_or_refuse(option: str, text: str, *, ids: bool = False) -> list[int] | None:
+    """The parsed list, or ``None`` after one stderr line naming option, text and reason."""
+    try:
+        return _parse_channels(text, ids=ids)
+    except ChannelSpecError as exc:
+        print(f"{option} {text!r}: {exc}", file=sys.stderr)
+        return None
 
 
 def _open_store(args):

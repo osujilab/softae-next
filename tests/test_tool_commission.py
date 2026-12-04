@@ -61,6 +61,19 @@ class TestChannelParsing:
     def test_whitespace_and_empty_entries_are_tolerated(self):
         assert _parse_channels(" 1 , , 2 ") == [1, 2]
 
+    def test_commission_parse_channels_reversed_range_raises(self):
+        from softae.core.channel_spec import ChannelSpecError
+
+        with pytest.raises(ChannelSpecError, match="reversed"):
+            _parse_channels("1,8-5")
+
+    def test_commission_parse_channels_above_board_refused_ids_not(self):
+        from softae.core.channel_spec import ChannelSpecError
+
+        with pytest.raises(ChannelSpecError, match="out of range"):
+            _parse_channels("33")
+        assert _parse_channels("1931-1932", ids=True) == [1931, 1932]
+
 
 class TestArgumentSurface:
     def test_a_run_needs_no_project_because_the_answer_is_never_a_choice(self):
@@ -744,7 +757,7 @@ class TestDeclareIdsArgumentSurface:
     def test_the_flag_parses_the_same_list_syntax_as_channels(self):
         args = build_parser().parse_args(
             ["derive", "--declare-electrode-mode", "two", "--declare-ids", "1931-1932"])
-        assert _parse_channels(args.declare_ids) == [1931, 1932]
+        assert _parse_channels(args.declare_ids, ids=True) == [1931, 1932]
 
     def test_a_scope_without_a_mode_is_refused_rather_than_ignored(self, capsys):
         # Dropping the scope would declare EVERY unknown row of every role -- the

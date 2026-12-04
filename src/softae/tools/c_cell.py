@@ -39,6 +39,7 @@ import numpy as np
 import structlog
 
 from softae.analysis.eis import cell_capacitance as cc
+from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 from softae.tools import use_utf8_console
 
 logger = structlog.get_logger(__name__)
@@ -207,11 +208,15 @@ def _default_store_cls() -> type:
 
 
 def _parse_channels(text: str) -> list[int]:
-    out: list[int] = []
-    for part in filter(None, (p.strip() for p in str(text).split(","))):
-        lo, _, hi = part.partition("-")
-        out.extend(range(int(lo), int(hi or lo) + 1))
-    return out
+    """argparse ``type=`` for ``--channels`` (also ``regime_b_replay``'s): the shared parser.
+
+    Re-raised as ``ArgumentTypeError`` so argparse prints the reason, not
+    ``invalid _parse_channels value``.
+    """
+    try:
+        return parse_channel_spec(text, order="as-written")
+    except ChannelSpecError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r}: {exc}") from None
 
 
 def build_parser() -> argparse.ArgumentParser:

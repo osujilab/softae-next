@@ -160,3 +160,71 @@ def test_defaults_are_unchanged():
             parse_channel_spec(bad)
         with pytest.raises(ChannelSpecError):
             parse_channel_spec(bad, on_invalid="raise", order="sorted")
+
+
+# ── max_ch=None — measurement ids, which have no board-sized ceiling ─────────
+
+
+def test_parse_channel_spec_unbounded_max_accepts_measurement_ids():
+    assert parse_channel_spec("1935,1931-1933", max_ch=None,
+                              order="as-written") == [1935, 1931, 1932, 1933]
+
+
+def test_parse_channel_spec_unbounded_max_still_refuses_zero_and_negative():
+    for bad in ("0", "-3", "0-3"):
+        with pytest.raises(ChannelSpecError, match="out of range"):
+            parse_channel_spec(bad, max_ch=None)
+
+
+def test_parse_channel_spec_unbounded_max_still_refuses_reversed_range():
+    with pytest.raises(ChannelSpecError, match="reversed"):
+        parse_channel_spec("1,1935-1931", max_ch=None)
+
+
+def test_parse_channel_spec_unbounded_max_refuses_absurd_range():
+    with pytest.raises(ChannelSpecError, match="100000"):
+        parse_channel_spec("1-99999999999", max_ch=None)
+    # The cap is on members, inclusive: exactly 100 000 is still a list.
+    assert len(parse_channel_spec("1-100000", max_ch=None)) == 100_000
+    with pytest.raises(ChannelSpecError):
+        parse_channel_spec("1-100001", max_ch=None)
+
+
+def test_parse_channel_spec_unbounded_max_drop_mode_never_raises():
+    assert parse_channel_spec("0,1931,1-99999999999,x", max_ch=None,
+                              on_invalid="drop") == [1931]
+
+
+@pytest.mark.parametrize("spec", ["1_0", "+3", "٣", "３", "1-1_0", "+1-3",
+                                  "1-３", "3 4"])
+def test_parse_channel_spec_non_ascii_digit_token_refused_invalid(spec):
+    """F9: ``int()`` alone took underscores, a plus sign and any Unicode digit."""
+    with pytest.raises(ChannelSpecError, match="invalid"):
+        parse_channel_spec(spec)
+    assert parse_channel_spec(f"{spec},2", on_invalid="drop") == [2]
+
+
+def test_parse_channel_spec_double_hyphen_is_malformed_not_reversed():
+    """F9: ``"1--3"`` read as the range 1 to -3 and was refused as "reversed"."""
+    with pytest.raises(ChannelSpecError, match="invalid") as exc:
+        parse_channel_spec("1--3")
+    assert "reversed" not in str(exc.value)
+    assert parse_channel_spec("1--3,5", on_invalid="drop") == [5]
+
+
+def test_parse_channel_spec_unbounded_id_above_int64_refused():
+    """F4: an id is a SQLite INTEGER, so ``max_ch=None`` still stops at 2**63 - 1."""
+    top = 2**63 - 1
+    assert parse_channel_spec(str(top), max_ch=None) == [top]
+    for bad in ("99999999999999999999", str(top + 1), f"{top - 1}-{top + 1}"):
+        with pytest.raises(ChannelSpecError, match=r"2\*\*63 - 1"):
+            parse_channel_spec(bad, max_ch=None)
+    assert parse_channel_spec(f"5,{top + 1}", max_ch=None, on_invalid="drop") == [5]
+
+
+def test_parse_channel_spec_default_bound_unchanged_when_max_ch_32():
+    # Positive control for the unbounded tests: the default still has a ceiling.
+    with pytest.raises(ChannelSpecError, match="out of range"):
+        parse_channel_spec("33")
+    with pytest.raises(ChannelSpecError, match="out of range"):
+        parse_channel_spec("33", max_ch=32)

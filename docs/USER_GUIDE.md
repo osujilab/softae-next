@@ -358,6 +358,41 @@ owns 2 for usage errors); `softae-web --help` still works without it.
 **Interlock.** Any command that drives real motion hardware also requires
 `SOFTAE_ALLOW_HARDWARE=1` — see [§8](#8-stopping-safe-exit-interlock-head-state).
 
+### Channel and id lists
+
+Every option that takes a list of channels (`--channels`) or of measurement ids (`--ids`,
+`--declare-ids`) reads one grammar: whole numbers and inclusive `low-high` ranges, separated by
+commas. Spaces are ignored, and a number given twice counts once. Channels run from 1 to 32.
+Measurement ids may not exceed 2**63 - 1, and one range may cover at most 100,000 ids, so a typo such as
+`1-99999999` is refused instead of building a huge list. Numbers are plain ASCII digits only.
+
+| You type | Result |
+|---|---|
+| `1-4,9` | 1, 2, 3, 4, 9 |
+| `9,1-4` | 9, 1, 2, 3, 4: the order you wrote (see below) |
+| `3,1,3` | 3, 1 |
+| `2,,4,` | 2, 4: empty entries are skipped |
+| `8-5` | Refused: reversed range |
+| `0` or `33` as a channel | Refused: out of range [1, 32] |
+| `a` or `1.5` | Refused: not a whole number |
+| `1_0` or `+3` | Refused: digits must be plain ASCII digits |
+| An id above 9223372036854775807 (2**63 - 1) | Refused: out of range |
+| nothing | Refused: no channels given |
+
+A refusal is one line that names the option, what you typed and why, for example
+`--channels '0': channel 0 out of range [1, 32]`, and nothing is measured or written. The
+commissioning, board and thickness tools then exit 1; `c_cell` and `regime_b_replay` refuse
+through the argument parser, which adds a usage line and exits 2. Before 2026-12-03 a reversed
+range or a non-number was dropped silently by some tools and ended in a traceback in others.
+
+The order you wrote is kept by `softae-commission` (`run`, `derive`, `invalidate`,
+`declare-re-connection`), `softae-board run`, `softae-thickness plan`, `c_cell` and
+`regime_b_replay`; `run` measures channels in that order. `softae-equilibration` and
+`softae-eis-validate` use the same grammar but sort the channels.
+
+**One exception.** `softae-commission derive --declare-ids ""` (empty) is treated as if the
+option were left out, so it declares **every** unknown-mode row. Do not pass it empty.
+
 ---
 
 ## 6. `softae-run` and workflow YAML
@@ -377,12 +412,24 @@ softae-run <workflow.yaml> [OPTIONS]
 
 `--mock` and `--real` are mutually exclusive; omit both for auto-detect.
 
+**Rig claim.** Before it opens a port, creates its log file or starts the run, `softae-run`
+checks the rig lock and claims the rig as `workflow:<name>`, and it holds the claim until the
+instruments are disconnected. If another process holds the rig, it prints who holds it and what to
+do, and exits **4** having opened, logged and run nothing. A fully simulated session (`--mock`, or
+auto-detect that found only mock drivers) claims nothing and is never refused; a session with any
+real driver claims. `--dry-run` and `--validate` stop before this step. If `--real` cannot build a
+driver, the command prints `Could not open the instruments: <reason>` and exits 1, where it used to
+end in a traceback. If `--log-dir` cannot be created, it prints one line and exits 1. Ctrl-C at any
+point, including during connect, disconnects what was opened and exits 130. On every exit the
+instruments are disconnected before the rig claim is released.
+
 | Exit | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Workflow error / instrument failure |
+| 1 | Workflow error, instrument failure, `--real` could not build a driver, or `--log-dir` could not be created |
 | 2 | Bad arguments / parse error |
 | 3 | `--validate` found errors |
+| 4 | Another process holds the rig; nothing opened, logged or run |
 | 130 | Interrupted (Ctrl-C) |
 
 Each run writes `logs/<name>_<UTC>.jsonl`, one JSON object per step with `timestamp`, `workflow`,
@@ -660,7 +707,7 @@ auto_save_eis = true
 | `experiments` | Run lifecycle — name, start/end, status, config hash, notes |
 | `measurements` | Per-channel raw-data paths, `modality`, `payload_path`/`payload_format`, `sample_uuid` |
 | `conditions` | Environmental snapshots (formulation, processing, measurement, anneal) |
-| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg` |
+| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg`; the stated σ claim (`sigma_kind` and its siblings); which phase floor decided the label (`floor_source`: `sweep`, `regime_a_plateau`, `regime_b`, `none`, `unlabelled`; NULL = not recorded) and, for a bound, its ceiling ([§14](#which-floor-decided-the-label)) |
 | `formulations` | Dispense volumes, deposit area + thickness provenance, `sample_uuid` |
 | `electrode_occupancy` | Spent wells per `(board_id, electrode)`, `sample_uuid` |
 | `arrhenius_results` | Per-series E_a and σ₀ |
@@ -672,7 +719,7 @@ auto_save_eis = true
 | `fixture_corrections` | One row per analysed spectrum, including declined ones |
 | `thickness_plans`, `measured_thickness` | Thickness plans and profilometer readings |
 | `schema_version` | Append-only epoch ledger — schema shape and changes of meaning |
-| `doe_parameters` | Reserved |
+| `doe_parameters` | One row per campaign well and iteration: its parameters, the admitted objective, and `observation_json`, what the engine stated ([§14](#regime-aware-sigma-and-bounds)) |
 
 **Payloads.** Alongside the transitional `runs/<run_id>/data/eis/<stem>.txt`, every routed
 measurement writes `runs/<run_id>/data/<modality>/<stem>.nc` — a self-describing xarray Dataset
@@ -1136,6 +1183,9 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 | `invalidate` | `--ids "4583,3487-3488"` (req), `--reason TEXT` or `--undo` (one required), `--project` |
 | `declare-re-connection` | `--ids "4600-4631"` (req), `--re-connection {tied_to_ce,…}` (req; not `unverified`), `--reason TEXT` (req), `--project` |
 
+`--channels`, `--ids` and `--declare-ids` take the list grammar in
+[§5](#channel-and-id-lists); a bad list is refused before anything is measured or written.
+
 `invalidate` marks commissioning rows that were recorded with the part not in circuit (a "short"
 that is really an open), so `derive` skips them and prints their ids; `status` lists them per role
 and `--undo` restores them. It changes nothing else about the row, refuses `sample` and
@@ -1166,7 +1216,7 @@ refused for a busy rig.
 | `run` exit | Meaning |
 |---|---|
 | 0 | Done; the run is recorded |
-| 1 | Refused or failed: no channels, a missing `--nominal`, an unknown preset, an unrecordable electrode mode, instruments that would not open, or an interrupted sweep (its partial spectra are recorded) |
+| 1 | Refused or failed: a refused `--channels` list, a missing `--nominal`, an unknown preset, an unrecordable electrode mode, instruments that would not open, or an interrupted sweep (its partial spectra are recorded) |
 | 2 | Declined at a prompt, rig not armed, or a rejected command line; nothing measured |
 | 4 | Another process holds the rig; nothing written or measured |
 
@@ -1296,7 +1346,7 @@ It runs as `python -m softae.tools.board_baseline` until the package is reinstal
 |---|---|---|
 | `register` | `--board` (req), `--pcb` (default `default_pcb`; must be a `[pcb.*]` type), `--note` | Registers a plate's label. A separate step, so a typo cannot mint a board |
 | `list` | — | Every board, in service or retired, with its baseline count and date |
-| `run` | `--board` (req), `--channels` (default `1-32`), `--fixture`, `--preset` (default `Quick`), `--electrode-mode two`, `--yes`/`-y`, `--mock` | Sweeps the bare board and records one baseline row per channel |
+| `run` | `--board` (req), `--channels` (default `1-32`; grammar in [§5](#channel-and-id-lists)), `--fixture`, `--preset` (default `Quick`), `--electrode-mode two`, `--yes`/`-y`, `--mock` | Sweeps the bare board and records one baseline row per channel |
 | `report` | `--board` (req), `--history` | The pre-cast report; `--history` also lists superseded rows |
 | `adopt` | `--board`, `--run`, `--reason` (all req), `--fixture` | Records an existing finished open-blank run as this board's baseline |
 | `retire` | `--board` (req), `--reason` | Takes a plate out of service; its baselines are kept |
@@ -1434,7 +1484,7 @@ uncorrected. Set `fixture_id` to match what you commission, since `softae-commis
 
 ### Reading a sigma upper bound
 
-*Operator rulings O1, O3 and O5 of 2026-12-03; uncommitted as of 2026-12-03.*
+*Operator rulings O1, O3 and O5 of 2026-12-03; landed in `c5c3b2e`.*
 
 Where σ cannot be resolved (the loss tangent is too close to the phase floor, or the arc does not
 close in band) the gated engine states a ceiling instead of a value:
@@ -1578,6 +1628,53 @@ record is therefore `doe_parameters` plus the raw spectra. Workflows that do dec
 there `R1` and `sigma_S_per_cm` remain the engine fit's, and can disagree with `sigma_kind` on a
 compressed A row. Read `sigma_kind` for the claim.
 
+**What the live store holds (checked 2026-12-03).** No stored fit row is marked as a bound: none of
+the 3,918 `fit_results` rows carries a `sigma_kind` yet. And 747 of the 4,665 measurements have no
+fit row at all, including all 104 rung 3c spectra; their σ exists only when the spectra are
+replayed (for example with `regime_b_replay`, below).
+
+#### Which floor decided the label
+
+*Added 2026-12-03; uncommitted as of 2026-12-03.* Whether a σ is a value or a bound depends on the
+**phase floor**: the smallest loss angle the instrument can resolve at the film's impedance, read
+from the reference resistors ([above](#reading-a-sigma-upper-bound)). Each fit row now records
+which floor decided its label and, for a bound, the ceiling it states or why it states none.
+
+| Column | Holds |
+|---|---|
+| `floor_source` | Which decision set the label; one of the five values in the table below |
+| `floor_z_lookup_ohm` | The impedance \|Z\| the floor was looked up at (the film's median \|Z\|) |
+| `tand_floor`, `phase_noise_at_ohm`, `floor_row_ids`, `floor_class_provisional` | The floor itself (as tan δ), the deciding resistor's own \|Z\|, the deciding rows' measurement ids, and whether the capacitor rows disagree with it there. These four columns existed before and were always empty; they are now filled |
+| `ceiling_basis` | For a bound: how its ceiling was formed (`loss_at_numerator`, `admittance_ceiling`, `magnitude_ceiling`, `regime_a_passive`, `regime_b_no_arc`), or `unavailable` when it states none. Empty text when the row is not a bound |
+| `ceiling_f_hz`, `ceiling_eps_deg` | The frequency the ceiling was evaluated at, and the floor ε (degrees) that went into it |
+| `ceiling_reason` | Why a bound states no ceiling; empty text otherwise |
+
+`floor_source` is always one of a closed set; NULL (or the key absent) is outside it and means not
+recorded.
+
+| `floor_source` | Meaning |
+|---|---|
+| `sweep` | The label was judged against the floor over all surviving points |
+| `regime_a_plateau` | A taken regime-A route decided it, using points at and above its foot |
+| `regime_b` | The regime-B route decided it; no phase floor is used there, so the floor fields are empty |
+| `none` | A report was read and carried no floor decision (legacy engine, or a rejected spectrum) |
+| `unlabelled` | A decision was carried without saying which floor it came from; never presumed to be the sweep's |
+| NULL / key absent | Not recorded: no report, or a row written before this change |
+
+**An empty value means "not recorded", never "no floor".** A NULL `floor_source` means the row was
+written before this change or without a report (rows saved from the Analysis or Manual tab carry
+none); old rows are not backfilled. With `floor_source` set, an empty `tand_floor` beside a
+`floor_z_lookup_ohm` means the floor was looked up at that |Z| and none applied (past the resistor
+ladder). In `floor_row_ids`, `[]` is the legacy single anchor and NULL is "no floor looked up". The
+columns are added to an existing store automatically the first time the new code opens it.
+`calibration_hash` and `calibration_stale_reason` exist too, and are still always empty: the fit
+row does not yet record which calibration was applied.
+
+A campaign writes no fit rows, so its copy goes into `doe_parameters.observation_json` under one key,
+`"bound_provenance"`, holding the same ten fields. A row **without** the key predates the change;
+`null` means the observation carried no report (for example, replicates averaged into one mean);
+a record whose `floor_source` is `"none"` means a report was read and carried no floor decision.
+
 **The flag.**
 
 - `[eis] regime_aware = true` must be a TOML **boolean**. The string `"true"` stays off and logs
@@ -1637,7 +1734,7 @@ shows *unavailable*.
 | `--board N` | **Required.** The board the reads were taken on; your statement, since measurements do not record one. Each read is checked against the board's `electrode_occupancy` |
 | `--run ID` | A run id; repeatable. Takes each channel's latest read in the run |
 | `--measurement N` | An exact measurement id; repeatable |
-| `--channels "1-8,20"` | Restrict the channels |
+| `--channels "1-8,20"` | Restrict the channels (grammar in [§5](#channel-and-id-lists)) |
 | `--all-reads` | Every read per channel, not only the latest |
 | `--project DIR` | Data project directory (default from config) |
 | `--write` | Append the groups. Needs `--accepted-by` and a typed `yes` |
@@ -1828,7 +1925,7 @@ accepted by every subcommand.
 
 | Subcommand | Flags | When |
 |---|---|---|
-| `plan` | `--levels` (req), `--channels` (req), `--id`, `--seed`, `--max-correlation`, `--notes` | Before casting; assigns levels so level and channel index are uncorrelated |
+| `plan` | `--levels` (req), `--channels` (req; grammar in [§5](#channel-and-id-lists)), `--id`, `--seed`, `--max-correlation`, `--notes` | Before casting; assigns levels so level and channel index are uncorrelated |
 | `cast` | `--plan` (req), `--board`, `--execute`, `--no-drift-control` | At the rig; resolves a plan into a cast order and checks the board |
 | `record` | `--channel` (req), `--um` (req), `--uncertainty`, `--plan`, `--run`, `--level`, `--instrument`, `--operator`, `--notes` | At the profilometer, one channel at a time |
 | `check` | `--plan`, `--run`, `--max-correlation` | After casting; compares cast against planned |
@@ -1872,6 +1969,7 @@ included, and `run --from-plan plan.toml` executes it verbatim (a flag typed alo
 `--from-plan` still wins, but as a printed diff against the file, repeated in the thermal
 confirmation); and `run --channels` is **mandatory** with no default, because a defaulted channel
 set would energise exactly the channels a subset was chosen to exclude. `--from-plan` supplies it.
+The list grammar is the one in [§5](#channel-and-id-lists); this tool sorts the channels.
 
 Design flags appear on both `plan` and `run`, which is what makes a plan file replayable.
 `--project` and `--mock` are available throughout.
@@ -1898,6 +1996,23 @@ Design flags appear on both `plan` and `run`, which is what makes a plan file re
   whichever is right for that subcommand.
 - **`-v` / `--verbose`** works on the top-level parser and on every subcommand, so `... -v run …`
   and `... run -v …` both take. It is genuinely noisy.
+
+**Rig claim.** `run --execute` checks the rig lock **before its first prompt**, so you are never
+asked to confirm a nine-hour heat on a rig someone else holds. It checks again after the thermal
+confirmation (a prompt can stay open for minutes), then claims the rig before it opens the store,
+so a refused run leaves no run row behind. The claim reads `tool:equilibration`, gains the run id
+(`tool:equilibration:<run_id>`) once the run row exists, and is held for the whole run, from
+connect to disconnect. If the claim cannot be renamed with the run id, one line says so and the run
+proceeds under the bare `tool:equilibration` claim. If another process holds the rig, the tool prints who holds it and what to
+do and exits **4**. `--mock` claims nothing and is never refused; a dry run (no `--execute`) opens
+nothing and does not check.
+
+| `run` exit | Meaning |
+|---|---|
+| 0 | Done, or a dry run |
+| 1 | Failed: a bad design or plan file, instruments that would not open, an aborted or interrupted run |
+| 2 | Declined at a prompt, or the rig not armed |
+| 4 | Another process holds the rig; nothing written |
 
 ---
 

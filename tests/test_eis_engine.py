@@ -2262,3 +2262,132 @@ def test_analyze_spectrum_regime_b_armed_flag_off_matches_head_goldens(monkeypat
         assert report.sigma.regime_active is False, name
         shadowed += report.sigma.regime_b_mode not in ("", "unavailable")
     assert shadowed >= 2          # synth_B_0 and rung3b ch1/ch3 run the fit in shadow
+
+
+# ── The deciding headroom decision rides on the report (floor_provenance_persist) ──
+#
+# The floor ``data_store`` persists must be the one the label was judged against and the
+# one ``sigma.phase_headroom`` was divided by. On a taken regime-A route that is the
+# plateau decision, not the sweep's.
+
+
+def _a_compressed(*, flag: bool):
+    """``synth_A_compressed_2`` on the committed per-impedance envelope: the one golden A
+    where the plateau and the sweep decisions differ in BOTH halves of the ratio — the
+    headroom and the floor (measured 2026-12-03). On the default single-anchor envelope
+    every golden A gives the two decisions one headroom, so no test there could tell
+    which decision was carried."""
+    from pathlib import Path
+
+    from softae.analysis.eis.calibration import load_calibration
+    from tests import eis_regime_golden as golden
+    from tests import eis_regime_synthetic as syn
+
+    name, f, Z = golden.synthetic_corpus()[2]
+    assert name == "synth_A_compressed_2"
+    cal = load_calibration("mux16", root=Path(__file__).resolve().parents[1]
+                           / "calibration" / "eis")
+    return analyze_spectrum(syn.as_eis(f, Z), **{**golden.golden_inputs(15),
+                                                 "envelope": cal.envelope()},
+                            regime=RegimeSettings(enabled=flag))
+
+
+def test_analyze_spectrum_regime_a_taken_headroom_is_plateau_decision():
+    report = _a_compressed(flag=True)
+    s, h = report.sigma, report.headroom
+
+    assert s.regime_active and s.regime == "A", "premise: the A route is taken"
+    assert report.headroom_source == "regime_a_plateau"
+    assert s.phase_headroom == h.headroom
+    assert (s.numerator_f_hz, s.headroom_window) == (h.numerator_f_hz, h.window)
+    # POSITIVE CONTROL: the sweep decision (flag off, same survivors) differs in both
+    # halves, so carrying it instead would break the equality above.
+    sweep = _a_compressed(flag=False).headroom
+    assert s.unrouted.phase_headroom == sweep.headroom != h.headroom
+    assert sweep.floor_tand != h.floor_tand
+
+
+def test_analyze_spectrum_regime_a_sweep_decision_carried_breaks_pairing(monkeypatch):
+    """The control run live: drop the deciding decision the route hands back and the
+    report falls back to the sweep's, whose headroom is NOT the one the label divided by."""
+    from softae.analysis.eis import engine as engine_mod
+
+    real = engine_mod._regime_report
+
+    def _no_plateau(*args, **kwargs):
+        return (*real(*args, **kwargs)[:3], None)
+
+    monkeypatch.setattr(engine_mod, "_regime_report", _no_plateau)
+    report = _a_compressed(flag=True)
+
+    assert report.headroom_source == "sweep" and report.sigma.regime_active
+    assert report.sigma.phase_headroom != report.headroom.headroom
+
+
+def _a_inband():
+    from tests import eis_regime_golden as golden
+    from tests import eis_regime_synthetic as syn
+
+    name, f, Z = golden.synthetic_corpus()[0]
+    assert name == "synth_A_inband_0"
+    return syn.as_eis(f, Z)
+
+
+def test_analyze_spectrum_regime_a_flag_off_headroom_is_sweep():
+    report = _regime_run(_a_inband(), flag=False)
+
+    assert report.sigma.regime == "A" and not report.sigma.regime_active
+    assert report.headroom_source == "sweep"
+    assert report.sigma.phase_headroom == report.headroom.headroom
+
+
+def _b_two_feature(monkeypatch, *, regime_b: bool):
+    """The synthetic two-feature film through the gated engine; ``regime_b`` armed here only."""
+    from softae.config import loader
+    from tests import eis_regime_golden as golden
+    from tests import eis_regime_synthetic as syn
+    from tests import eis_two_feature_synthetic as tf
+
+    monkeypatch.setattr(loader, "load", lambda *a, **k: {})
+    eis = syn.as_eis(*tf.spectrum(tf.TwoFeature(), seed=1))
+    return analyze_spectrum(eis, **golden.golden_inputs(15), cell_capacitance=tf.C_CELL,
+                            regime=RegimeSettings(enabled=True, regime_b=regime_b))
+
+
+def test_analyze_spectrum_regime_b_taken_headroom_none_source_regime_b(monkeypatch):
+    """F3: a taken B route's label is ``regime_b_route``'s outcome, which reads no phase
+    floor, so the report carries no floor decision and names the route as the source —
+    never the sweep's floor beside a label the sweep did not decide."""
+    from softae.analysis.eis.observation import BOUND_PROVENANCE_FIELDS, bound_provenance
+    from softae.analysis.eis.report import HEADROOM_REGIME_B, REGIME_B_FILM_ARC
+
+    on = _b_two_feature(monkeypatch, regime_b=True)
+    off = _b_two_feature(monkeypatch, regime_b=False)
+
+    assert on.sigma.regime_active and on.sigma.R_basis == REGIME_B_FILM_ARC, "premise"
+    assert (on.headroom, on.headroom_source) == (None, HEADROOM_REGIME_B)
+    p = bound_provenance(on)
+    assert p["floor_source"] == HEADROOM_REGIME_B
+    assert all(p[k] is None for k in BOUND_PROVENANCE_FIELDS[1:6])
+    # CONTROL: the same spectrum, route not taken, still carries the sweep decision.
+    assert not off.sigma.regime_active
+    assert off.headroom_source == "sweep" and off.headroom is not None
+    assert bound_provenance(off)["tand_floor"] == off.headroom.floor_tand
+
+
+def test_analyze_spectrum_legacy_engine_headroom_none():
+    report = analyze_spectrum(_a_inband(), cell=CellConstant(
+        L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015, thickness_method="predicted"),
+        engine="legacy")
+
+    assert report.engine == "legacy"
+    assert (report.headroom, report.headroom_source) == (None, "")
+
+
+def test_spectrum_report_headroom_excluded_from_equality():
+    """``HeadroomDecision`` carries NaNs: report equality must not move with it."""
+    from softae.analysis.eis.report import HeadroomDecision
+
+    nan = HeadroomDecision("bound_unqualified", True, float("nan"))
+    a = SpectrumReport(engine="gated", headroom=nan)
+    assert a == SpectrumReport(engine="gated", headroom=None)

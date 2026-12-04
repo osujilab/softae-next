@@ -714,3 +714,157 @@ def test_sigma_observation_unrouted_unreadable_record_none_routed_observation_st
     o = ob.sigma_observation(report)
     assert o.unrouted is None
     assert (o.kind, o.basis, o.admitted) == (ob.VALUE, REGIME_B_FILM_ARC, True)
+
+
+# ── Floor and ceiling provenance (floor_provenance_persist_spec.md §3.2) ──────────
+
+PAST_LADDER = ("no phase floor at |Z| 1.3e+08 Ω: past the resistor ladder, whose top "
+               "row is 1e+07 Ω (floor valid to 1e+08 Ω)")
+
+
+def _decision(**over):
+    from softae.analysis.eis.report import HeadroomDecision
+
+    base = dict(mode="bound", provisional=False, headroom=0.5, floor_tand=2.5e-3,
+                floor_eps_deg=0.14, floor_z_anchor_ohm=1e7, floor_row_ids=(11, 12),
+                z_lookup_ohm=3e6, numerator_f_hz=1e3)
+    return HeadroomDecision(**{**base, **over})
+
+
+def _carried(headroom=None, source="", **sigma) -> SpectrumReport:
+    return dataclasses.replace(_report(**sigma), headroom=headroom, headroom_source=source)
+
+
+def test_bound_provenance_ceiling_less_bound_carries_reason():
+    """Production-shaped: the no-floor exit's decision and the bound it leaves."""
+    no_floor = _decision(mode="bound_unqualified", headroom=NAN, floor_tand=NAN,
+                         floor_eps_deg=NAN, floor_z_anchor_ohm=NAN, floor_row_ids=None,
+                         z_lookup_ohm=1.3e8)
+    p = ob.bound_provenance(_carried(no_floor, "sweep", mode="bound_unqualified",
+                                     upper_bound_reason=PAST_LADDER))
+    assert (p["ceiling_basis"], p["ceiling_reason"]) == ("unavailable", PAST_LADDER)
+    assert (p["floor_source"], p["floor_z_lookup_ohm"]) == ("sweep", 1.3e8)
+    assert p["tand_floor"] is None and p["floor_row_ids"] is None
+
+
+def test_bound_provenance_value_report_ceiling_fields_empty_not_none():
+    p = ob.bound_provenance(_carried(_decision(mode="value"), "sweep", mode="value",
+                                     value=1e-4))
+    assert (p["ceiling_basis"], p["ceiling_reason"]) == ("", "")
+    assert (p["ceiling_f_hz"], p["ceiling_eps_deg"]) == (None, None)
+    assert (p["floor_source"], p["tand_floor"], p["floor_row_ids"]) == (
+        "sweep", 2.5e-3, (11, 12))
+
+
+def test_bound_provenance_report_without_headroom_source_none():
+    """A report read with no decision says so: ``"none"``, never a floor, never NULL."""
+    p = ob.bound_provenance(_report(mode="value", value=1e-4))
+    assert p["floor_source"] == ob.FLOOR_SOURCE_NONE
+    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[1:6])
+    assert ob.bound_provenance(None) is None
+
+
+def test_bound_provenance_headroom_without_source_unlabelled_never_empty():
+    """F2: a decision whose source is not named is ``"unlabelled"`` — not ``""`` (a third
+    spelling beside NULL and ``"none"``), and not assumed to be the sweep's."""
+    from types import SimpleNamespace
+
+    no_attr = SimpleNamespace(headroom=_decision(), sigma=SimpleNamespace(mode="value"))
+    for report in (_carried(_decision(), "", mode="value", value=1e-4),
+                   _carried(_decision(), "bogus_token", mode="value", value=1e-4),
+                   no_attr):
+        p = ob.bound_provenance(report)
+        assert p["floor_source"] == ob.FLOOR_SOURCE_UNLABELLED
+        assert p["tand_floor"] == 2.5e-3          # the floor is still the one carried
+
+
+def test_bound_provenance_floor_source_values_are_the_closed_set():
+    """Every shape a report can take lands in :data:`FLOOR_SOURCES`, and ``""`` is in no
+    reachable state. ``None`` (not recorded) is no reading's answer but the unreadable's."""
+    from softae.analysis.eis.report import (
+        HEADROOM_REGIME_A_PLATEAU,
+        HEADROOM_REGIME_B,
+        HEADROOM_SWEEP,
+    )
+
+    assert set(ob.FLOOR_SOURCES) == {HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU,
+                                     HEADROOM_REGIME_B, ob.FLOOR_SOURCE_NONE,
+                                     ob.FLOOR_SOURCE_UNLABELLED}
+    assert "" not in ob.FLOOR_SOURCES
+    seen = set()
+    for headroom in (None, _decision()):
+        for source in ("", "bogus", *ob.FLOOR_SOURCES):
+            seen.add(ob.bound_provenance(_carried(headroom, source, mode="value",
+                                                  value=1e-4))["floor_source"])
+    assert seen == set(ob.FLOOR_SOURCES)
+
+
+def test_bound_provenance_without_sigma_keeps_floor_fields_ceiling_none():
+    """F1: the parts are read independently; a missing ``sigma`` leaves the ceiling
+    *not recorded* (``None``, not ``""`` = "not a bound") and the floor intact, and is
+    no error: nothing is logged as unreadable."""
+    from types import SimpleNamespace
+
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        p = ob.bound_provenance(SimpleNamespace(headroom=_decision(),
+                                                headroom_source="sweep"))
+    assert (p["floor_source"], p["tand_floor"], p["floor_row_ids"]) == (
+        "sweep", 2.5e-3, (11, 12))
+    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[6:])
+    assert not [e for e in logs if e["event"].startswith("bound_provenance")], logs
+
+
+def test_bound_provenance_unreadable_part_logged_other_part_kept():
+    """A part that raises is logged and costs only its own fields; both raising is
+    ``None``. Positive control for the no-log assertion above."""
+    from types import SimpleNamespace
+
+    from structlog.testing import capture_logs
+
+    class _Raises:
+        def __getattr__(self, name):
+            raise RuntimeError(name)
+
+    with capture_logs() as logs:
+        p = ob.bound_provenance(SimpleNamespace(headroom=_decision(),
+                                                headroom_source="sweep", sigma=_Raises()))
+    assert p["tand_floor"] == 2.5e-3
+    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[6:])
+    assert [e["event"] for e in logs] == ["bound_provenance_unreadable"]
+
+
+def test_bound_provenance_nan_fields_become_none():
+    p = ob.bound_provenance(_carried(
+        _decision(z_lookup_ohm=NAN, floor_tand=NAN, floor_z_anchor_ohm=NAN), "sweep",
+        mode="bound", upper_bound=NAN, upper_bound_f_hz=NAN, upper_bound_eps_deg=NAN,
+        upper_bound_basis="loss_at_numerator"))
+    assert list(p) == list(ob.BOUND_PROVENANCE_FIELDS)
+    assert not [k for k, v in p.items() if isinstance(v, float) and not math.isfinite(v)]
+    assert (p["floor_z_lookup_ohm"], p["tand_floor"], p["ceiling_f_hz"]) == (None,) * 3
+
+
+def test_bound_provenance_stated_loss_ceiling_carries_basis_frequency_and_eps():
+    p = ob.bound_provenance(_carried(
+        _decision(), "sweep", mode="bound", upper_bound=3e-7, upper_bound_f_hz=1e3,
+        upper_bound_basis="loss_at_numerator", upper_bound_eps_deg=0.14))
+    assert (p["ceiling_basis"], p["ceiling_f_hz"], p["ceiling_eps_deg"],
+            p["ceiling_reason"]) == ("loss_at_numerator", 1e3, 0.14, "")
+
+
+def test_sigma_observation_unmeasured_path_keeps_provenance():
+    """A ceiling-less bound has no stated number (kind None) and still records why."""
+    report = _carried(_decision(floor_row_ids=None, floor_tand=NAN), "sweep",
+                      mode="bound_unqualified", upper_bound_reason=PAST_LADDER)
+    o = ob.sigma_observation(report)
+    assert o.kind is None
+    assert dict(o.provenance)["ceiling_reason"] == PAST_LADDER
+    assert dict(o.provenance) == ob.bound_provenance(report)
+    hash(o)                                                          # stays hashable
+
+
+def test_sigma_observation_provenance_excluded_from_equality():
+    report = _carried(_decision(), "sweep", **A_VALUE)
+    assert ob.sigma_observation(report) == dataclasses.replace(
+        ob.sigma_observation(report), provenance=None)

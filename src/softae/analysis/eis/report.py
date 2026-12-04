@@ -104,6 +104,14 @@ REGIME_A_FOOT_LOWER = "regime_a_foot_lower"
 REGIME_B_FILM_ARC = "regime_b_film_arc"
 REGIME_B_ARC_LOWER = "regime_b_arc_lower"
 REGIME_B_NO_ARC = "regime_b_no_arc"
+#: :attr:`SpectrumReport.headroom_source` tokens: the decision over every surviving
+#: point, or a taken regime-A route's decision over the points at and above its foot.
+HEADROOM_SWEEP = "sweep"
+HEADROOM_REGIME_A_PLATEAU = "regime_a_plateau"
+#: A taken regime-B route: its label is the two-feature fit's outcome
+#: (``regime_b.regime_b_route``), which consults no phase floor, so no
+#: :class:`HeadroomDecision` decided it and :attr:`SpectrumReport.headroom` is ``None``.
+HEADROOM_REGIME_B = "regime_b"
 
 BASIS_TEXT = {
     "split_bulk": "R_bulk",
@@ -416,6 +424,20 @@ class SpectrumReport:
     #:    dead branch is gone; the value never appeared in a stored row, so nothing
     #:    persisted needs migrating.
     fitter: str = ""
+    #: The :class:`HeadroomDecision` whose ``mode`` set the value/bound label — the
+    #: floor this report was judged against, and what ``data_store`` persists as floor
+    #: provenance (``floor_provenance_persist_spec.md`` §3.1). On a taken regime-A route
+    #: that is the **plateau** decision, not the sweep's: the route's label and
+    #: ``sigma.phase_headroom`` both come from it, and storing the sweep's floor beside
+    #: the plateau's headroom would pair two halves of one ratio from two decisions.
+    #: ``None`` on the legacy engine, the reject path, hand-built reports and a taken
+    #: regime-B route (whose label no floor decided). Excluded from ``==`` (it carries
+    #: NaNs), as ``SigmaReport.regime_b_estimates`` is.
+    headroom: "HeadroomDecision | None" = field(default=None, compare=False)
+    #: What decided the label: :data:`HEADROOM_SWEEP` or :data:`HEADROOM_REGIME_A_PLATEAU`
+    #: (the decision in :attr:`headroom`), or :data:`HEADROOM_REGIME_B` with
+    #: :attr:`headroom` ``None``; ``""`` when no decision was made at all.
+    headroom_source: str = ""
 
     @property
     def corrected(self) -> bool:

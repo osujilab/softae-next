@@ -295,6 +295,54 @@ def test_engine_past_ladder_closed_arc_report_carries_reason_and_text_says_it():
         in report.quality.issues
 
 
+def _engine(freq, Z, env):
+    return analyze_spectrum(
+        as_eis_result(freq, Z), cell=CELL, envelope=env,
+        settings=EISSettings(engine="gated", gates=GateSettings(enabled=False)),
+        correction=FixtureCorrection(), regime=RegimeSettings(enabled=False))
+
+
+def test_analyze_spectrum_sweep_bound_headroom_is_deciding_decision(monkeypatch):
+    """The decision on the report is the one the label and the ceiling read: a
+    ``loss_at_numerator`` ceiling's row ids ARE the carried decision's, the same tuple,
+    so the stored ``floor_row_ids`` answers which rows set the ceiling's ε."""
+    from softae.analysis.eis import engine as engine_mod
+
+    ceilings: list[SigmaCeiling] = []
+
+    def _spy(*args, **kwargs):
+        ceilings.append(sigma_loss_ceiling(*args, **kwargs))
+        return ceilings[-1]
+
+    monkeypatch.setattr(engine_mod, "sigma_loss_ceiling", _spy)
+    env = _committed().envelope()
+    freq = np.logspace(0.0, 5.0, 41)
+    report = _engine(freq, 1.0 / (1.0 / 1.0e6 + 1j * 2.0 * np.pi * freq * 1.0e-10), env)
+    s, h = report.sigma, report.headroom
+
+    assert s.is_bound and s.upper_bound_basis == "loss_at_numerator"
+    assert report.headroom_source == "sweep"
+    assert h.mode == s.mode and s.phase_headroom == h.headroom
+    (ceiling,) = ceilings
+    assert ceiling.eps_row_ids is h.floor_row_ids and h.floor_row_ids
+    assert s.upper_bound_eps_deg == pytest.approx(h.floor_eps_deg, rel=1e-12)
+    assert h.z_lookup_ohm == ceiling.eps_z_ohm
+
+
+def test_analyze_spectrum_past_ladder_bound_headroom_names_lookup_without_floor():
+    """Ruling O3's bound: the decision says where the floor was looked up and that none
+    applied; the reason stays on the sigma report beside the basis it explains."""
+    freq, Z = _closed_arc_past_ladder(1.3e8)
+    report = _engine(freq, Z, _committed().envelope())
+    s, h = report.sigma, report.headroom
+
+    assert report.headroom_source == "sweep"
+    assert math.isfinite(h.z_lookup_ohm) and h.floor_row_ids is None
+    assert math.isnan(h.floor_tand)
+    assert s.upper_bound_basis == "unavailable" and s.upper_bound_reason
+    assert f"|Z| {h.z_lookup_ohm:.3g} Ω" in s.upper_bound_reason
+
+
 def test_engine_inside_ladder_closed_arc_states_a_ceiling_no_reason():
     """POSITIVE CONTROL for the test above: the same arc a decade lower sits inside the
     ladder, so a loss ceiling IS stated — the past-ladder outcome is the impedance's

@@ -19,7 +19,7 @@ from softae.tools.commission_common import (
     EXIT_FAILED,
     EXIT_OK,
     _open_store,
-    _parse_channels,
+    _parse_or_refuse,
     _r19_warning,
     logger,
 )
@@ -81,12 +81,8 @@ def _state(reason: str | None) -> str:
 
 def _cmd_invalidate(args) -> int:
     """Mark commissioning rows unusable (or restore them), all or nothing per call."""
-    try:
-        ids = _parse_channels(args.ids)
-    except ValueError:
-        ids = []
-    if not ids:
-        print(f"--ids {args.ids!r} names no measurement id.", file=sys.stderr)
+    ids = _parse_or_refuse("--ids", args.ids, ids=True)
+    if ids is None:
         return EXIT_FAILED
     reason = None if args.undo else str(args.reason).strip()
     if not args.undo and not reason:
@@ -163,12 +159,8 @@ def _cmd_declare_re_connection(args) -> int:
     the reason; it is opened first and finished ``done`` in the same commit as the rows.
     Nothing is re-derived.
     """
-    try:
-        ids = _parse_channels(args.ids)
-    except ValueError:
-        ids = []
-    if not ids:
-        print(f"--ids {args.ids!r} names no measurement id.", file=sys.stderr)
+    ids = _parse_or_refuse("--ids", args.ids, ids=True)
+    if ids is None:
         return EXIT_FAILED
     reason = str(args.reason).strip()
     if not reason:

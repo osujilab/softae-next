@@ -32,7 +32,7 @@ from softae.tools.commission_common import (
     EXIT_FAILED,
     EXIT_OK,
     _open_store,
-    _parse_channels,
+    _parse_or_refuse,
     _r19_warning,
     _read_spectrum,
 )
@@ -136,9 +136,8 @@ def _warn_acquired_shorts(store: Any, run_id: str) -> None:
 
 def _parse_run_inputs(args) -> tuple[list[int], str, Any] | None:
     """``(channels, preset, sweep)`` for ``run``, or ``None`` once a refusal is printed."""
-    channels = _parse_channels(args.channels)
-    if not channels:
-        print("No channels parsed from --channels.", file=sys.stderr)
+    channels = _parse_or_refuse("--channels", args.channels)
+    if channels is None:
         return None
 
     unit = ARTIFACT_NOMINAL_UNITS.get(args.role)

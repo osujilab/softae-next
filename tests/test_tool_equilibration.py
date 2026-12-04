@@ -21,6 +21,7 @@ import structlog
 
 from softae.analysis.equilibration import MIN_POINTS_FOR_TAU
 from softae.core.hardware_safety import HardwareNotArmedError
+from softae.core.rig_session import claim_rig_session as _REAL_CLAIM_RIG_SESSION
 from softae.core.run_lock import RunLock, RunLockHeld
 from softae.tools.equilibration import (
     CLAIM_KIND,
@@ -2235,6 +2236,10 @@ class TestRunRowFinalization:
 #: renders it exactly as the operator will read it.
 HOLDER = RunLock(pid=99999, what="gui:desktop", started_at="2026-08-19T00:00:00Z")
 
+# `_REAL_CLAIM_RIG_SESSION` is bound at import, before `rig_lock_is_never_the_real_one`
+# stubs it: the tests that read a real claim back from a scratch-scope lock file
+# (with `DEFAULT_SCOPE` redirected per test) need the genuine writer.
+
 
 def _arrange_claimable_run(monkeypatch, outcome: BaseException | None = None,
                            log: list[str] | None = None):
@@ -2318,27 +2323,140 @@ class TestRigClaim:
         assert "would drive the same rig" in out
         assert "99999" in out
 
-    def test_a_run_on_a_free_rig_claims_it_naming_the_run_id_and_the_manager(
+    def test_run_busy_rig_is_refused_before_the_geometry_prompt(
+            self, monkeypatch, tmp_path, capsys):
+        """The courtesy peek: nobody types `yes` to a nine-hour heat on a busy rig.
+
+        Run without the geometry flags, so `confirm_no_geometry` would prompt if
+        reached; it and every later step are tripwires.
+        """
+        import softae.drivers.factory as factory
+        import softae.tools.equilibration as tool
+
+        monkeypatch.setattr(tool, "confirm_no_geometry", _never("confirm_no_geometry"))
+        monkeypatch.setattr(tool, "confirm_thermal", _never("confirm_thermal"))
+        monkeypatch.setattr(factory, "create_manager", _never("create_manager"))
+        monkeypatch.setattr("softae.core.run_lock.foreign_run_lock",
+                            lambda *_a, **_kw: HOLDER)
+
+        argv = ["run", "--channels", "1-2", "--execute",
+                "--project", str(tmp_path / "proj")]
+        assert _cmd_run(_args(*argv)) == EXIT_BUSY
+        assert "99999" in capsys.readouterr().out
+
+    def test_run_claim_is_retitled_with_the_run_id_once_it_exists(
             self, monkeypatch, tmp_path):
+        """A real claim, in a scratch scope, read back from the lock file mid-run.
+
+        Taken before the store exists, it can only name the kind; once
+        `start_run` mints the id it must say `<kind>:<run_id>`, with the third
+        field filled (a trailing empty field in a lock file asserts "there is a
+        run id and it is blank").
+        """
+        from softae.core import run_lock as rl
+
         project = tmp_path / "proj"
+        monkeypatch.setattr(rl, "DEFAULT_SCOPE", tmp_path / "scope")
         manager = _arrange_claimable_run(monkeypatch)
         seen: dict = {}
 
-        def _claim(claimed, *, what, **_kw):
-            seen["manager"] = claimed
-            seen["what"] = what
-            return None
+        def _claim(claimed, *, what, **kw):
+            seen["manager"], seen["what"] = claimed, what
+            return _REAL_CLAIM_RIG_SESSION(claimed, what=what, **kw)
 
         monkeypatch.setattr("softae.core.rig_session.claim_rig_session", _claim)
+        real_connect = type(manager).connect_all
+
+        async def _connect(self):
+            seen["held"] = rl.read_run_lock()
+            return await real_connect(self)
+
+        monkeypatch.setattr(type(manager), "connect_all", _connect)
 
         assert _cmd_run(_args(*_run_argv(project))) == EXIT_OK
 
         # The manager whose ports are at stake, not some other one.
         assert seen["manager"] is manager
-        # `<kind>:<name>:<run_id>`, with the run id filled: a trailing empty field
-        # in a lock file asserts "there is a run id and it is blank".
-        assert seen["what"] == f"{CLAIM_KIND}:{_the_only_run_id(project)}"
-        assert seen["what"].count(":") == 2
+        assert seen["what"] == CLAIM_KIND
+        run_id = _the_only_run_id(project)
+        assert seen["held"].is_mine()
+        assert seen["held"].what == f"{CLAIM_KIND}:{run_id}"
+        assert seen["held"].what.count(":") == 2
+        assert rl.read_run_lock() is None, "the claim outlived the run"
+
+    def test_run_claim_retitle_refused_on_real_run_prints_one_line_and_proceeds(
+            self, monkeypatch, tmp_path, capsys):
+        """F10: a non-mock run whose claim could not be retitled says so, once, and runs.
+
+        The claim here is a stand-in that writes no lock file, so ``retitle_run_lock``
+        finds nothing of ours and returns False. The ``--mock`` half is the control:
+        it never claims, so the same False is expected there and is not reported.
+        """
+        @contextlib.contextmanager
+        def _held(_manager, **_kw):
+            yield None
+
+        monkeypatch.setattr("softae.core.rig_session.held_rig_session", _held)
+        _arrange_claimable_run(monkeypatch)
+
+        said = "rig claim could not be renamed"
+        assert _cmd_run(_args(*_run_argv(tmp_path / "real"))) == EXIT_OK
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if said in ln]
+        assert len(lines) == 1, lines
+        assert CLAIM_KIND in lines[0]
+
+        assert _cmd_run(_args(*_run_argv(tmp_path / "mock", "--mock"))) == EXIT_OK
+        assert said not in capsys.readouterr().out
+
+    def test_run_claim_taken_before_the_store_is_opened(self, monkeypatch, tmp_path):
+        """The lock file exists, and is ours, at the moment `_open_store` runs."""
+        import softae.tools.equilibration as tool
+        from softae.core import run_lock as rl
+
+        monkeypatch.setattr(rl, "DEFAULT_SCOPE", tmp_path / "scope")
+        monkeypatch.setattr("softae.core.rig_session.claim_rig_session",
+                            _REAL_CLAIM_RIG_SESSION)
+        _arrange_claimable_run(monkeypatch)
+        at_open: list = []
+        real_open = tool._open_store
+
+        def _open(args):
+            at_open.append(rl.read_run_lock())
+            return real_open(args)
+
+        monkeypatch.setattr(tool, "_open_store", _open)
+
+        assert _cmd_run(_args(*_run_argv(tmp_path / "proj"))) == EXIT_OK
+        assert len(at_open) == 1
+        assert at_open[0] is not None, "the store was opened on an unclaimed rig"
+        assert at_open[0].is_mine()
+        assert rl.read_run_lock() is None
+
+    def test_run_claim_released_after_store_close(self, monkeypatch, tmp_path):
+        """Store first, claim last: nothing this run writes lands on a released rig."""
+        from softae.core.data_store import DataStore
+
+        log: list[str] = []
+
+        @contextlib.contextmanager
+        def _held(_manager, **_kw):
+            log.append("claim")
+            try:
+                yield None
+            finally:
+                log.append("release")
+
+        monkeypatch.setattr("softae.core.rig_session.held_rig_session", _held)
+        real_close = DataStore.close
+        monkeypatch.setattr(
+            DataStore, "close",
+            lambda self, *a, **k: log.append("close") or real_close(self, *a, **k))
+        _arrange_claimable_run(monkeypatch)
+
+        assert _cmd_run(_args(*_run_argv(tmp_path / "proj"))) == EXIT_OK
+        assert log[0] == "claim"
+        assert log[-1] == "release"
+        assert "close" in log[1:-1]
 
     def test_the_claim_is_held_across_the_whole_run_not_merely_the_connect(
             self, monkeypatch, tmp_path):
@@ -2391,8 +2509,9 @@ class TestRigClaim:
         assert _cmd_run(_args(*_run_argv(tmp_path / "mock", "--mock"))) == EXIT_OK
         assert reached == [], "a --mock run consulted or took the machine-scope lock"
 
+        # Two peeks: one before the prompts, one after them, just before the claim.
         assert _cmd_run(_args(*_run_argv(tmp_path / "real"))) == EXIT_OK
-        assert reached == ["peek", "claim"]
+        assert reached == ["peek", "peek", "claim"]
 
     def test_a_mock_run_is_not_refused_over_a_lock_it_never_wanted(
             self, monkeypatch, tmp_path):
@@ -2413,29 +2532,21 @@ class TestRigClaim:
 
         assert _cmd_run(_args(*_run_argv(tmp_path / "proj", "--mock"))) == EXIT_OK
 
-    def test_a_holder_arriving_after_the_peek_aborts_the_row_and_closes_the_store(
+    def test_run_claim_lost_to_race_leaves_no_run_row_and_no_open_store(
             self, monkeypatch, tmp_path, capsys):
-        """The residual race the peek deliberately does not close.
+        """A holder arriving between the last peek and the claim: refused, nothing written.
 
-        A holder appearing between the peek and the claim raises `RunLockHeld`
-        with the row already open. `acquire_run_lock`'s exclusive create is what
-        keeps the claim itself correct; the peek only makes this outcome rare
-        instead of routine, so the path has to keep its `aborted` finalization
-        rather than leaving `finished_at` NULL — which is what a killed process
-        leaves, and what the GUI reads as an unclean shutdown.
+        The claim now precedes `_open_store`, so the race the peek cannot close
+        ends exactly like the peek's own refusal — no store, and no `aborted`
+        row, which is byte-for-byte what a run that started and failed leaves.
         """
-        from softae.core.data_store import DataStore
+        import softae.tools.equilibration as tool
 
         project = tmp_path / "proj"
-        closed: list[str] = []
-        real_close = DataStore.close
-        monkeypatch.setattr(
-            DataStore, "close",
-            lambda self, *a, **k: closed.append("close") or real_close(self, *a, **k))
-
         _arrange_claimable_run(monkeypatch)
+        monkeypatch.setattr(tool, "_open_store", _never("_open_store"))
         monkeypatch.setattr("softae.core.run_lock.foreign_run_lock",
-                            lambda *_a, **_kw: None)       # free at the peek …
+                            lambda *_a, **_kw: None)       # free at the peeks …
 
         def _held(*_a, **_kw):
             raise RunLockHeld(HOLDER)                      # … and taken by the claim
@@ -2443,9 +2554,10 @@ class TestRigClaim:
         monkeypatch.setattr("softae.core.rig_session.claim_rig_session", _held)
 
         assert _cmd_run(_args(*_run_argv(project))) == EXIT_BUSY
-        assert "would drive the same rig" in capsys.readouterr().out
-        assert _the_only_outcome(project) == {"status": "aborted", "finished": True}
-        assert closed, "the store was left open on the refused path"
+        out = capsys.readouterr().out
+        assert "NOT STARTING THIS RUN" in out
+        assert "would drive the same rig" in out
+        assert not project.exists(), "a refused run created its project store"
 
     def test_the_busy_exit_code_is_the_one_the_other_rig_tools_use(self):
         """One number for "the rig was occupied", across every tool that can say it.

@@ -3422,10 +3422,14 @@ class TestRecordFitObservationKeyword:
 FIT_PROV_COLUMNS = ("calibration_hash", "calibration_stale_reason", "tand_floor",
                     "phase_noise_at_ohm", "floor_row_ids", "floor_class_provisional",
                     "regime_aware")
+BOUND_PROV_COLUMNS = ("floor_source", "floor_z_lookup_ohm", "ceiling_basis",
+                      "ceiling_f_hz", "ceiling_eps_deg", "ceiling_reason")
 
 
 def _headroom(**fields):
-    """A `HeadroomDecision` stand-in: `floor_row_ids` does not exist on the real one yet."""
+    """A `HeadroomDecision` stand-in with only the attributes each test names — the
+    absent-attribute cases need a shape the real frozen dataclass cannot take. The real
+    report shape is exercised end to end in `tests/test_floor_provenance_persist.py`."""
     from types import SimpleNamespace
 
     base = dict(floor_tand=2.5e-3, floor_z_anchor_ohm=1.0e7, floor_class_provisional=False)
@@ -3444,7 +3448,7 @@ def _prov(regime_aware=True, phase_headroom=4.2, **attrs):
     from types import SimpleNamespace
 
     base = dict(calibration_hash="abc123", calibration_stale_reason="",
-                headroom=_headroom(floor_row_ids=(11, 12)))
+                headroom=_headroom(floor_row_ids=(11, 12)), headroom_source="sweep")
     return SimpleNamespace(
         sigma=SimpleNamespace(regime_aware=regime_aware, phase_headroom=phase_headroom),
         **{**base, **attrs})
@@ -3547,7 +3551,7 @@ class TestFitProvenanceColumns:
             calibration_hash=Mock(), headroom=_headroom(floor_class_provisional=Mock())))
         assert (row["calibration_hash"], row["floor_class_provisional"]) == (None, None)
 
-    def test_record_fit_provenance_alone_moves_only_seven_and_phase_headroom(
+    def test_record_fit_provenance_alone_moves_only_provenance_columns(
         self, store_with_run
     ) -> None:
         plain = self._row(store_with_run)
@@ -3557,9 +3561,12 @@ class TestFitProvenanceColumns:
         # `sigma_is_bound`, so a leak cannot hide behind an all-default stand-in.
         source.sigma.mode, source.sigma.is_bound = "bound", True
         source.sigma.rel_uncertainty = 0.1
+        source.sigma.upper_bound_basis, source.sigma.upper_bound_reason = "unavailable", "why"
+        source.headroom.z_lookup_ohm = 3.0e6
         prov = self._row(store_with_run, provenance=source)
 
-        skip = set(_ROW_IDENTITY) | set(FIT_PROV_COLUMNS) | {"phase_headroom"}
+        skip = (set(_ROW_IDENTITY) | set(FIT_PROV_COLUMNS) | set(BOUND_PROV_COLUMNS)
+                | {"phase_headroom"})
         assert {k: v for k, v in prov.items() if k not in skip} == {
             k: v for k, v in plain.items() if k not in skip}
         assert {c: prov[c] for c in FIT_PROV_COLUMNS} == {
@@ -3567,7 +3574,85 @@ class TestFitProvenanceColumns:
             "tand_floor": 2.5e-3, "phase_noise_at_ohm": 1.0e7,
             "floor_row_ids": "[11, 12]", "floor_class_provisional": 0,
             "regime_aware": 1}
+        assert {c: prov[c] for c in BOUND_PROV_COLUMNS} == {
+            "floor_source": "sweep", "floor_z_lookup_ohm": 3.0e6,
+            "ceiling_basis": "unavailable", "ceiling_f_hz": None,
+            "ceiling_eps_deg": None, "ceiling_reason": "why"}
         assert (plain["phase_headroom"], prov["phase_headroom"]) == (None, 4.2)
+
+    def test_record_fit_no_report_no_provenance_bound_columns_null(
+        self, store_with_run
+    ) -> None:
+        """NULL `floor_source` is *not recorded*: a report-less row must say exactly that."""
+        from softae.analysis.eis.observation import sigma_observation
+
+        for kwargs in ({}, {"observation": sigma_observation(_report(mode="value",
+                                                                       value=1e-4))}):
+            row = self._row(store_with_run, **kwargs)
+            assert {c: row[c] for c in BOUND_PROV_COLUMNS} == dict.fromkeys(
+                BOUND_PROV_COLUMNS), kwargs
+
+    def test_record_fit_report_without_decision_floor_source_none_not_null(
+        self, store_with_run
+    ) -> None:
+        """A report was read and carried no decision (legacy engine): ``'none'``."""
+        row = self._row(store_with_run, report=_report(mode="value", value=1e-4))
+        assert (row["floor_source"], row["tand_floor"], row["ceiling_basis"],
+                row["ceiling_reason"]) == ("none", None, "", "")
+
+    def test_migration_old_db_gains_bound_provenance_columns_rows_null(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "legacy_bound_prov"
+        _build_legacy_fit_results_db(project)
+
+        for _ in range(2):                              # the second open is a no-op
+            with DataStore(project) as store:
+                decls = _declarations(store, "fit_results")
+                nulls = store._conn.execute(
+                    "SELECT " + ", ".join(f"{c} IS NULL" for c in BOUND_PROV_COLUMNS)
+                    + " FROM fit_results WHERE run_id = 'old_run'").fetchone()
+                n_rows = store._conn.execute(
+                    "SELECT COUNT(*) FROM fit_results").fetchone()[0]
+            assert {c: decls[c] for c in BOUND_PROV_COLUMNS} == {
+                "floor_source": ("TEXT", 0, None), "floor_z_lookup_ohm": ("REAL", 0, None),
+                "ceiling_basis": ("TEXT", 0, None), "ceiling_f_hz": ("REAL", 0, None),
+                "ceiling_eps_deg": ("REAL", 0, None), "ceiling_reason": ("TEXT", 0, None)}
+            assert tuple(nulls) == (1,) * 6 and n_rows == 1
+
+    def test_migration_fresh_and_upgraded_bound_provenance_declarations_match(
+        self, tmp_path: Path, store: DataStore
+    ) -> None:
+        """The DDL text declares each column (the PRAGMA alone cannot tell: the
+        migration also runs on a fresh store), and both paths agree on the type."""
+        from softae.core.data_store import _DDL, SCHEMA_EPOCHS
+
+        for name in BOUND_PROV_COLUMNS:
+            assert f"\n    {name} " in _DDL, f"{name} missing from _DDL"
+        project = tmp_path / "legacy_bound_parity"
+        _build_legacy_fit_results_db(project)
+        with DataStore(project) as migrated:
+            upgraded = _declarations(migrated, "fit_results")
+        fresh = _declarations(store, "fit_results")
+        assert {c: upgraded[c] for c in BOUND_PROV_COLUMNS} == {
+            c: fresh[c] for c in BOUND_PROV_COLUMNS}
+        assert not any(n in note for _, _, note in SCHEMA_EPOCHS for n in BOUND_PROV_COLUMNS)
+
+    def test_record_fit_provenance_without_sigma_keeps_floor_columns_ceiling_null(
+        self, store_with_run
+    ) -> None:
+        """F1: a missing ``sigma`` costs the ceiling columns only — NULL, *not recorded*
+        — never the floor's."""
+        source = _prov()
+        del source.sigma
+        source.headroom.z_lookup_ohm = 3.0e6
+        row = self._row(store_with_run, provenance=source)
+
+        assert (row["floor_source"], row["floor_z_lookup_ohm"], row["tand_floor"],
+                row["floor_row_ids"]) == ("sweep", 3.0e6, 2.5e-3, "[11, 12]")
+        assert {c: row[c] for c in ("ceiling_basis", "ceiling_f_hz", "ceiling_eps_deg",
+                                    "ceiling_reason")} == dict.fromkeys(
+            ("ceiling_basis", "ceiling_f_hz", "ceiling_eps_deg", "ceiling_reason"))
 
     def test_record_fit_report_and_provenance_report_wins(
         self, store_with_run
@@ -3642,7 +3727,8 @@ class TestDoeObservationJson:
         assert stored["reported"] == pytest.approx(4.65e-7)
         assert (stored["regime"], stored["regime_reason"]) == ("C", "no_plateau")
         assert (stored["admitted"], stored["classified"]) == (False, True)
-        assert set(stored) == set(DataStore.DOE_OBSERVATION_FIELDS)
+        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "bound_provenance"]
+        assert stored["bound_provenance"] is None       # hand-built: carries none
         # The objective columns are untouched: R3a keeps them admitted-only.
         assert _doe_row(store, doe_id) == dict.fromkeys(
             ("objective_value",) + OBJECTIVE_COLUMNS)
@@ -3660,6 +3746,103 @@ class TestDoeObservationJson:
         assert stored["kind"] == "value"
         assert stored["reported"] is None               # NaN never stored as a number
         assert stored["regime"] is None                 # absent field: written, null
+        assert stored["bound_provenance"] is None       # absent attribute: written, null
+
+    # Spec `floor_provenance_persist_spec.md` §3.4, tests 19 and 20. The reports are the
+    # real dataclasses read through the real `sigma_observation`, so the record is the
+    # shape the campaign path builds, not a stand-in's (SUBAGENT_RULES §3.2).
+
+    @staticmethod
+    def _bound_report(**headroom):
+        from softae.analysis.eis.report import HeadroomDecision, SigmaReport, SpectrumReport
+
+        if headroom.pop("absent", False):
+            decision, source = None, ""
+        else:
+            decision = HeadroomDecision(mode="bound", provisional=False, headroom=1.5,
+                                        **headroom)
+            source = "sweep"
+        reason = "" if "floor_tand" in headroom else "past_ladder: |Z| 3e9 above ladder"
+        sigma = SigmaReport(
+            mode="bound", upper_bound=4.65e-7 if not reason else float("nan"),
+            upper_bound_f_hz=6.475 if not reason else float("nan"),
+            upper_bound_basis="loss_at_numerator" if not reason else "unavailable",
+            upper_bound_eps_deg=0.7 if not reason else float("nan"),
+            upper_bound_reason=reason, regime="C", regime_reason="no_plateau")
+        return SpectrumReport(engine="gated", sigma=sigma, headroom=decision,
+                              headroom_source=source)
+
+    #: Each report's expected record, written out rather than derived from the code
+    #: under test. Three facts a reader must tell apart: a stated ceiling and its floor;
+    #: a ceiling-less bound with its lookup and reason; a report read with no decision.
+    BOUND_CASES = {
+        "stated_loss_ceiling": (
+            dict(floor_tand=0.0123, floor_z_anchor_ohm=1.0e7, floor_row_ids=(101, 102),
+                 z_lookup_ohm=2.0e6, floor_class_provisional=True),
+            {"floor_source": "sweep", "floor_z_lookup_ohm": 2.0e6, "tand_floor": 0.0123,
+             "phase_noise_at_ohm": 1.0e7, "floor_row_ids": [101, 102],
+             "floor_class_provisional": True, "ceiling_basis": "loss_at_numerator",
+             "ceiling_f_hz": 6.475, "ceiling_eps_deg": 0.7, "ceiling_reason": ""}),
+        "ceiling_less_past_ladder": (
+            dict(z_lookup_ohm=3.0e9),
+            {"floor_source": "sweep", "floor_z_lookup_ohm": 3.0e9, "tand_floor": None,
+             "phase_noise_at_ohm": None, "floor_row_ids": None,
+             "floor_class_provisional": False, "ceiling_basis": "unavailable",
+             "ceiling_f_hz": None, "ceiling_eps_deg": None,
+             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder"}),
+        "no_deciding_decision": (
+            dict(absent=True),
+            {"floor_source": "none", "floor_z_lookup_ohm": None, "tand_floor": None,
+             "phase_noise_at_ohm": None, "floor_row_ids": None,
+             "floor_class_provisional": None, "ceiling_basis": "unavailable",
+             "ceiling_f_hz": None, "ceiling_eps_deg": None,
+             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder"}),
+    }
+
+    @pytest.mark.parametrize("case", sorted(BOUND_CASES))
+    def test_record_doe_observation_bound_provenance_round_trips(self, doe, case) -> None:
+        from softae.analysis.eis.observation import BOUND_PROVENANCE_FIELDS, sigma_observation
+
+        store, doe_id = doe
+        headroom, expected = self.BOUND_CASES[case]
+        obs = sigma_observation(self._bound_report(**headroom))
+        store.record_doe_observation(doe_id, obs)
+
+        stored = self._stored(store, doe_id)
+        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "bound_provenance"]
+        assert list(stored["bound_provenance"]) == list(BOUND_PROVENANCE_FIELDS)
+        assert stored["bound_provenance"] == expected
+
+    def test_record_doe_observation_pre_feature_row_lacks_key(self, doe) -> None:
+        """Three facts, three spellings: a pre-feature row has **no** key (not
+        recorded); an observation carrying none writes ``null``; a report read with no
+        deciding floor writes a record whose ``floor_source`` is ``"none"``."""
+        import json
+
+        from softae.analysis.eis.observation import sigma_observation, unmeasured
+
+        store, old_id = doe
+        run_id = store._conn.execute("SELECT run_id FROM doe_parameters WHERE doe_id = ?",
+                                     (old_id,)).fetchone()[0]
+        head_record = {name: None for name in DataStore.DOE_OBSERVATION_FIELDS}
+        head_record.update(kind="value", reported=6.3e-4, regime="A")
+        store._conn.execute("UPDATE doe_parameters SET observation_json = ? "
+                            "WHERE doe_id = ?", (json.dumps(head_record), old_id))
+        store._conn.commit()
+        none_id = store.record_doe_parameter(run_id, 2, 0, {"x": 2.0})
+        store.record_doe_observation(none_id, unmeasured("U", "incoherent",
+                                                         regime_aware=True))
+        read_id = store.record_doe_parameter(run_id, 3, 0, {"x": 3.0})
+        store.record_doe_observation(read_id, sigma_observation(
+            self._bound_report(absent=True)))
+
+        old, none, read = (self._stored(store, i) for i in (old_id, none_id, read_id))
+        assert "bound_provenance" not in old and old == head_record   # loads unchanged
+        assert "bound_provenance" in none and none["bound_provenance"] is None
+        assert read["bound_provenance"]["floor_source"] == "none"
+        # The old-shape row still reads through the store's own row reader.
+        rows = {r["doe_id"]: r for r in store.query_doe_parameters(run_id=run_id)}
+        assert json.loads(rows[old_id]["observation_json"]) == head_record
 
 
 # ---------------------------------------------------------------------------

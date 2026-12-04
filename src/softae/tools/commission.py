@@ -71,7 +71,8 @@ from softae.tools.commission_common import (
     EXIT_FAILED,
     EXIT_OK,
     _open_store,
-    _parse_channels,
+    _parse_channels,  # noqa: F401  -- re-export; tests import it from the hub
+    _parse_or_refuse,
     _r19_warning,  # noqa: F401  -- re-export
     _read_spectrum,  # noqa: F401  -- re-export
     logger,  # noqa: F401  -- re-export; the one logger every sibling shares
@@ -181,10 +182,15 @@ def _cmd_derive(args) -> int:
                   "drop --declare-ids to declare every unknown-mode row.",
                   file=sys.stderr)
             return EXIT_FAILED
-        declare_ids = _parse_channels(args.declare_ids)
-        if not declare_ids:
-            print(f"--declare-ids {args.declare_ids!r} names no measurement id.",
-                  file=sys.stderr)
+        declare_ids = _parse_or_refuse("--declare-ids", args.declare_ids, ids=True)
+        if declare_ids is None:
+            return EXIT_FAILED
+    # Parsed before the store opens, so a typo is refused before
+    # --declare-electrode-mode below has written anything.
+    all_channels: list[int] | None = None
+    if args.channels:
+        all_channels = _parse_or_refuse("--channels", args.channels)
+        if all_channels is None:
             return EXIT_FAILED
 
     store, _project = _open_store(args)
@@ -234,7 +240,7 @@ def _cmd_derive(args) -> int:
                 nominals=nominals,
                 nominal_overrides=overrides,
                 sources=_sources(artifacts),
-                all_channels=_parse_channels(args.channels) if args.channels else None,
+                all_channels=all_channels,
                 representative_channel=args.representative,
                 electrode_modes=modes,
                 notify=notes.append,

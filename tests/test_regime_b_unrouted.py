@@ -9,7 +9,10 @@ wiring, the checkpoint and the loop.
 
 The golden strings below were captured from HEAD ``fd643cf`` **before** any source edit
 and are committed as literals: they are the regime_b-off byte-identity pin, never to be
-regenerated from the code under test.
+regenerated from the code under test. Since ``floor_provenance_persist_spec.md`` §3.4 the
+record carries exactly one more key, ``"bound_provenance"``, always written and always
+last; the pins below assert *HEAD's bytes plus that one key*, so any other drift still
+fails.
 """
 
 from __future__ import annotations
@@ -135,25 +138,42 @@ GOLDEN_OBS = {
 }
 
 
+def _head_plus_provenance(head: str, value: str = "null") -> str:
+    """*head* with exactly one key appended, ``"bound_provenance"``, as ``_safe_json``
+    spells it. HEAD's bytes stay a byte-for-byte prefix: only the closing brace moves."""
+    assert head.endswith("}") and '"bound_provenance"' not in head
+    return f'{head[:-1]}, "bound_provenance": {value}}}'
+
+
+#: The keys every record carries, in written order, before any conditional key.
+FIXED_KEYS = list(DataStore.DOE_OBSERVATION_FIELDS)
+
+
 @pytest.mark.parametrize("name", sorted(GOLDEN_OBS))
 def test_record_doe_observation_flag_off_json_byte_identical_to_head(doe, name):
+    """HEAD's record byte for byte, plus ``"bound_provenance": null`` (a hand-built
+    observation carries none). Still a full-string equality: any other drift fails."""
     store, run_id = doe
     obs, head = GOLDEN_OBS[name]
+    assert obs.provenance is None
     doe_id = _new_doe(store, run_id)
     store.record_doe_observation(doe_id, obs)
-    assert _stored(store, doe_id) == head
+    assert _stored(store, doe_id) == _head_plus_provenance(head)
 
 
 @pytest.mark.parametrize("key", ["b_off", "a_off"])
 def test_record_doe_observation_engine_unrouted_report_has_no_unrouted_key(doe, reports,
                                                                           key):
-    """A report no route replaced writes HEAD's fixed shape: no ``"unrouted"`` key."""
+    """A report no route replaced writes HEAD's fixed shape plus ``bound_provenance``:
+    no ``"unrouted"`` key, and the provenance is the observation's, verbatim."""
     store, run_id = doe
     obs = sigma_observation(reports[key])
-    assert obs.unrouted is None
+    assert obs.unrouted is None and obs.provenance is not None
     doe_id = _new_doe(store, run_id)
     store.record_doe_observation(doe_id, obs)
-    assert set(json.loads(_stored(store, doe_id))) == set(DataStore.DOE_OBSERVATION_FIELDS)
+    stored = json.loads(_stored(store, doe_id))
+    assert list(stored) == FIXED_KEYS + ["bound_provenance"]
+    assert stored["bound_provenance"] == json.loads(json.dumps(dict(obs.provenance)))
 
 
 def test_record_doe_observation_with_unrouted_nests_record_under_unrouted_key(doe,
@@ -161,9 +181,11 @@ def test_record_doe_observation_with_unrouted_nests_record_under_unrouted_key(do
     store, run_id = doe
     routed, off = reports["b_on"], reports["b_off"]
     doe_id = _new_doe(store, run_id)
-    store.record_doe_observation(doe_id, sigma_observation(routed))
+    obs = sigma_observation(routed)
+    store.record_doe_observation(doe_id, obs)
     stored = json.loads(_stored(store, doe_id))
-    assert set(stored) == set(DataStore.DOE_OBSERVATION_FIELDS) | {"unrouted"}
+    assert list(stored) == FIXED_KEYS + ["unrouted", "bound_provenance"]
+    assert stored["bound_provenance"] == json.loads(json.dumps(dict(obs.provenance)))
     assert stored["basis"] == REGIME_B_FILM_ARC and stored["admitted"] is True
     record = stored["unrouted"]
     assert list(record) == list(RECORD_KEYS)
