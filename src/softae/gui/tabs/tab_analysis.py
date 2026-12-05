@@ -701,10 +701,11 @@ class AnalysisTab(QWidget):
         Appends a new fit row (history-preserving) for the entry's measurement,
         recording the per-sample electrode geometry so σ is reproducible.
 
-        The four ``arc_*`` columns populate from *fit* alone — ``record_fit``
-        reads ``fit.arc_closure`` and never the report — so a browser-saved row
-        carries the arc verdict with no ``report=`` passed here. A fit the
-        browser hands over without an annotation simply lands as four NULLs.
+        The entry's report, parked by ``fit_entry``, goes as ``provenance=`` — as
+        the router passes it — so the row records the floor and calibration the fit
+        was read against without moving the gate columns (P.18). An entry with no
+        report (loaded from history, never re-fitted) passes ``None``: provenance
+        NULL, *not recorded*. The four ``arc_*`` columns come from *fit* either way.
         """
         if self._data_store is None:
             return
@@ -714,7 +715,8 @@ class AnalysisTab(QWidget):
             logger.debug("browser_fit_not_persisted", reason="no measurement_id/fit")
             return
         try:
-            self._data_store.record_fit(mid, fit, L_cm=L, t_cm=t, w_cm=w)
+            self._data_store.record_fit(mid, fit, L_cm=L, t_cm=t, w_cm=w,
+                                        provenance=getattr(entry, "report", None))
             logger.info("browser_fit_persisted", measurement_id=mid, model=fit.model_name)
         except Exception:
             logger.warning("browser_fit_persist_failed", measurement_id=mid, exc_info=True)

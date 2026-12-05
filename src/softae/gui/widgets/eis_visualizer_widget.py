@@ -152,10 +152,12 @@ def fit_entry(
 ) -> EISEntry:
     """Fit *entry*'s spectrum with *model_name* and geometry (L, t, w) in cm.
 
-    Mutates and returns the entry: sets ``fit`` and ``geometry`` and, on a
-    successful fit, the geometry-derived ``sigma`` (``None`` if σ is non-finite
-    or the fit did not converge). Raises if the ``impedance`` backend is missing
-    or *model_name* is unknown — the caller surfaces that to the user.
+    Mutates and returns the entry: sets ``fit``, the ``report`` that produced it,
+    ``geometry`` and, on a successful fit, the geometry-derived ``sigma`` (``None``
+    if σ is non-finite or the fit did not converge). The entry is the only object
+    crossing the fit worker's thread, so the report rides on it to the save.
+    Raises if the ``impedance`` backend is missing or *model_name* is unknown — the
+    caller surfaces that to the user.
 
     The single choke point for the EIS Browser: embedded pane and pop-out window
     both fit through here, so routing it through
@@ -168,6 +170,7 @@ def fit_entry(
     report = analyze_spectrum(entry.eis, cell=gui_cell(L, t, w),
                               model_name=model_name)
     entry.fit = report.fit
+    entry.report = report
     entry.geometry = (float(L), float(t), float(w))
     sigma = report_sigma(report)
     entry.sigma = float(sigma) if np.isfinite(sigma) else None

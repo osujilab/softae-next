@@ -183,6 +183,60 @@ def test_record_fit_regime_b_route_stores_regime_b_source_no_floor(store, monkey
             row["floor_row_ids"], row["floor_class_provisional"]) == (None,) * 5
 
 
+def test_record_fit_regime_b_route_phase_headroom_stored_null_report_keeps_it(
+    store, monkeypatch
+):
+    """Operator ruling 2026-12-04: the whole-sweep headroom the B report still carries is
+    stored NULL beside the empty floor, by either argument — and only the column moves:
+    the in-memory report keeps its number."""
+    from softae.config import loader
+    from tests import eis_regime_golden as golden
+    from tests import eis_regime_synthetic as syn
+    from tests import eis_two_feature_synthetic as tf
+
+    monkeypatch.setattr(loader, "load", lambda *a, **k: {})
+    eis = syn.as_eis(*tf.spectrum(tf.TwoFeature(), seed=1))
+    report = analyze_spectrum(eis, **golden.golden_inputs(15), cell_capacitance=tf.C_CELL,
+                              regime=RegimeSettings(enabled=True, regime_b=True))
+    headroom = report.sigma.phase_headroom
+    assert report.headroom_source == "regime_b" and math.isfinite(headroom), \
+        "premise: a taken B route still carries the sweep's headroom"
+
+    for kwargs in ({"provenance": report}, {"report": report}):
+        assert _row(store, report, **kwargs)["phase_headroom"] is None, kwargs
+    assert report.sigma.phase_headroom == headroom
+
+
+def test_record_fit_gated_no_cell_floor_source_none_every_route(store, env):
+    """No ``cell`` (the Manual tab): the decision is ``mode='unavailable'`` with no floor
+    number, so the row and ``observation_json`` say ``'none'`` — never ``'sweep'`` beside
+    NULL floor columns, which is how a floor checked and absent is spelled."""
+    import json
+
+    freq, Z = _rc(1.0e5, 1.0e3)
+    report = analyze_spectrum(
+        as_eis_result(freq, Z), cell=None, envelope=env,
+        settings=EISSettings(engine="gated", gates=GateSettings(enabled=False)),
+        correction=FixtureCorrection(), regime=RegimeSettings(enabled=False))
+    h = report.headroom
+    assert (h.mode, report.headroom_source) == ("unavailable", "sweep"), "premise"
+    assert not any(math.isfinite(x) for x in (h.floor_tand, h.z_lookup_ohm,
+                                              h.floor_z_anchor_ohm)), "premise"
+
+    floor_cols = ("tand_floor", "floor_z_lookup_ohm", "phase_noise_at_ohm",
+                  "floor_row_ids", "floor_class_provisional")
+    for kwargs in ({"report": report}, {"provenance": report}):
+        row = _row(store, report, **kwargs)
+        assert row["floor_source"] == "none", kwargs
+        assert tuple(row[c] for c in floor_cols) == (None,) * 5, kwargs
+
+    ds, run_id = store
+    doe_id = ds.record_doe_parameter(run_id, 1, 0, {"x": 1.0})
+    ds.record_doe_observation(doe_id, sigma_observation(report))
+    (doe,) = [r for r in ds.query_doe_parameters(run_id=run_id) if r["doe_id"] == doe_id]
+    assert json.loads(doe["observation_json"])["bound_provenance"]["floor_source"] == "none"
+
+
 def test_record_fit_legacy_report_floor_source_none(store):
     freq, Z = _rc(1.0e5, 1.0e3)
     report = analyze_spectrum(as_eis_result(freq, Z), cell=CELL, engine="legacy")

@@ -5,10 +5,13 @@ from __future__ import annotations
 import pytest
 
 from softae.config.loader import pico_for_channel
+from softae.core.channel_spec import ChannelSpecError
 from softae.core.dropcast import (
     DropcastFormulation,
     DropcastPreflightError,
+    build_dropcast_from_params,
     build_dropcast_sweep_workflow,
+    parse_int_spec,
     preflight_dropcast,
     run_dropcast_sweep,
 )
@@ -68,6 +71,88 @@ def test_no_eis_by_default_and_eis_routes_to_pico2_when_enabled():
     for ch in WELLS:
         m = next(s for s in wf_eis.setup if s.name == f"measure_eis_ch{ch}")
         assert m.instrument == pico_for_channel(ch)  # 21-24 -> pico2
+
+
+# ── Wells / pumps text (the Process Studio recipe parameters) ────────────────
+
+@pytest.mark.parametrize("spec, expected", [
+    ("21-24", (21, 22, 23, 24)),
+    ("21,22,23", (21, 22, 23)),
+    (" 24 , 21-22 ", (24, 21, 22)),          # entry order is cast order
+    ("0,1,2", (0, 1, 2)),                    # pump indices are zero-based
+    ([21, 22], (21, 22)),
+    ((0, 2), (0, 2)),
+])
+def test_parse_int_spec_valid_input_unchanged(spec, expected):
+    assert parse_int_spec(spec) == expected
+
+
+@pytest.mark.parametrize("spec, reason", [
+    ("24-21", "reversed"),
+    ("21,24-22", "reversed"),
+    ("21,x", "invalid"),
+    ("-1", "out of range"),
+])
+def test_parse_int_spec_malformed_refused(spec, reason):
+    with pytest.raises(ChannelSpecError, match=reason):
+        parse_int_spec(spec)
+
+
+@pytest.mark.parametrize("spec, repeated", [
+    ("0,0,1", "0"),
+    ("21,21", "21"),
+    ("21,21-22", "21"),
+    ("1-3,3-5", "3"),                        # overlapping ranges are a repeat
+    ([0, 0], "0"),
+])
+def test_parse_int_spec_repeated_value_refused(spec, repeated):
+    # Neither collapsed (silently casts less) nor passed through (casts twice).
+    with pytest.raises(ChannelSpecError, match=rf"repeated {repeated}\b"):
+        parse_int_spec(spec)
+
+
+@pytest.mark.parametrize("spec", [[1.5], (0, 2.5), [True]])
+def test_parse_int_spec_non_integer_list_entry_refused(spec):
+    # int() would have truncated 1.5 to 1 and read True as pump 1.
+    with pytest.raises(ChannelSpecError, match="non-integer"):
+        parse_int_spec(spec)
+
+
+@pytest.mark.parametrize("params, field, reason", [
+    ({"wells": "1,24-21"}, "wells", "reversed"),
+    ({"wells": "21,x"}, "wells", "invalid"),
+    ({"wells": "0"}, "wells", "out of range"),
+    ({"wells": "33"}, "wells", "out of range"),
+    ({"pumps": "2-0"}, "pumps", "reversed"),
+    ({"pumps": "0,one"}, "pumps", "invalid"),
+    ({"pumps": ""}, "pumps", "no channels"),
+])
+def test_build_dropcast_from_params_bad_spec_refused_naming_field(params, field, reason):
+    with pytest.raises(ChannelSpecError, match=reason) as exc:
+        build_dropcast_from_params(pcb_name=PCB, time_scale=0.0, **params)
+    assert str(exc.value).startswith(f"{field} ")
+
+
+def test_build_dropcast_from_params_pump_zero_and_cast_order_kept():
+    wf = build_dropcast_from_params(wells="24,21-22", pumps="0,2", pcb_name=PCB,
+                                    time_scale=0.0)
+    casts = [s for s in wf.setup if s.name.startswith("dropcast_ch")]
+    assert [c.name for c in casts] == ["dropcast_ch24", "dropcast_ch21", "dropcast_ch22"]
+    assert casts[0].params["ids"] == [0, 2]
+
+
+@pytest.mark.parametrize("params, field, text, repeated", [
+    ({"wells": "21,21-22"}, "wells", "21,21-22", "21"),
+    ({"wells": "21-23,23-24"}, "wells", "21-23,23-24", "23"),
+    ({"pumps": "0,0,1"}, "pumps", "0,0,1", "0"),
+])
+def test_build_dropcast_from_params_repeated_entry_refused_naming_field(
+        params, field, text, repeated):
+    # A repeated well or pump changes what is dispensed whichever way it is read,
+    # so the recipe is refused rather than collapsed to one entry.
+    with pytest.raises(ChannelSpecError, match=rf"repeated {repeated}\b") as exc:
+        build_dropcast_from_params(pcb_name=PCB, time_scale=0.0, **params)
+    assert str(exc.value).startswith(f"{field} {text!r}: ")
 
 
 def test_three_pump_vols_carried_through():

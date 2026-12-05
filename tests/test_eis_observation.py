@@ -764,6 +764,29 @@ def test_bound_provenance_report_without_headroom_source_none():
     assert ob.bound_provenance(None) is None
 
 
+def test_bound_provenance_decision_without_floor_number_none_any_source():
+    """A carried decision holding no floor number (``decide_report_mode`` with no cell:
+    ``mode='unavailable'``, every floor field NaN) is ``"none"`` whatever source it rides
+    under — no floor decided it, so no source may claim one."""
+    import numpy as np
+
+    from softae.analysis.eis.report import decide_report_mode
+
+    f = np.logspace(0, 5, 21)
+    no_cell = decide_report_mode(f, 1e5 / (1 + 1j * f / 1e3), envelope=None, cell=None)
+    assert no_cell.mode == "unavailable", "premise: the production no-cell exit"
+    for source in ("sweep", "regime_a_plateau", "", "bogus"):
+        p = ob.bound_provenance(_carried(no_cell, source, mode="value", value=1e-4))
+        assert p["floor_source"] == ob.FLOOR_SOURCE_NONE, source
+        assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[1:6]), source
+    # Controls: a lookup impedance alone (the past-ladder exit) or a floor alone is a
+    # floor number, and keeps its source.
+    for floor in (dict(z_lookup_ohm=1.3e8), dict(floor_tand=2.5e-3)):
+        held = dataclasses.replace(no_cell, **floor)
+        assert ob.bound_provenance(_carried(held, "sweep", mode="value", value=1e-4))[
+            "floor_source"] == "sweep", floor
+
+
 def test_bound_provenance_headroom_without_source_unlabelled_never_empty():
     """F2: a decision whose source is not named is ``"unlabelled"`` — not ``""`` (a third
     spelling beside NULL and ``"none"``), and not assumed to be the sweep's."""

@@ -83,15 +83,15 @@ def gated_report(fit: FitResult) -> SpectrumReport:
     )
 
 
-#: The three tests below assert **post-P.18** behaviour against source that was
-#: deliberately reverted, so they are correctly red and the reds are not a defect to
-#: chase. ``strict=True`` on purpose: it is the only marking that cannot rot quietly,
-#: because it turns red the moment P.18 lands and nobody remembers to unmark it. The
-#: other two tests in this file pass today and must stay unmarked — under ``strict``
-#: an XPASS is a failure.
+#: The two "auditable" tests assert **post-P.18** behaviour (``engine`` and the gate
+#: log on the row, i.e. ``report=``), which is deliberately not done: the GUI sites pass
+#: ``provenance=`` only, as the router does, so ``engine`` stays ``unknown``. They are
+#: correctly red. ``strict=True`` on purpose: it turns red the moment P.18 lands and
+#: nobody remembers to unmark it — under ``strict`` an XPASS is a failure.
 HELD = pytest.mark.xfail(
     strict=True,
-    reason="held pending T7.9 — P.18 GUI report threading paused, see [e34]",
+    reason="held pending T7.9 — GUI sites pass provenance= not report=, so engine "
+           "and gate log stay unrecorded (P.18), see [e34]",
 )
 
 
@@ -108,12 +108,13 @@ def assert_auditable(row: dict, *, engine: str = "gated") -> None:
 # ── The manual tab ───────────────────────────────────────────────────────────
 
 
-def _manual_worker(store, monkeypatch, sample_eis, report):
-    """A ``_ManualEisWorker`` whose acquisition is stubbed and whose analysis is *report*."""
+def _manual_worker(store, monkeypatch, sample_eis, report=None, *, analyze=None):
+    """A ``_ManualEisWorker`` whose acquisition is stubbed and whose analysis is
+    *report* — or *analyze*, when given (the real engine, see :func:`_real_analyze`)."""
     from softae.gui.tabs.tab_manual import _ManualEisWorker
 
     monkeypatch.setattr("softae.analysis.eis.engine.analyze_spectrum",
-                        lambda eis_result, **kw: report)
+                        analyze or (lambda eis_result, **kw: report))
     monkeypatch.setattr("softae.drivers.mscr_library.eis_run_mscrbuild",
                         lambda *a, **k: None)
     monkeypatch.setattr(EISResult, "from_raw",
@@ -195,7 +196,6 @@ def test_browser_fit_lands_an_auditable_fit_row(
     assert row["electrode_L_cm"] == pytest.approx(0.3)
 
 
-@HELD
 def test_fit_entry_keeps_the_report_that_produced_the_fit(
         monkeypatch, sample_eis, sample_fit):
     """The entry is the only object crossing the fit worker's thread boundary.
@@ -243,3 +243,129 @@ def test_browser_fit_without_a_report_records_the_absence_not_a_claim(
     assert row["engine"] == FIT_ENGINE_UNKNOWN
     assert row["gate_verdict"] is None
     assert json.loads(row["gate_log_json"]) == []
+    assert row["floor_source"] is None, "no report: provenance not recorded, not 'none'"
+
+
+# ── Floor provenance through the REAL engine (``provenance=``, not ``report=``) ──
+#
+# The engine is real here, not stubbed: the question is what an actual analysis
+# leaves in the row. Each row is compared with ``bound_provenance`` of the very report
+# the tab's analysis returned, so the tests hold under either ``[eis] engine``; the
+# ``engine=`` pins below fix what the two engines actually produce for these sites.
+
+
+def _real_analyze(reports: list, engine: str | None = None):
+    """The real ``analyze_spectrum`` (with *engine* pinned, if given), appending
+    each report it returns to *reports*."""
+    from softae.analysis.eis import engine as eis_engine
+
+    real = eis_engine.analyze_spectrum
+
+    def analyze(eis_result, **kw):
+        if engine is not None:
+            kw["engine"] = engine
+        reports.append(real(eis_result, **kw))
+        return reports[-1]
+
+    return analyze
+
+
+def _manual_row(tmp_path, monkeypatch, sample_eis, engine=None):
+    """One Manual-tab auto-fit save through the real engine: ``(row, report)``."""
+    reports: list = []
+    with DataStore(tmp_path / "ds") as store:
+        run_id = store.start_run("manual_eis", mode="manual",
+                                 campaign="manual", quality="explore")
+        worker = _manual_worker(store, monkeypatch, sample_eis,
+                                analyze=_real_analyze(reports, engine))
+        payload = worker._measure_one(1, "pico1", run_id)
+        row = store.query_fits(measurement_id=payload["measurement_id"])[-1]
+    assert len(reports) == 1
+    return row, reports[0]
+
+
+def _browser_row(tmp_path, monkeypatch, sample_eis, engine=None):
+    """One EIS-Browser re-fit save, ``fit_entry`` → ``_on_browser_fit_saved``: ``(row, report)``."""
+    from softae.gui.tabs.tab_analysis import AnalysisTab
+    from softae.gui.widgets.eis_visualizer_widget import EISEntry, fit_entry
+
+    reports: list = []
+    monkeypatch.setattr("softae.analysis.eis.engine.analyze_spectrum",
+                        _real_analyze(reports, engine))
+    with DataStore(tmp_path / "ds") as store:
+        run_id = store.start_run("test", mode="manual", campaign="c", quality="explore")
+        mid = store.record_measurement(run_id, sample_eis)
+        entry = EISEntry(label="Ch01 — run", eis=sample_eis, fit=None, sigma=None,
+                         measurement_id=mid)
+        fit_entry(entry, "simpleSalt", 0.3, 0.1, 0.25)
+        AnalysisTab(MagicMock(), data_store=store)._on_browser_fit_saved(
+            entry, 0.3, 0.1, 0.25)
+        row = store.query_fits(measurement_id=mid)[-1]
+    assert len(reports) == 1
+    return row, reports[0]
+
+
+def _assert_row_records(row: dict, report) -> None:
+    """The row's floor/calibration columns are the report's, and the floor is recorded."""
+    from softae.analysis.eis.observation import FLOOR_SOURCES, bound_provenance
+
+    bp = bound_provenance(report)
+    assert row["floor_source"] in FLOOR_SOURCES, "floor not recorded (NULL)"
+    assert row["floor_source"] == bp["floor_source"]
+    for col in ("tand_floor", "floor_z_lookup_ohm", "phase_noise_at_ohm"):
+        assert row[col] == bp[col], col
+    assert row["calibration_hash"] == getattr(report, "calibration_hash", None)
+    # provenance= moves no gate column (P.18 stays held).
+    assert row["engine"] == FIT_ENGINE_UNKNOWN
+
+
+def test_manual_measure_one_real_engine_row_records_report_provenance(
+        qapp, tmp_path, monkeypatch, sample_eis):
+    row, report = _manual_row(tmp_path, monkeypatch, sample_eis)
+    _assert_row_records(row, report)
+
+
+def test_browser_save_real_engine_row_records_report_provenance(
+        qapp, tmp_path, monkeypatch, sample_eis):
+    row, report = _browser_row(tmp_path, monkeypatch, sample_eis)
+    _assert_row_records(row, report)
+
+
+def test_manual_measure_one_gated_no_cell_floor_source_none_floor_null(
+        qapp, tmp_path, monkeypatch, sample_eis):
+    """The Manual tab (no ``cell``) under the gated engine stores ``'none'``.
+
+    The report carries a ``HeadroomDecision`` with ``mode='unavailable'`` and every
+    floor number NaN, under ``headroom_source='sweep'``. No floor decided that label, so
+    the row says ``'none'`` — not ``'sweep'`` with NULL floor numbers, which is how a
+    floor looked up and absent is spelled (``SUBAGENT_RULES`` §3.1(a)).
+    """
+    row, report = _manual_row(tmp_path, monkeypatch, sample_eis, engine="gated")
+    assert (report.headroom.mode, report.headroom_source) == ("unavailable", "sweep"), \
+        "premise: the gated engine ran with no cell"
+    assert row["floor_source"] == "none"
+    assert (row["tand_floor"], row["floor_z_lookup_ohm"], row["phase_noise_at_ohm"],
+            row["floor_class_provisional"]) == (None,) * 4
+
+
+def test_browser_save_gated_with_cell_floor_source_sweep_floor_recorded(
+        qapp, tmp_path, monkeypatch, sample_eis):
+    """With a ``cell`` the gated engine decides a floor, and the row carries its numbers.
+
+    The floor's value comes from this instance's phase-noise envelope, so an instance
+    without one skips (visibly) rather than asserting on a NaN floor.
+    """
+    row, report = _browser_row(tmp_path, monkeypatch, sample_eis, engine="gated")
+    if not np.isfinite(report.headroom.floor_tand):
+        pytest.skip("no characterised phase-noise floor on this instance")
+    assert row["floor_source"] == "sweep"
+    assert row["tand_floor"] == pytest.approx(report.headroom.floor_tand)
+    assert row["tand_floor"] > 0
+
+
+def test_manual_measure_one_legacy_engine_floor_source_none(
+        qapp, tmp_path, monkeypatch, sample_eis):
+    """Legacy reports no floor: ``'none'`` (asked, none exists), distinct from NULL."""
+    row, _ = _manual_row(tmp_path, monkeypatch, sample_eis, engine="legacy")
+    assert row["floor_source"] == "none"
+    assert row["tand_floor"] is None

@@ -55,6 +55,10 @@ from softae.analysis.eis.policy import build_context, reduce_gates
 from softae.analysis.eis.regime_route import regime_settings
 from softae.analysis.eis.report import (
     ARC_OPEN_CEILING,
+    CALIBRATION_APPLIED,
+    CALIBRATION_NONE,
+    CALIBRATION_NOT_CONSULTED,
+    CALIBRATION_STALE,
     HEADROOM_REGIME_A_PLATEAU,
     HEADROOM_REGIME_B,
     HEADROOM_SWEEP,
@@ -514,7 +518,8 @@ def _legacy_report(
     # run no gates, and saying otherwise is what the subclass above exists to avoid.
     # ``n_dropped`` comes off the fit instead.
     return _LegacyReport(engine="legacy", fit=fit, sigma=sigma, quality=quality,
-                         gate_log=(), mask=None, cell=cell)
+                         gate_log=(), mask=None, cell=cell,
+                         **_calibration_identity(CALIBRATION_NOT_CONSULTED))
 
 
 def _two_point_fit(eis_result: Any, model_name: str) -> Any | None:
@@ -689,6 +694,37 @@ def _resolved_calibration(fixture_cfg: Any) -> Any:
     if key not in fixture_mod._CAL_CACHE:
         fixture_mod._CAL_CACHE[key] = resolve_calibration(key[0])
     return fixture_mod._CAL_CACHE[key]
+
+
+def _calibration_identity(state: str, hardware_hash: str = "",
+                          stale_reason: str = "") -> dict[str, str]:
+    """The three :class:`SpectrumReport` fields naming the calibration in force."""
+    return {"calibration_state": state, "calibration_hash": hardware_hash,
+            "calibration_stale_reason": stale_reason}
+
+
+def _calibration_in_force(fixture_cfg: Any, calibration: Any, *,
+                          consulted: bool) -> tuple[Any, dict[str, str]]:
+    """The calibration this analysis uses, and its identity for the report.
+
+    Resolved once and handed to both of its consumers — the envelope and the fixture
+    correction — so the identity recorded is the set they used, not a second lookup
+    that could disagree with it. *consulted* is false when the caller supplied both
+    ``envelope=`` and ``correction=``: nothing reads a calibration then, and resolving
+    one only to record it would name a set that decided nothing.
+
+    A stale set is told from a fresh one by ``stale_reason``, which only
+    ``resolve_calibration`` sets, and only on the copy whose constants it dropped.
+    """
+    if not consulted:
+        return calibration, _calibration_identity(CALIBRATION_NOT_CONSULTED)
+    cal = calibration if calibration is not None else _resolved_calibration(fixture_cfg)
+    if cal is None:
+        return None, _calibration_identity(CALIBRATION_NONE)
+    reason = str(getattr(cal, "stale_reason", "") or "")
+    return cal, _calibration_identity(
+        CALIBRATION_STALE if reason else CALIBRATION_APPLIED,
+        str(getattr(cal, "hardware_hash", "") or ""), reason)
 
 
 def _resolved_envelope(fixture_cfg: Any, *, role: str, calibration: Any = None) -> Any:
@@ -1044,6 +1080,8 @@ def analyze_spectrum(
     from softae.analysis.quality import Verdict, grade_fit, quality_config
 
     gate_cfg = gates if gates is not None else cfg.gates
+    calibration, cal_id = _calibration_in_force(
+        cfg.fixture, calibration, consulted=envelope is None or correction is None)
     env = (envelope if envelope is not None
            else _resolved_envelope(cfg.fixture, role=role, calibration=calibration))
     freq, Z = _physics_complex(eis_result)
@@ -1162,7 +1200,7 @@ def analyze_spectrum(
             quality=pre, gate_log=tuple(log), mask=mask, cell=cell, envelope=env,
             # Which correction was *in force* belongs in the provenance even when the
             # spectrum never reached the fit — the outcome says whether it ran.
-            correction=corr, correction_outcome=corr_outcome,
+            correction=corr, correction_outcome=corr_outcome, **cal_id,
         )
 
     # Corrected and truncated — what steps 10–11 are specified to fit.
@@ -1475,6 +1513,6 @@ def analyze_spectrum(
     return SpectrumReport(
         engine="gated", fit=fit, sigma=sigma, quality=quality,
         gate_log=tuple(log), mask=mask, cell=cell, envelope=env,
-        correction=corr, correction_outcome=corr_outcome,
+        correction=corr, correction_outcome=corr_outcome, **cal_id,
         fitter=fitter_used, headroom=deciding, headroom_source=deciding_source,
     )

@@ -109,6 +109,21 @@ def test_commission_derive_malformed_channels_refused_before_store(spec, reason,
     assert not (project / "db").exists()
 
 
+@pytest.mark.parametrize("spec", ["", "   "])
+@pytest.mark.parametrize("option, extra", [
+    ("--declare-ids", ["--declare-electrode-mode", "two"]),
+    ("--declare-ids", []),
+    ("--channels", []),
+])
+def test_commission_derive_explicit_empty_list_refused_before_store(
+        option, extra, spec, project, capsys):
+    # Truthiness read an explicit "" as "option not given"; the store then opened.
+    code = commission.main(["derive", *extra, option, spec, "--project", str(project)])
+    assert code == commission.EXIT_FAILED
+    _assert_refusal(capsys.readouterr().err, option, spec, "empty")
+    assert not (project / "db").exists()
+
+
 def test_commission_derive_declare_ids_above_32_reach_the_store(project, capsys):
     # Positive control: ids are not channels, so 1931 is not "out of range".
     code = commission.main(["derive", "--declare-electrode-mode", "two",

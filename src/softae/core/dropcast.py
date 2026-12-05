@@ -21,6 +21,7 @@ from typing import Any, Callable
 import structlog
 
 from softae.config import loader
+from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 from softae.core.deposition_steps import (
     DEFAULT_DISP_RATE_UL_MIN,
     DEFAULT_ELUTION_WAIT_S,
@@ -242,19 +243,50 @@ def preflight_dropcast(
     )
 
 
-def parse_int_spec(spec: Any) -> tuple[int, ...]:
-    """Parse '21-24' / '21,22,23' / [21,22] into an int tuple (ranges + commas)."""
+def parse_int_spec(
+    spec: Any, *, min_value: int = 0, max_value: int | None = None
+) -> tuple[int, ...]:
+    """Parse '21-24' / '21,22,23' / [21,22] into an int tuple, in entry order.
+
+    Through the shared :func:`parse_channel_spec`, so a reversed range, a non-number
+    or a value outside ``[min_value, max_value]`` raises :class:`ChannelSpecError`
+    rather than contributing nothing. Entry order is kept (it is cast order). A value
+    given twice (``"0,0,1"``, ``"1-3,3-5"``) is refused too: a repeated well casts the
+    same well twice and a repeated pump dispenses twice per cast, while collapsing it
+    would silently dispense less than written, so neither reading is safe to guess.
+    The defaults admit every non-negative integer (pump indices are zero-based);
+    callers tighten them.
+    """
     if isinstance(spec, (list, tuple)):
-        return tuple(int(x) for x in spec)
-    out: list[int] = []
-    for part in str(spec).split(","):
-        part = part.strip()
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            out.extend(range(int(lo), int(hi) + 1))
-        elif part:
-            out.append(int(part))
-    return tuple(out)
+        spec = ",".join(_whole_number_text(x) for x in spec)
+    text = str(spec)
+    bounds = dict(min_ch=min_value, max_ch=max_value, order="as-written")
+    unique = tuple(parse_channel_spec(text, **bounds))
+    # The shared parser de-duplicates, so expand each entry on its own to see repeats.
+    written = [value for token in text.split(",") if token.strip()
+               for value in parse_channel_spec(token, **bounds)]
+    if len(written) != len(unique):
+        repeated = sorted({v for v in written if written.count(v) > 1})
+        raise ChannelSpecError(
+            f"repeated {', '.join(map(str, repeated))}: each value may appear once")
+    return unique
+
+
+def _whole_number_text(value: Any) -> str:
+    """A list entry as spec text; ``int()`` would truncate 1.5 and read True as 1."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool) or int(value) != value:
+        raise ChannelSpecError(f"non-integer entry {value!r}")
+    return str(int(value))
+
+
+def _parse_field(field_name: str, spec: Any, **bounds: Any) -> tuple[int, ...]:
+    """:func:`parse_int_spec`, with the refusal naming the parameter it came from."""
+    try:
+        return parse_int_spec(spec, **bounds)
+    except ChannelSpecError as exc:
+        raise ChannelSpecError(f"{field_name} {spec!r}: {exc}") from exc
 
 
 def build_dropcast_from_params(
@@ -276,8 +308,10 @@ def build_dropcast_from_params(
     so a parameter panel can drive it.  A single ``vol`` is applied to every
     pump (matching the CLI's ``--vol``).
     """
-    channels = parse_int_spec(wells)
-    ids = parse_int_spec(pumps)
+    # Wells are 1-based channels on the named board; pump indices are zero-based.
+    n_electrodes = len(electrode_positions(resolve_pcb(pcb_name)[1])[0])
+    channels = _parse_field("wells", wells, min_value=1, max_value=n_electrodes)
+    ids = _parse_field("pumps", pumps)
     formulation = DropcastFormulation(
         ids=ids,
         vols=tuple(float(vol) for _ in ids),

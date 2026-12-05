@@ -3424,6 +3424,8 @@ FIT_PROV_COLUMNS = ("calibration_hash", "calibration_stale_reason", "tand_floor"
                     "regime_aware")
 BOUND_PROV_COLUMNS = ("floor_source", "floor_z_lookup_ohm", "ceiling_basis",
                       "ceiling_f_hz", "ceiling_eps_deg", "ceiling_reason")
+CAL_IDENTITY_COLUMNS = ("calibration_state", "calibration_hash",
+                        "calibration_stale_reason")
 
 
 def _headroom(**fields):
@@ -3447,7 +3449,8 @@ def _prov(regime_aware=True, phase_headroom=4.2, **attrs):
     """A report-shaped `provenance=` with a full carrier (fresh calibration)."""
     from types import SimpleNamespace
 
-    base = dict(calibration_hash="abc123", calibration_stale_reason="",
+    base = dict(calibration_state="applied", calibration_hash="abc123",
+                calibration_stale_reason="",
                 headroom=_headroom(floor_row_ids=(11, 12)), headroom_source="sweep")
     return SimpleNamespace(
         sigma=SimpleNamespace(regime_aware=regime_aware, phase_headroom=phase_headroom),
@@ -3490,17 +3493,19 @@ class TestFitProvenanceColumns:
         self, store_with_run
     ) -> None:
         report = _carrier(_report(mode="value", value=1e-4),
-                          calibration_hash="abc123",
+                          calibration_state="stale", calibration_hash="abc123",
                           calibration_stale_reason="hardware_hash moved: pid_kd")
         row = self._row(store_with_run, report=report)
-        assert (row["calibration_hash"], row["calibration_stale_reason"]) == (
-            "abc123", "hardware_hash moved: pid_kd")
+        assert (row["calibration_state"], row["calibration_hash"],
+                row["calibration_stale_reason"]) == (
+            "stale", "abc123", "hardware_hash moved: pid_kd")
 
     def test_record_fit_applied_calibration_keeps_empty_reason_and_floor_row_ids(
         self, store_with_run
     ) -> None:
         report = _carrier(_report(mode="value", value=1e-4),
-                          calibration_hash="abc123", calibration_stale_reason="",
+                          calibration_state="applied", calibration_hash="abc123",
+                          calibration_stale_reason="",
                           headroom=_headroom(floor_row_ids=(11, 12)))
         row = self._row(store_with_run, report=report)
         # "" is *resolved and fresh*; NULL would say nobody looked.
@@ -3566,7 +3571,7 @@ class TestFitProvenanceColumns:
         prov = self._row(store_with_run, provenance=source)
 
         skip = (set(_ROW_IDENTITY) | set(FIT_PROV_COLUMNS) | set(BOUND_PROV_COLUMNS)
-                | {"phase_headroom"})
+                | {"phase_headroom", "calibration_state"})
         assert {k: v for k, v in prov.items() if k not in skip} == {
             k: v for k, v in plain.items() if k not in skip}
         assert {c: prov[c] for c in FIT_PROV_COLUMNS} == {
@@ -3579,6 +3584,7 @@ class TestFitProvenanceColumns:
             "ceiling_basis": "unavailable", "ceiling_f_hz": None,
             "ceiling_eps_deg": None, "ceiling_reason": "why"}
         assert (plain["phase_headroom"], prov["phase_headroom"]) == (None, 4.2)
+        assert (plain["calibration_state"], prov["calibration_state"]) == (None, "applied")
 
     def test_record_fit_no_report_no_provenance_bound_columns_null(
         self, store_with_run
@@ -3659,12 +3665,79 @@ class TestFitProvenanceColumns:
     ) -> None:
         report = _carrier(_report(mode="value", value=1e-4, regime_aware=False,
                                   phase_headroom=9.0),
-                          calibration_hash="from_report")
+                          calibration_state="applied", calibration_hash="from_report")
         row = self._row(store_with_run, report=report, provenance=_prov())
         assert (row["calibration_hash"], row["regime_aware"],
                 row["phase_headroom"]) == ("from_report", 0, 9.0)
         # Not merged field by field: what the report lacks stays NULL.
         assert row["floor_row_ids"] is None
+
+    def test_record_fit_report_without_calibration_state_calibration_columns_null(
+        self, store_with_run
+    ) -> None:
+        """A hand-built report's ``""`` hash and reason are not a fresh calibration: with
+        no state named, all three columns are NULL, *not recorded*."""
+        report = _report(mode="value", value=1e-4)
+        assert (report.calibration_hash, report.calibration_stale_reason) == ("", "")
+        row = self._row(store_with_run, report=report)
+        assert {c: row[c] for c in CAL_IDENTITY_COLUMNS} == dict.fromkeys(
+            CAL_IDENTITY_COLUMNS)
+
+    @pytest.mark.parametrize("state", ["none", "not_consulted"])
+    def test_record_fit_no_set_states_store_state_and_empty_pair(
+        self, store_with_run, state
+    ) -> None:
+        row = self._row(store_with_run, provenance=_prov(
+            calibration_state=state, calibration_hash="", calibration_stale_reason=""))
+        assert (row["calibration_state"], row["calibration_hash"],
+                row["calibration_stale_reason"]) == (state, "", "")
+
+    def test_record_fit_unknown_calibration_state_stores_null(self, store_with_run) -> None:
+        row = self._row(store_with_run, provenance=_prov(calibration_state="fresh"))
+        assert {c: row[c] for c in CAL_IDENTITY_COLUMNS} == dict.fromkeys(
+            CAL_IDENTITY_COLUMNS)
+
+    def test_migration_old_db_gains_calibration_state_row_null_declarations_match(
+        self, tmp_path: Path, store: DataStore
+    ) -> None:
+        from softae.core.data_store import _DDL, SCHEMA_EPOCHS
+
+        assert "\n    calibration_state " in _DDL
+        project = tmp_path / "legacy_cal_state"
+        _build_legacy_fit_results_db(project)
+        for _ in range(2):                              # the second open is a no-op
+            with DataStore(project) as migrated:
+                upgraded = _declarations(migrated, "fit_results")
+                null = migrated._conn.execute(
+                    "SELECT calibration_state IS NULL FROM fit_results "
+                    "WHERE run_id = 'old_run'").fetchone()[0]
+            assert upgraded["calibration_state"] == ("TEXT", 0, None) and null == 1
+        assert _declarations(store, "fit_results")["calibration_state"] == (
+            "TEXT", 0, None)
+        assert not any("calibration_state" in note for _, _, note in SCHEMA_EPOCHS)
+
+    @pytest.mark.parametrize("route", ["report", "provenance"])
+    def test_record_fit_regime_b_source_phase_headroom_null(
+        self, store_with_run, route
+    ) -> None:
+        """Operator ruling 2026-12-04: a taken B route stores no floor, so it stores no
+        headroom either — whichever argument carried the report."""
+        source = _carrier(_report(mode="value", value=1e-4, phase_headroom=9.0),
+                          headroom_source="regime_b") if route == "report" else _prov(
+            headroom=None, headroom_source="regime_b")
+        row = self._row(store_with_run, **{route: source})
+        assert (row["floor_source"], row["phase_headroom"]) == ("regime_b", None)
+
+    @pytest.mark.parametrize("route", ["report", "provenance"])
+    def test_record_fit_sweep_source_phase_headroom_kept(
+        self, store_with_run, route
+    ) -> None:
+        """The control for the B test above: the same carrier, sweep-sourced, keeps it."""
+        source = _carrier(_report(mode="value", value=1e-4, phase_headroom=9.0),
+                          headroom=_headroom(), headroom_source="sweep") \
+            if route == "report" else _prov(phase_headroom=9.0)
+        row = self._row(store_with_run, **{route: source})
+        assert (row["floor_source"], row["phase_headroom"]) == ("sweep", 9.0)
 
 
 # ---------------------------------------------------------------------------

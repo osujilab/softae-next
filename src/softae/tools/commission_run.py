@@ -33,6 +33,7 @@ from softae.tools.commission_common import (
     EXIT_OK,
     _open_store,
     _parse_or_refuse,
+    _project_given_but_empty,
     _r19_warning,
     _read_spectrum,
 )
@@ -136,6 +137,10 @@ def _warn_acquired_shorts(store: Any, run_id: str) -> None:
 
 def _parse_run_inputs(args) -> tuple[list[int], str, Any] | None:
     """``(channels, preset, sweep)`` for ``run``, or ``None`` once a refusal is printed."""
+    # ``_open_store``'s own refusal, taken here: ``run`` opens its store only inside the
+    # rig claim, after the bench questions — too late to refuse an argument.
+    if _project_given_but_empty(args):
+        return None
     channels = _parse_or_refuse("--channels", args.channels)
     if channels is None:
         return None

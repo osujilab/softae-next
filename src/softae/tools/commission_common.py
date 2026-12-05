@@ -50,6 +50,31 @@ def _parse_or_refuse(option: str, text: str, *, ids: bool = False) -> list[int] 
         return None
 
 
+def _given_but_empty(option: str, text: str | None, absent_means: str, *,
+                     name: str = "at least one") -> bool:
+    """True, after one stderr line, if *option* was typed with nothing in it.
+
+    Given-but-empty is not absent: ``--declare-ids ""`` read as "no scope" declared every
+    unknown-mode row, the opposite of what typing a scope means. So the test is
+    ``is not None``, and an empty value is refused rather than defaulted.
+    """
+    if text is None or text.strip():
+        return False
+    print(f"{option} {text!r}: given but empty; name {name}, or leave {option} "
+          f"out ({absent_means}).", file=sys.stderr)
+    return True
+
+
+def _project_given_but_empty(args) -> bool:
+    """:func:`_given_but_empty` for ``--project``: the one rule :func:`_open_store`
+    applies, callable before it by a subcommand that opens its store late (``run``)."""
+    if args.project is None:
+        return False
+    return _given_but_empty("--project", args.project,
+                            f"the store is then {_default_project(args)}",
+                            name="a project directory")
+
+
 def _open_store(args):
     """The project store, defaulting to the one the GUI and campaigns already use.
 
@@ -59,21 +84,36 @@ def _open_store(args):
     path. Defaulting to ``[data] project_dir`` also makes ``derive`` work across
     sessions without anyone remembering which directory the last one used — which is
     the whole point of acquiring artifacts weeks apart.
+
+    Only an *absent* ``--project`` defaults. Given but empty (``--project "$P"`` with
+    ``P`` unset) is refused with ``SystemExit(EXIT_FAILED)`` before anything is opened:
+    defaulting it would put the writes of someone who named a store into production,
+    and a whitespace value would be a store in the current directory. Raised rather
+    than returned so no caller needs its own check. A given value is used stripped:
+    ``" /x"`` would otherwise be a directory literally named so, relative to here.
     """
     from softae.config import loader
     from softae.core.data_store import DataStore
 
-    project = args.project
-    if not project:
-        project = loader.data_project_dir()
-        # A --mock run writes synthetic spectra tagged exactly like real ones. Landing
-        # those in the production store would let a later `derive` build a calibration
-        # from simulated data with nothing in the record to say so — which happened
-        # once during development and had to be deleted by hand. Dry runs get their
-        # own store unless a project is named explicitly.
-        if getattr(args, "mock", False):
-            project = str(Path(project).expanduser() / "mock")
+    if _project_given_but_empty(args):
+        raise SystemExit(EXIT_FAILED)
+    project = _default_project(args) if args.project is None else args.project.strip()
     return DataStore(project, db_filename=loader.data_db_filename()), project
+
+
+def _default_project(args) -> str:
+    """``[data] project_dir``, or its ``mock`` subdirectory for a ``--mock`` run."""
+    from softae.config import loader
+
+    project = loader.data_project_dir()
+    # A --mock run writes synthetic spectra tagged exactly like real ones. Landing
+    # those in the production store would let a later `derive` build a calibration
+    # from simulated data with nothing in the record to say so — which happened
+    # once during development and had to be deleted by hand. Dry runs get their
+    # own store unless a project is named explicitly.
+    if getattr(args, "mock", False):
+        project = str(Path(project).expanduser() / "mock")
+    return project
 
 
 def _r19_warning(re_connection: str) -> str:

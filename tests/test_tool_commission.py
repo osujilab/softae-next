@@ -771,6 +771,30 @@ class TestDeclareIdsArgumentSurface:
     def test_derive_without_the_flag_is_unchanged(self):
         assert build_parser().parse_args(["derive"]).declare_ids is None
 
+    @pytest.mark.parametrize("spec", ["", "   "])
+    def test_derive_declare_ids_explicit_empty_refused_no_row_declared(
+            self, spec, commissioning_store, monkeypatch, capsys):
+        # An empty scope read as "no scope" widened the declaration to EVERY
+        # unknown-mode row: the opposite of what someone who typed a scope meant.
+        import softae.tools.commission as commission
+
+        monkeypatch.setattr(commission, "save_calibration",
+                            lambda cal: Path("captured.toml"))
+        store, _ids = commissioning_store
+        before = store.modes()
+        assert set(before.values()) == {"unknown"}       # control: three to widen into
+
+        code = commission.main(
+            ["derive", "--fixture", "mux16", "--project", str(store.project),
+             "--declare-electrode-mode", "two", "--declare-ids", spec])
+
+        assert code == commission.EXIT_FAILED
+        assert store.modes() == before, "an empty scope declared rows"
+        err = capsys.readouterr().err
+        assert [ln for ln in err.splitlines() if "--declare-ids" in ln] == [
+            ln for ln in err.splitlines() if ln.strip()]
+        assert "empty" in err
+
 
 class TestYesCannotInventTheElectrodeMode:
     """``--yes`` skips a *prompt*; it cannot answer a question never asked.

@@ -302,6 +302,7 @@ class _ManualEisWorker(QObject):
 
         fit_result: FitResult | None = None
         fit_error: str | None = None
+        report = None
         if self._auto_fit:
             from softae.analysis.eis.engine import analyze_spectrum
 
@@ -310,8 +311,8 @@ class _ManualEisWorker(QObject):
                 # No ``cell``: the σ-mode radio and its geometry spins live on the
                 # GUI thread, and ``_conductivity_from_fit`` reads them there. What
                 # this buys is that the R it divides is standard-suite-derived.
-                fit_result = analyze_spectrum(
-                    eis_result, model_name=self._fit_model).fit
+                report = analyze_spectrum(eis_result, model_name=self._fit_model)
+                fit_result = report.fit
             except Exception as exc:  # keep measurement usable even if fit fails
                 fit_error = str(exc)
 
@@ -349,7 +350,10 @@ class _ManualEisWorker(QObject):
             eis_result.save(save_path)
             measurement_id = self._data_store.record_measurement(run_id, eis_result)
             if fit_result is not None:
-                self._data_store.record_fit(measurement_id, fit_result)
+                # ``provenance=``, as the router passes it: the floor and calibration
+                # the fit was read against, without moving the gate columns (P.18).
+                self._data_store.record_fit(measurement_id, fit_result,
+                                            provenance=report)
             if any(v is not None for v in env.values()):
                 self._data_store.record_conditions(
                     measurement_id, "measurement", **env

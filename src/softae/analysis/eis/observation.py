@@ -112,6 +112,7 @@ import structlog
 
 from softae.analysis.eis.regime import A, B, C, U
 from softae.analysis.eis.report import (
+    CALIBRATION_STATES,
     HEADROOM_REGIME_A_PLATEAU,
     HEADROOM_REGIME_B,
     HEADROOM_SWEEP,
@@ -184,16 +185,20 @@ BOUND_PROVENANCE_FIELDS = ("floor_source", "floor_z_lookup_ohm", "tand_floor",
                            "phase_noise_at_ohm", "floor_row_ids",
                            "floor_class_provisional", "ceiling_basis", "ceiling_f_hz",
                            "ceiling_eps_deg", "ceiling_reason")
-#: ``floor_source`` of a report that was read and carried no deciding decision (legacy
-#: engine, reject path). Distinct from ``None``/NULL, which means *not recorded*.
+#: ``floor_source`` of a report that was read and no floor decided it: no deciding
+#: decision (legacy engine, reject path), or one holding no floor number (the gated
+#: engine with no cell, ``mode='unavailable'``). Distinct from ``None``/NULL, which
+#: means *not recorded*.
 FLOOR_SOURCE_NONE = "none"
 #: ``floor_source`` of a report carrying a decision whose source it does not name
 #: (``headroom_source`` absent, ``""`` or an unknown token — a hand-built or
 #: ``provenance=`` object). Never presumed to be the sweep's: nothing guarantees it.
 FLOOR_SOURCE_UNLABELLED = "unlabelled"
 #: Every value :func:`bound_provenance` gives ``floor_source``, listed once. The first two
-#: name the decision whose floor the other floor fields carry; ``regime_b`` and ``none``
-#: carry no floor (a taken B route's label read none; no decision was made);
+#: name the decision whose floor the other floor fields carry — at least its lookup
+#: ``|Z|``, the floor itself NULL when none applied there (past the ladder);
+#: ``regime_b`` and ``none`` carry no floor (a taken B route's label read none; no
+#: decision was made, or the one carried holds no floor number);
 #: ``unlabelled`` carries a floor of unknown origin. ``None`` (NULL) is *not recorded*
 #: — no report, or one that could not be read — and ``""`` is never written.
 FLOOR_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU, HEADROOM_REGIME_B,
@@ -202,14 +207,20 @@ _DECISION_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU)
 _FLOOR_FIELDS = BOUND_PROVENANCE_FIELDS[:6]
 _FLOOR_KEYS = BOUND_PROVENANCE_FIELDS[1:6]
 _CEILING_FIELDS = BOUND_PROVENANCE_FIELDS[6:]
+#: What :func:`calibration_identity` reads off a report: the calibration in force, as
+#: ``fit_results`` columns of the same names. ``calibration_state`` takes only
+#: :data:`~softae.analysis.eis.report.CALIBRATION_STATES` and discriminates the other two.
+CALIBRATION_IDENTITY_FIELDS = ("calibration_state", "calibration_hash",
+                               "calibration_stale_reason")
 
 __all__ = ["VALUE", "LOWER_BOUND", "UPPER_BOUND", "KINDS", "CLASSIFIED_REGIMES",
            "U_SHAPE_REASONS", "U_BAD_DATA_REASONS", "VALUE_WITHHELD_REGIMES",
            "VALUE_ADMITTED_BASES", "WITHHELD_REGIME", "WITHHELD_BASIS", "WITHHELD_GATES",
            "WITHHELD_REASONS", "UNROUTED_OBSERVATION_FIELDS", "UNROUTED_REPORT_FIELDS",
            "BOUND_PROVENANCE_FIELDS", "FLOOR_SOURCE_NONE", "FLOOR_SOURCE_UNLABELLED",
-           "FLOOR_SOURCES", "SigmaObservation",
-           "bound_provenance", "is_classified", "sigma_observation", "unmeasured"]
+           "FLOOR_SOURCES", "CALIBRATION_IDENTITY_FIELDS", "SigmaObservation",
+           "bound_provenance", "calibration_identity", "is_classified",
+           "sigma_observation", "unmeasured"]
 
 
 @dataclass(frozen=True)
@@ -360,18 +371,29 @@ def _floor_fields(report: Any) -> dict[str, Any]:
 
     ``floor_source`` is always one of :data:`FLOOR_SOURCES` — never ``None`` once a
     report is read, since it is what tells a recorded row from an unrecorded one.
+
+    A decision holding **no floor number** — no lookup impedance, no floor, no anchor,
+    no row ids (``decide_report_mode`` with no cell: ``mode='unavailable'``) — is
+    :data:`FLOOR_SOURCE_NONE` whatever source it rides under: naming a source beside
+    empty floor columns would spell "looked up, none applied" for "never looked up".
+    The past-ladder exit keeps its source: its lookup impedance is a floor number.
     """
     h = getattr(report, "headroom", None)
     source = getattr(report, "headroom_source", None)
     if h is None:
         no_floor = HEADROOM_REGIME_B if source == HEADROOM_REGIME_B else FLOOR_SOURCE_NONE
         return {"floor_source": no_floor, **dict.fromkeys(_FLOOR_KEYS)}
-    return {
-        "floor_source": source if source in _DECISION_SOURCES else FLOOR_SOURCE_UNLABELLED,
+    numbers = {
         "floor_z_lookup_ohm": _finite(getattr(h, "z_lookup_ohm", None)),
         "tand_floor": _finite(getattr(h, "floor_tand", None)),
         "phase_noise_at_ohm": _finite(getattr(h, "floor_z_anchor_ohm", None)),
         "floor_row_ids": _row_ids(getattr(h, "floor_row_ids", None)),
+    }
+    if all(v is None for v in numbers.values()):
+        return {"floor_source": FLOOR_SOURCE_NONE, **dict.fromkeys(_FLOOR_KEYS)}
+    return {
+        "floor_source": source if source in _DECISION_SOURCES else FLOOR_SOURCE_UNLABELLED,
+        **numbers,
         "floor_class_provisional": _flag(getattr(h, "floor_class_provisional", None)),
     }
 
@@ -432,6 +454,29 @@ def bound_provenance(report: Any) -> dict[str, Any] | None:
         return None
     return {**(floor or dict.fromkeys(_FLOOR_FIELDS)),
             **(ceiling or dict.fromkeys(_CEILING_FIELDS))}
+
+
+def calibration_identity(report: Any) -> dict[str, Any]:
+    """The calibration a report was analysed under, keyed by
+    :data:`CALIBRATION_IDENTITY_FIELDS`. Never raises.
+
+    All ``None`` — *not recorded* — unless ``calibration_state`` is one of
+    :data:`~softae.analysis.eis.report.CALIBRATION_STATES`. The state is what gives the
+    hash and the reason their meaning, so without it they are not stored either: a
+    hand-built report's ``""`` pair would otherwise read as a fresh calibration applied.
+    """
+    read = _read_part(_calibration_fields, report, CALIBRATION_IDENTITY_FIELDS)
+    return read if read is not None else dict.fromkeys(CALIBRATION_IDENTITY_FIELDS)
+
+
+def _calibration_fields(report: Any) -> dict[str, Any]:
+    state = getattr(report, "calibration_state", None)
+    if state not in CALIBRATION_STATES:
+        return dict.fromkeys(CALIBRATION_IDENTITY_FIELDS)
+    return {"calibration_state": state,
+            "calibration_hash": _text(getattr(report, "calibration_hash", None)),
+            "calibration_stale_reason": _text(
+                getattr(report, "calibration_stale_reason", None))}
 
 
 def _unrouted_record(s: Any, ok: bool, regime: str, reason: str,

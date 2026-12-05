@@ -311,6 +311,16 @@ button opening the Catalog Manager ([§11](#11-deposition-twin-and-catalogs)).
 connected instruments. Maturity is warn-and-proceed: a campaign running a method below its
 expected maturity emits `method_below_maturity` and continues.
 
+The `dropcast_sweep` recipe's **`wells`** and **`pumps`** fields take the list grammar of
+[§5](#channel-and-id-lists). Wells run from 1 to the number of electrodes on the chosen PCB layout;
+pump ids start at 0. A reversed range, a non-number, an out-of-range value or an empty field is
+refused when the workflow is built, with a message naming the field; before 2026-12-04 these were
+dropped silently or crashed. Wells are cast in the order you write them. A well or pump index
+written twice, including through overlapping ranges such as `1-3,3-5`, is **refused**, with a
+message naming the field, the text and the repeated value; a non-whole number or a true/false
+value in a list is refused too. It is not collapsed because, in the previously committed code, a
+repeated pump index sent that pump two dispense commands per cast with nothing flagging it.
+
 ---
 
 ## 5. Command-line tools
@@ -390,8 +400,21 @@ The order you wrote is kept by `softae-commission` (`run`, `derive`, `invalidate
 `regime_b_replay`; `run` measures channels in that order. `softae-equilibration` and
 `softae-eis-validate` use the same grammar but sort the channels.
 
-**One exception.** `softae-commission derive --declare-ids ""` (empty) is treated as if the
-option were left out, so it declares **every** unknown-mode row. Do not pass it empty.
+**An empty value is refused, not defaulted.** An option typed with nothing in it, such as
+`--declare-ids ""` or `--project "$P"` when `P` is unset, is refused in one line before any store
+opens, and the tool exits 1. On `softae-commission run` the refusal comes first of all, before the
+plan is printed, the rig check or any prompt. A `--project` value with stray spaces around a real
+path is used with the spaces removed. Leaving the option out still gives its default. This covers
+`--channels` and `--declare-ids` on `softae-commission derive`, and `--project` on every
+`softae-commission` subcommand and on `softae-board`. Before 2026-12-04 these were read as left
+out: an empty `--declare-ids` declared **every** unknown-mode row, an empty `--channels` ran
+`derive` with no channel set, an empty `--project` wrote to the production store, and a `--project`
+of only spaces created a new store in the current folder.
+
+The other tools that take `--project` (`softae-thickness`, `softae-env`, `softae-equilibration`,
+`softae-eis-validate`, `softae-campaign`, `c_cell`, `regime_b_replay`, and the measurability
+sweep's `--project-dir`) do **not** refuse an empty value yet. Leave the option out rather than
+pass it empty.
 
 ---
 
@@ -707,7 +730,7 @@ auto_save_eis = true
 | `experiments` | Run lifecycle — name, start/end, status, config hash, notes |
 | `measurements` | Per-channel raw-data paths, `modality`, `payload_path`/`payload_format`, `sample_uuid` |
 | `conditions` | Environmental snapshots (formulation, processing, measurement, anneal) |
-| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg`; the stated σ claim (`sigma_kind` and its siblings); which phase floor decided the label (`floor_source`: `sweep`, `regime_a_plateau`, `regime_b`, `none`, `unlabelled`; NULL = not recorded) and, for a bound, its ceiling ([§14](#which-floor-decided-the-label)) |
+| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg`; the stated σ claim (`sigma_kind` and its siblings); which phase floor decided the label (`floor_source`: `sweep`, `regime_a_plateau`, `regime_b`, `none`, `unlabelled`; NULL = not recorded) and, for a bound, its ceiling ([§14](#which-floor-decided-the-label)); which fixture calibration the analysis used (`calibration_state`, below) |
 | `formulations` | Dispense volumes, deposit area + thickness provenance, `sample_uuid` |
 | `electrode_occupancy` | Spent wells per `(board_id, electrode)`, `sample_uuid` |
 | `arrhenius_results` | Per-series E_a and σ₀ |
@@ -720,6 +743,26 @@ auto_save_eis = true
 | `thickness_plans`, `measured_thickness` | Thickness plans and profilometer readings |
 | `schema_version` | Append-only epoch ledger — schema shape and changes of meaning |
 | `doe_parameters` | One row per campaign well and iteration: its parameters, the admitted objective, and `observation_json`, what the engine stated ([§14](#regime-aware-sigma-and-bounds)) |
+
+**Which calibration a fit row was read under.** The fixture calibration ([§13](#13-softae-commission))
+sets the instrument envelope and the lead correction an analysis uses. `fit_results.calibration_state`
+records what the analysis did with it, and says how to read the two columns beside it,
+`calibration_hash` and `calibration_stale_reason`:
+
+| `calibration_state` | Meaning | `calibration_hash` | `calibration_stale_reason` |
+|---|---|---|---|
+| `applied` | A current calibration was on file and the analysis used it | Its hardware hash | Empty |
+| `stale` | One is on file, but the hardware has changed since it was derived, so its constants were dropped, not used | The dropped set's hash | Why it is stale |
+| `none` | One was looked for and none is on file | Empty | Empty |
+| `not_consulted` | None was looked for: the legacy engine, or a caller that supplied the envelope and the correction itself | Empty | Empty |
+| NULL | Not recorded: no analysis report reached the store, or the row was written before 2026-12-04 | NULL | NULL |
+
+`applied` means the calibration fed the result (the phase floor and/or the lead correction); it
+does not by itself mean the lead correction ran on that channel.
+
+NULL never means "no calibration"; that is `none`. The column is added to an existing store the
+first time the new code opens it, and old rows are not backfilled. Which save paths carry it is in
+[§14](#which-floor-decided-the-label).
 
 **Payloads.** Alongside the transitional `runs/<run_id>/data/eis/<stem>.txt`, every routed
 measurement writes `runs/<run_id>/data/<modality>/<stem>.nc` — a self-describing xarray Dataset
@@ -1178,13 +1221,15 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 | `status` | `--fixture`, `--project` |
 | `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--re-connection {…}` (default: the jumper answer), `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
 | `import` | role positional, `--file` (req), `--electrode-mode` (req), `--channel`, `--nominal`, `--re-connection {unverified,tied_to_ce,bridged_by_sample,open_by_geometry,connected}`, `--fixture`, `--project` |
-| `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
+| `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--declare-ids`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
 | `history` | `--fixture`, `--project` |
 | `invalidate` | `--ids "4583,3487-3488"` (req), `--reason TEXT` or `--undo` (one required), `--project` |
 | `declare-re-connection` | `--ids "4600-4631"` (req), `--re-connection {tied_to_ce,…}` (req; not `unverified`), `--reason TEXT` (req), `--project` |
 
 `--channels`, `--ids` and `--declare-ids` take the list grammar in
-[§5](#channel-and-id-lists); a bad list is refused before anything is measured or written.
+[§5](#channel-and-id-lists); a bad list is refused before anything is measured or written. An
+empty `--declare-ids`, `--channels` or `--project` is refused too (same section); leave the option
+out to get its default.
 
 `invalidate` marks commissioning rows that were recorded with the part not in circuit (a "short"
 that is really an open), so `derive` skips them and prints their ids; `status` lists them per role
@@ -1351,7 +1396,8 @@ It runs as `python -m softae.tools.board_baseline` until the package is reinstal
 | `adopt` | `--board`, `--run`, `--reason` (all req), `--fixture` | Records an existing finished open-blank run as this board's baseline |
 | `retire` | `--board` (req), `--reason` | Takes a plate out of service; its baselines are kept |
 
-Every subcommand also takes `--project` and prints `store: <project dir>` first. Labels are free
+Every subcommand also takes `--project` (an empty value is refused, [§5](#channel-and-id-lists))
+and prints `store: <project dir>` first. Labels are free
 text, the label written on the plate, stored as typed and unique ignoring case (`B7` and `b7` are
 one board). `run` and `adopt` refuse an unregistered or retired board.
 
@@ -1635,7 +1681,8 @@ replayed (for example with `regime_b_replay`, below).
 
 #### Which floor decided the label
 
-*Added 2026-12-03; uncommitted as of 2026-12-03.* Whether a σ is a value or a bound depends on the
+*Added 2026-12-03, landed in `2a56b53`. The calibration identity, the GUI save paths and the
+regime-B headroom rule were added 2026-12-04 and are uncommitted.* Whether a σ is a value or a bound depends on the
 **phase floor**: the smallest loss angle the instrument can resolve at the film's impedance, read
 from the reference resistors ([above](#reading-a-sigma-upper-bound)). Each fit row now records
 which floor decided its label and, for a bound, the ceiling it states or why it states none.
@@ -1657,23 +1704,44 @@ recorded.
 | `sweep` | The label was judged against the floor over all surviving points |
 | `regime_a_plateau` | A taken regime-A route decided it, using points at and above its foot |
 | `regime_b` | The regime-B route decided it; no phase floor is used there, so the floor fields are empty |
-| `none` | A report was read and carried no floor decision (legacy engine, or a rejected spectrum) |
+| `none` | A report was read and carried no floor decision or no floor numbers (legacy engine, a rejected spectrum, or a Manual-tab fit, which has no cell geometry); every floor field is stored empty, the provisional flag included |
 | `unlabelled` | A decision was carried without saying which floor it came from; never presumed to be the sweep's |
 | NULL / key absent | Not recorded: no report, or a row written before this change |
 
 **An empty value means "not recorded", never "no floor".** A NULL `floor_source` means the row was
-written before this change or without a report (rows saved from the Analysis or Manual tab carry
-none); old rows are not backfilled. With `floor_source` set, an empty `tand_floor` beside a
-`floor_z_lookup_ohm` means the floor was looked up at that |Z| and none applied (past the resistor
-ladder). In `floor_row_ids`, `[]` is the legacy single anchor and NULL is "no floor looked up". The
-columns are added to an existing store automatically the first time the new code opens it.
-`calibration_hash` and `calibration_stale_reason` exist too, and are still always empty: the fit
-row does not yet record which calibration was applied.
+written before this change or without a report; old rows are not backfilled. With `floor_source`
+set, an empty `tand_floor` beside a `floor_z_lookup_ohm` means the floor was looked up at that |Z|
+and none applied (past the resistor ladder). In `floor_row_ids`, `[]` is the legacy single anchor
+and NULL is "no floor looked up". The columns are added to an existing store automatically the
+first time the new code opens it.
 
-A campaign writes no fit rows, so its copy goes into `doe_parameters.observation_json` under one key,
-`"bound_provenance"`, holding the same ten fields. A row **without** the key predates the change;
-`null` means the observation carried no report (for example, replicates averaged into one mean);
-a record whose `floor_source` is `"none"` means a report was read and carried no floor decision.
+**Regime-B rows store no headroom.** When the regime-B route decided the label
+(`floor_source = regime_b`), no phase floor was used, so `phase_headroom` is stored empty rather
+than beside floor columns it was never divided by. Regime B is unarmed, so no row is affected today.
+
+**The calibration it was read under.** Each row that records the floor also records the fixture
+calibration in force: `calibration_state`, `calibration_hash` and `calibration_stale_reason`
+([§10](#10-datastore)).
+
+**Which save paths record it.**
+
+| Where the fit is saved | Floor, ceiling and calibration | Engine name, gate verdict, gate log |
+|---|---|---|
+| A workflow step that declares `circuit_model` (router auto-fit: equilibration rounds, the temperature sweep) | Yes | No |
+| Manual tab, auto-fit on | Yes (`floor_source = none`, no cell geometry) | No |
+| Analysis tab, EIS browser, after a fit in this session | Yes | No |
+| Analysis tab, EIS browser, an entry loaded from history and not re-fitted | No (NULL, not recorded) | No |
+| `softae-eis-validate` | Yes | Yes |
+
+**Campaigns write no fit rows.** A campaign's measure step requests no fit, so it writes no
+per-spectrum `fit_results` row: rungs 3a, 3b and 3c hold 292 measurements and no fit row (store
+checked 2026-12-04). Per well it writes one `doe_parameters` row with the objective and
+`observation_json`, and the floor record goes there, under one key, `"bound_provenance"`, holding
+the same ten fields. A row **without** the key predates the change; `null` means the observation
+carried no report (for example, replicates averaged into one mean); a record whose `floor_source` is
+`"none"` means a report was read and carried no floor decision. No campaign has run since this
+record was added (all 863 stored `doe_parameters` rows have an empty `observation_json`), so this
+path is tested but not yet exercised on a live run.
 
 **The flag.**
 

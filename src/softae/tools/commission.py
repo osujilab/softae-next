@@ -70,6 +70,7 @@ from softae.tools.commission_common import (
     EXIT_DECLINED,  # noqa: F401  -- re-export
     EXIT_FAILED,
     EXIT_OK,
+    _given_but_empty,
     _open_store,
     _parse_channels,  # noqa: F401  -- re-export; tests import it from the hub
     _parse_or_refuse,
@@ -172,8 +173,14 @@ def _print_status_invalid(args) -> None:
 # ── derive ───────────────────────────────────────────────────────────────────
 
 def _cmd_derive(args) -> int:
+    # Both checked before the store opens, so nothing has been written by a refusal.
+    if (_given_but_empty("--declare-ids", args.declare_ids,
+                         "the declaration then covers every unknown-mode row")
+            or _given_but_empty("--channels", args.channels,
+                                "no channel is then recorded as assumed")):
+        return EXIT_FAILED
     declare_ids: list[int] | None = None
-    if args.declare_ids:
+    if args.declare_ids is not None:
         # Refused rather than ignored: a scope silently dropped because the mode flag
         # was forgotten would declare EVERY unknown row of every role — the opposite
         # of what was typed, and invisible until the next derive.
@@ -188,7 +195,7 @@ def _cmd_derive(args) -> int:
     # Parsed before the store opens, so a typo is refused before
     # --declare-electrode-mode below has written anything.
     all_channels: list[int] | None = None
-    if args.channels:
+    if args.channels is not None:
         all_channels = _parse_or_refuse("--channels", args.channels)
         if all_channels is None:
             return EXIT_FAILED

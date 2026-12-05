@@ -112,6 +112,26 @@ HEADROOM_REGIME_A_PLATEAU = "regime_a_plateau"
 #: (``regime_b.regime_b_route``), which consults no phase floor, so no
 #: :class:`HeadroomDecision` decided it and :attr:`SpectrumReport.headroom` is ``None``.
 HEADROOM_REGIME_B = "regime_b"
+#: :attr:`SpectrumReport.calibration_state` — what the analysis did with the fixture's
+#: commissioning calibration — and ``fit_results.calibration_state``. Every value, once:
+#:
+#: ``"applied"``        a calibration fed the envelope and/or the fixture correction;
+#:                      ``calibration_hash`` is its recorded ``hardware_hash``
+#: ``"stale"``          one is on file but the hardware hash has moved, so
+#:                      ``resolve_calibration`` dropped its constants; the hash is the
+#:                      dropped set's, ``calibration_stale_reason`` says why
+#: ``"none"``           one was looked for and none is on file
+#: ``"not_consulted"``  none was looked for: the legacy engine, or a caller supplying
+#:                      both ``envelope=`` and ``correction=``
+#:
+#: ``""`` is a hand-built report that states nothing, stored as NULL — and NULL means
+#: *not recorded*, never "no calibration", which is what ``"none"`` is for.
+CALIBRATION_APPLIED = "applied"
+CALIBRATION_STALE = "stale"
+CALIBRATION_NONE = "none"
+CALIBRATION_NOT_CONSULTED = "not_consulted"
+CALIBRATION_STATES = (CALIBRATION_APPLIED, CALIBRATION_STALE, CALIBRATION_NONE,
+                      CALIBRATION_NOT_CONSULTED)
 
 BASIS_TEXT = {
     "split_bulk": "R_bulk",
@@ -438,6 +458,13 @@ class SpectrumReport:
     #: (the decision in :attr:`headroom`), or :data:`HEADROOM_REGIME_B` with
     #: :attr:`headroom` ``None``; ``""`` when no decision was made at all.
     headroom_source: str = ""
+    #: One of :data:`CALIBRATION_STATES`; ``""`` = not stated (a hand-built report).
+    calibration_state: str = ""
+    #: The recorded ``hardware_hash`` of the set applied or dropped; ``""`` when no set
+    #: was involved (``none``, ``not_consulted``) or the set recorded none.
+    calibration_hash: str = ""
+    #: ``CalibrationSet.stale_reason``: non-empty exactly when the state is ``stale``.
+    calibration_stale_reason: str = ""
 
     @property
     def corrected(self) -> bool:
