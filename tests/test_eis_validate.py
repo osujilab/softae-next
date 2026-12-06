@@ -21,6 +21,7 @@ from softae.tools import eis_validate_mock as M
 from softae.tools import eis_validate_narrate as N
 from softae.tools import eis_validate_report as R
 from softae.tools import eis_validate_trend as T
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 # ── The canned fit ───────────────────────────────────────────────────────────
 #
@@ -6415,3 +6416,35 @@ def test_a_railed_mock_well_is_not_canned_from_the_register(tmp_path):
 def test_the_designed_r1_register_is_emptied_between_tests():
     """The autouse fixture's teardown clears it, so it cannot grow or leak."""
     assert M.MockRig._designed_r1 == {}
+
+
+# ── --project given but blank: refused before anything is reached ────────────
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]], ids=["live", "dry_run"])
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_eis_validate_run_project_empty_refused_before_manager_and_rig_peek(
+        tmp_path, monkeypatch, capsys, value, extra):
+    """A blank ``--project`` used to build a store in the current directory, after
+    ``create_manager``, the rig peek and the bench prompt. ``--dry-run`` opens no
+    store, and refuses too: the preview is where a mistyped variable surfaces."""
+    from softae.core import run_lock
+    from softae.drivers import factory
+
+    def _never(*_a, **_k):
+        raise AssertionError("reached past the --project check")
+    monkeypatch.setattr(factory, "create_manager", _never)
+    monkeypatch.setattr(run_lock, "foreign_run_lock", _never)
+    monkeypatch.setattr("builtins.input", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+
+    code = exit_code(V.main, ["run", "--channels", "18,19,20",
+                              "--rh-setpoint-pct", "30", "--temp-setpoint-c", "25",
+                              "--validation-name", "blank", "--project", value,
+                              *extra])
+
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == V.EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == []
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()

@@ -67,6 +67,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from typing import Any
 
+from softae.core import project_arg
 from softae.core.campaign_events import EVENTS_FILENAME, events_path
 from softae.core.campaign_spec_io import SpecLoadError, load_campaign_spec
 from softae.tools import add_verbosity_flag, configure_logging, use_utf8_console
@@ -415,7 +416,8 @@ def _cmd_check(args) -> int:
 
     from softae.core.data_store import DataStore
 
-    store = DataStore(args.project) if args.project else None
+    project = project_arg.given(args.project, absent_means=project_arg.UNCHECKED_ABSENT)
+    store = DataStore(project) if project is not None else None
     try:
         # The same page `run` shows, and **no prompt**: `check` connects nothing
         # and moves nothing, so there is no launch here to decline. Whether a
@@ -543,7 +545,8 @@ def _cmd_run(args) -> int:
     try:
         # `--project` is required by the parser for `run`/`resume`, so the store is
         # never None here — the campaign always has somewhere to record what it did.
-        store = DataStore(args.project)
+        # `main` refuses a blank one first; this raises for a direct caller.
+        store = DataStore(project_arg.given(args.project, absent_means=None))
         attach_reservoir_ledger(manager, store)
 
         # Same choke point as the stock ledger, for the same reason: every dispense
@@ -837,6 +840,11 @@ def main(argv: "list[str] | None" = None) -> int:
     if args.command == "resume":
         args.resume = True
         args.command = "run"
+    # Before the spec, the manager, the rig peek and claim, every prompt and every
+    # store, on every subcommand that takes --project (`check` included).
+    project_arg.given_or_exit(
+        getattr(args, "project", None), exit_code=EXIT_USAGE,
+        absent_means=None if args.command == "run" else project_arg.UNCHECKED_ABSENT)
 
     try:
         if args.command == "check":

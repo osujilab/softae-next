@@ -228,6 +228,7 @@ from softae.analysis.eis.measurability import (
     tand_margin,
 )
 from softae.analysis.eis.policy import RE_STATES
+from softae.core import project_arg
 
 __all__ = [
     "BYTE_DIGEST_RETIRED_ON",
@@ -1176,7 +1177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="measurability-sweep",
         description="Read-only S1/S2/S3 sweep over stored EIS spectra. Writes no store.")
-    parser.add_argument("--project-dir", type=Path, default=None,
+    # No type=Path: Path("") is "." and could not be told from a real directory.
+    parser.add_argument("--project-dir", default=None,
                         help="DataStore project dir (default: [data] project_dir)")
     parser.add_argument("--db", type=Path, default=None,
                         help="sqlite file (default: <project-dir>/db/<db_filename>)")
@@ -1195,12 +1197,12 @@ def main(argv: Sequence[str] | None = None) -> int:
              f"mismatch. A real mismatch is reported loudly and changes nothing — it never "
              f"fails the run. Omitted, the summary states that no digest was checked.")
     args = parser.parse_args(argv)
+    # Exit 2: argparse's usage code, which this CLI already returns for a bad argument.
+    project_arg.given_or_exit(args.project_dir, exit_code=2, option="--project-dir",
+                              absent_means=project_arg.READ_ABSENT)
 
-    if args.project_dir is not None:
-        project_dir = Path(args.project_dir).expanduser()
-    else:
-        from softae.config.loader import data_project_dir
-        project_dir = Path(data_project_dir()).expanduser()
+    project_dir = Path(project_arg.resolve(args.project_dir,
+                                           option="--project-dir")).expanduser()
 
     if args.db is not None:
         db_path = Path(args.db)

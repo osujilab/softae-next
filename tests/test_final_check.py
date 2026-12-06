@@ -22,6 +22,8 @@ from softae.core.final_check import (
     main,
     render_final_check,
 )
+from tests.project_guard import EMPTY_VALUES, install_store_guard
+from tests.project_guard import exit_code as guard_exit_code
 from tests.support import fixture_catalog
 from tests.support.fixture_catalog import use_default_chemistry
 
@@ -529,3 +531,27 @@ def test_main_without_a_terminal_says_to_pass_yes(monkeypatch, tmp_path, capsys)
     monkeypatch.setattr("sys.stdin", None)
     assert main([str(path)]) == 3
     assert "no terminal" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_final_check_project_empty_refused_before_spec_and_prompt(
+        monkeypatch, tmp_path, capsys, value):
+    """Exit 2, not 3: 3 keeps its one meaning, "do not proceed past the digest".
+
+    ``""`` used to read as absent (board unchecked) and ``"   "`` built a store in
+    the current directory. The spec path need not exist: the refusal precedes it.
+    """
+    def _never(*_a, **_k):
+        raise AssertionError("reached past the --project check")
+    monkeypatch.setattr("softae.core.campaign_spec_io.load_campaign_spec", _never)
+    monkeypatch.setattr("builtins.input", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+
+    code = guard_exit_code(main, [str(tmp_path / "absent.toml"), "--project", value])
+
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == 2
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == []
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()

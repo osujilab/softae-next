@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 
 from softae.tools.shadow_review import (
+    EXIT_FAILED,
     ShadowReview,
     _cmd_status,
     _split_kv,
@@ -29,6 +30,7 @@ from softae.tools.shadow_review import (
     render,
     summarize,
 )
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 # ── Fixtures: log lines in the exact rendering the CLI emits ──────────────────
 
@@ -855,6 +857,36 @@ class TestSectionFiveBIsReachableFromTheCli:
         assert "5b. RAILED FITS AND ARC CLOSURE" in out
         assert "railed: (unavailable:" in out and "arc closure: (unavailable:" in out
         assert "7. RECOMMENDED THRESHOLDS" in out          # unaffected
+
+
+# ── --project given but blank: refused, never read as absent ─────────────────
+
+def _shadow_log(tmp_path):
+    log = tmp_path / "run.log"
+    log.write_text("\n".join(metric_lines(24, bad=5)), encoding="utf-8")
+    return log
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_shadow_review_review_project_empty_refused_not_read_as_absent(
+        tmp_path, monkeypatch, capsys, value):
+    """Before the shared rule ``""`` was read as absent (exit 0, no DataStore half) and
+    ``" "`` built a store in the current folder through ``shadow_db``."""
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    log = _shadow_log(tmp_path)
+    code = exit_code(main, ["review", str(log), "--project", value])
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
+
+
+def test_shadow_review_review_project_omitted_reads_no_store(tmp_path, monkeypatch, capsys):
+    """The control: absent still means "no DataStore half", not the default store."""
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    assert exit_code(main, ["review", str(_shadow_log(tmp_path))]) == 0
+    assert "5b." not in capsys.readouterr().out
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
 
 
 class TestHoldKindIsStructural:

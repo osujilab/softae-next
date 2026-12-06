@@ -54,6 +54,7 @@ graph TD
     CAL_DERIVE[analysis.eis.calibration_derive]
     POLICY[analysis.eis.policy]
     CHSPEC[core.channel_spec]
+    PROJARG[core.project_arg]
     HW[core.hardware_safety]
     RIG[core.run_lock / core.rig_session]
     DEP_STEPS[core.deposition_steps]
@@ -151,6 +152,7 @@ graph TD
     COMM_REC --> CHSPEC
     COMM_REC --> TOOLS_PKG
     COMM_COMMON --> CHSPEC
+    COMM_COMMON --> PROJARG
     COMM_COMMON -. lazy .-> CFG
     COMM_COMMON -. lazy .-> CORE
 
@@ -187,6 +189,10 @@ graph TD
     CCELL --> CHSPEC
     THICK --> CHSPEC
     REGB -- _parse_channels --> CCELL
+    CCELL --> PROJARG
+    THICK --> PROJARG
+    REGB --> PROJARG
+    PROJARG -. lazy .-> CFG
     CORE -- sigma_observation, bound_provenance, calibration_identity --> OBS
     CORE -- HEADROOM_REGIME_B --> REPORT
     OBS -- CALIBRATION_STATES, headroom sources --> REPORT
@@ -203,7 +209,8 @@ graph TD
 **Channel lists, the rig claim and floor provenance (added 2026-12-03, landed in `2a56b53`; the 2026-12-04 additions are marked and uncommitted).** Edges checked against the `import` statements in the working tree:
 
 - **One list parser.** `core.channel_spec.parse_channel_spec` now serves every command-line `--channels`, `--ids` and `--declare-ids`: `commission_common` (whose `_parse_or_refuse` the commission siblings and `tools.board_baseline` use), `tools.c_cell` (whose `_parse_channels` `tools.regime_b_replay` imports) and `tools.thickness`. `max_ch=None` serves measurement ids. `tools.equilibration` and `tools.eis_validate` already used it and are not drawn. *2026-12-04:* `core.dropcast.parse_int_spec` (the `dropcast_sweep` recipe's `wells` and `pumps`) now wraps it too, in written order, wells bounded by the PCB's electrode count; no private copy remains. A repeated well or pump index (including overlapping ranges such as `1-3,3-5`) is refused, not collapsed: a repeated pump index used to send that pump two dispense commands per cast unflagged.
-- **Empty values (2026-12-04).** `commission_common._open_store` tells an absent `--project` (default store) from a given-but-empty one (refused, `SystemExit(1)`, before the store opens); every `softae-commission` subcommand and `tools.board_baseline` open the store through it. `commission._cmd_derive` refuses an empty `--declare-ids` or `--channels` the same way. Other tools keep their own `args.project or <default>` resolution.
+- **Empty values (2026-12-04).** `commission._cmd_derive` refuses an empty `--declare-ids` or `--channels` through `commission_common._given_but_empty`.
+- **One project-directory rule (2026-12-04, second wave, uncommitted).** `core.project_arg` holds the rule for `--project` / `--project-dir`: absent takes the tool's default, a given value is used stripped, a blank one raises `BlankProjectError` (a `ValueError`). `given` applies the rule; `resolve` adds the default (`[data] project_dir`, its `mock` subfolder under `mock=True`; `config.loader` imported lazily, after the blank check); `given_or_exit` prints the one stderr line and raises `SystemExit(code)`. Two layers: each tool's `main` calls `given_or_exit` first after `parse_args` (exit 1, or 2 in `tools.campaign`, `tools.measurability_sweep` and `core.final_check`), and the store site calls `resolve` or `given`, so a direct caller gets the exception, never a store in the current directory. `commission_common` (`_project_given_but_empty`, `_open_store`, `_default_project`) delegates to it with its messages unchanged. Drawn: `commission_common`, `tools.c_cell`, `tools.thickness`, `tools.regime_b_replay`. Not drawn, importing it at module load: `tools.campaign`, `tools.eis_validate`, `tools.equilibration`, `tools.measurability_sweep`, `tools.shadow_review`; inside functions: `tools.env_hold`, `tools.eis_validate_report`, `tools.shadow_rehearse`, `core.final_check`. No `args.project or <default>` resolution remains in these tools.
 - **Rig claim coverage.** `tests/test_rig_claim_coverage.py` scans every `create_manager(` call site under `src/softae/`: 12 sites, 3 mock-only and 9 claimed, and its known-gap list is empty. `workflows.__main__` claims through `core.rig_session.held_rig_session` (lazy import) before `connect_all`, before the experiment log file exists, and exits 4 when the rig is held; `tools.equilibration` peeks before its first prompt and claims before `_open_store`.
 - **Floor provenance.** `core.data_store` imports `bound_provenance` from `analysis.eis.observation`, the same reader that fills `SigmaObservation.provenance`, so a `fit_results` row and a campaign's `observation_json` record one reading. `SpectrumReport` gained `headroom` and `headroom_source` (`analysis.eis.report`), set by `engine.analyze_spectrum` to the decision that set the label. Six nullable `fit_results` columns (`floor_source`, `floor_z_lookup_ohm`, `ceiling_basis`, `ceiling_f_hz`, `ceiling_eps_deg`, `ceiling_reason`) are added by `_migrate_bound_provenance_columns` on first open; no backfill and no new schema epoch. `floor_source` takes one of `observation.FLOOR_SOURCES`: `sweep` (all surviving points), `regime_a_plateau` (taken regime-A route), `regime_b` (regime-B route decided; no phase floor, floor fields empty), `none` (report read, no floor decision), `unlabelled` (decision carried without a source); NULL or an absent key is not recorded.
 - **Calibration identity (2026-12-04).** `engine.analyze_spectrum` resolves the fixture calibration once (`_calibration_in_force`), hands that one set to both the envelope and the fixture correction, and stamps the report with `calibration_state`, `calibration_hash` and `calibration_stale_reason`. `calibration_state` takes one of `report.CALIBRATION_STATES`: `applied` (a current set was used; the hash is its `hardware_hash`), `stale` (a set is on file but its hardware hash moved, so its constants were dropped; the hash is the dropped set's and the reason says why), `none` (looked for, none on file), `not_consulted` (legacy engine, or a caller supplying both envelope and correction). `observation.calibration_identity` is the single reader; it returns all three NULL (not recorded) unless the state is in that set, and `core.data_store` writes the three into `fit_results` (`calibration_state` added by `_migrate_calibration_state_column`; nullable, no backfill, no new schema epoch). `phase_headroom` is stored NULL when `floor_source = regime_b`, and a decision holding no floor number (gated engine with no cell) reads `floor_source = none`. GUI save paths (`gui.tabs.tab_manual`, `gui.tabs.tab_analysis` through `gui.widgets.eis_visualizer_widget.fit_entry`, which parks the report on the entry) pass the report as `provenance=`, as the router does; no new import edge.

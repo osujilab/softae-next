@@ -400,21 +400,39 @@ The order you wrote is kept by `softae-commission` (`run`, `derive`, `invalidate
 `regime_b_replay`; `run` measures channels in that order. `softae-equilibration` and
 `softae-eis-validate` use the same grammar but sort the channels.
 
-**An empty value is refused, not defaulted.** An option typed with nothing in it, such as
-`--declare-ids ""` or `--project "$P"` when `P` is unset, is refused in one line before any store
-opens, and the tool exits 1. On `softae-commission run` the refusal comes first of all, before the
-plan is printed, the rig check or any prompt. A `--project` value with stray spaces around a real
-path is used with the spaces removed. Leaving the option out still gives its default. This covers
-`--channels` and `--declare-ids` on `softae-commission derive`, and `--project` on every
-`softae-commission` subcommand and on `softae-board`. Before 2026-12-04 these were read as left
-out: an empty `--declare-ids` declared **every** unknown-mode row, an empty `--channels` ran
-`derive` with no channel set, an empty `--project` wrote to the production store, and a `--project`
-of only spaces created a new store in the current folder.
+### Empty values and the project directory
 
-The other tools that take `--project` (`softae-thickness`, `softae-env`, `softae-equilibration`,
-`softae-eis-validate`, `softae-campaign`, `c_cell`, `regime_b_replay`, and the measurability
-sweep's `--project-dir`) do **not** refuse an empty value yet. Leave the option out rather than
-pass it empty.
+**An empty value is refused, not defaulted.** An option typed with nothing in it, such as
+`--declare-ids ""` or `--project "$P"` when `P` is unset, is refused in one line that names the
+option and says what leaving it out would do, for example
+`--project '': given but empty; name a project directory, or leave --project out (the store is then [data] project_dir).`
+Nothing is opened, prompted, claimed or connected first, on every subcommand, previews included
+(`plan`, `--dry-run`, `softae-campaign check`). A value of only spaces counts as empty; a real path
+with stray spaces around it is used with the spaces removed. Leaving the option out still gives its
+default. For lists the rule covers `--channels` and `--declare-ids` on `softae-commission derive`
+(exit 1): an empty `--declare-ids` used to declare **every** unknown-mode row.
+
+Every tool that takes a project directory follows it:
+
+| Tool | Option | Exit on an empty value | Left out |
+|---|---|---|---|
+| `softae-commission` (every subcommand), `softae-board` | `--project` | 1 | `[data] project_dir`; its `mock` subfolder under `--mock` |
+| `softae-env`, `softae-equilibration` | `--project` | 1 | `[data] project_dir`; its `mock` subfolder under `--mock` |
+| `softae-thickness` | `--project` | 1 | `[data] project_dir` |
+| `python -m softae.tools.c_cell`, `python -m softae.tools.regime_b_replay` | `--project` | 1 | `[data] project_dir` |
+| `softae-eis-validate` (`run`, `report`) | `--project` | 1 | `[data] project_dir`, under `--mock` too |
+| `softae-shadow rehearse` | `--project` | 1 | `[data] project_dir` |
+| `softae-shadow review` | `--project` | 1 | No store is read; the review covers the log only |
+| `python -m softae.tools.measurability_sweep` | `--project-dir` | 2 | `[data] project_dir` |
+| `softae-campaign check` | `--project` | 2 | No store is read; board occupancy is reported unchecked |
+| `softae-campaign run`, `resume` | `--project` | 2 | Not allowed: the option is required (exit 2) |
+| `py -m softae.core.final_check` | `--project` | 2 | No store is read; board occupancy is reported unchecked |
+
+Exit 2 is the code those three already give any bad argument; Final-Check keeps 3 for "do not
+proceed". Before 2026-12-04 only `softae-commission` and `softae-board` refused: elsewhere an empty
+value fell back to the production store or was read as left out, `softae-campaign run --project ""`
+recorded the campaign into a new store in the current folder, and in several tools a value of only
+spaces did the same.
 
 ---
 
@@ -879,11 +897,10 @@ pump controls) opens from Tab 5. Editing anywhere refreshes Tabs 11 and 12 live.
 A campaign is a closed loop: suggest → cast → measure → tell. Run it from Tab 10 or headlessly.
 
 ```bash
-softae-campaign check   my_campaign.toml                       # validate; no hardware
-softae-campaign run     my_campaign.toml --yes --head-up
-softae-campaign resume  my_campaign.toml --yes --head-up       # alias for run --resume
-softae-campaign run     my_campaign.toml --yes --mock
-softae-campaign run     my_campaign.toml --project ./runs/aug
+softae-campaign check   my_campaign.toml                                       # validate; no hardware
+softae-campaign run     my_campaign.toml --project ./runs/aug --yes --head-up
+softae-campaign resume  my_campaign.toml --project ./runs/aug --yes --head-up  # alias for run --resume
+softae-campaign run     my_campaign.toml --project ./runs/aug --yes --mock
 softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 ```
 
@@ -892,7 +909,7 @@ softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 | `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included. **Never overrides a block** |
 | `--resume` | run | Continue a saved checkpoint; off by default |
 | `--mock` | run, resume | Mock instruments for a full dry rehearsal |
-| `--project DIR` | all | Overrides `[data] project_dir`, and decides where the resume checkpoint lives |
+| `--project DIR` | check, run, resume | The project store. **Required** for `run`/`resume`, where it also decides where the resume checkpoint lives; optional for `check`. Empty is refused ([§5](#empty-values-and-the-project-directory)) |
 | `--head-up` / `--head-down` | run, resume | Mutually exclusive; prompted on the terminal if omitted |
 | `--verbose` / `-v` | all | DEBUG logging. Accepted before *or* after the verb |
 
@@ -954,7 +971,8 @@ config's location is unknowable the lookup falls back to the current directory a
 is off ([§14](#regime-aware-sigma-and-bounds)).
 
 Without `--project` there is no store, so the digest reports board occupancy as **unchecked** rather
-than clean. *Unknown* is never printed as *fine*.
+than clean. *Unknown* is never printed as *fine*. An empty `--project` is refused, not read as left
+out ([§5](#empty-values-and-the-project-directory)).
 
 ### Declaring stock, and what a run records
 
@@ -1228,8 +1246,8 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 
 `--channels`, `--ids` and `--declare-ids` take the list grammar in
 [§5](#channel-and-id-lists); a bad list is refused before anything is measured or written. An
-empty `--declare-ids`, `--channels` or `--project` is refused too (same section); leave the option
-out to get its default.
+empty `--declare-ids`, `--channels` or `--project` is refused too
+([§5](#empty-values-and-the-project-directory)); leave the option out to get its default.
 
 `invalidate` marks commissioning rows that were recorded with the part not in circuit (a "short"
 that is really an open), so `derive` skips them and prints their ids; `status` lists them per role
@@ -1396,7 +1414,7 @@ It runs as `python -m softae.tools.board_baseline` until the package is reinstal
 | `adopt` | `--board`, `--run`, `--reason` (all req), `--fixture` | Records an existing finished open-blank run as this board's baseline |
 | `retire` | `--board` (req), `--reason` | Takes a plate out of service; its baselines are kept |
 
-Every subcommand also takes `--project` (an empty value is refused, [§5](#channel-and-id-lists))
+Every subcommand also takes `--project` (an empty value is refused, [§5](#empty-values-and-the-project-directory))
 and prints `store: <project dir>` first. Labels are free
 text, the label written on the plate, stored as typed and unique ignoring case (`B7` and `b7` are
 one board). `run` and `adopt` refuse an unregistered or retired board.
@@ -1804,7 +1822,7 @@ shows *unavailable*.
 | `--measurement N` | An exact measurement id; repeatable |
 | `--channels "1-8,20"` | Restrict the channels (grammar in [§5](#channel-and-id-lists)) |
 | `--all-reads` | Every read per channel, not only the latest |
-| `--project DIR` | Data project directory (default from config) |
+| `--project DIR` | Data project directory (default from config; empty is refused, [§5](#empty-values-and-the-project-directory)) |
 | `--write` | Append the groups. Needs `--accepted-by` and a typed `yes` |
 | `--accepted-by NAME` | Operator initials, with `--write` |
 
@@ -1842,7 +1860,8 @@ softae-shadow review shadow_run.log --project ./runs/aug --run-id run_20260810T1
 softae-shadow review shadow_run.log --project ./runs/aug --emit-toml proposed.toml
 ```
 
-Module form: `python -m softae.tools.shadow_review`.
+Module form: `python -m softae.tools.shadow_review`. An empty `--project` is refused on `rehearse`
+and `review` ([§5](#empty-values-and-the-project-directory)).
 
 ### `status`
 
@@ -1988,8 +2007,8 @@ softae-thickness fit  --plan geo-2026-08-06
 softae-thickness list --plan geo-2026-08-06
 ```
 
-Module form: `python -m softae.tools.thickness`. `--project` (default `[data] project_dir`) is
-accepted by every subcommand.
+Module form: `python -m softae.tools.thickness`. `--project` (default `[data] project_dir`; empty
+is refused, [§5](#empty-values-and-the-project-directory)) is accepted by every subcommand.
 
 | Subcommand | Flags | When |
 |---|---|---|
@@ -2040,7 +2059,8 @@ set would energise exactly the channels a subset was chosen to exclude. `--from-
 The list grammar is the one in [§5](#channel-and-id-lists); this tool sorts the channels.
 
 Design flags appear on both `plan` and `run`, which is what makes a plan file replayable.
-`--project` and `--mock` are available throughout.
+`--project` and `--mock` are available throughout; an empty `--project` is refused
+([§5](#empty-values-and-the-project-directory)).
 
 | Group | Flags | Decides |
 |---|---|---|
@@ -2109,7 +2129,7 @@ flags, so a plan becomes a run by changing one word and adding `--execute`.
 | `--execute` | off | **Without it nothing is opened** |
 | `--yes` / `-y` | off | Skips the typed confirmation, with a printed acknowledgement |
 | `--mock` | off | Simulated drivers recording to an isolated `<project>/mock` store; claims no rig |
-| `--project PATH` | `[data] project_dir` | Where the run is recorded |
+| `--project PATH` | `[data] project_dir` | Where the run is recorded; empty is refused ([§5](#empty-values-and-the-project-directory)) |
 | `--quiet` | off | Drops the heartbeat line only; plan, milestones and verdict still print |
 | `--heartbeat-s S` | 300 | Seconds between heartbeat lines; watchdog sampling is independent of this |
 
@@ -2190,6 +2210,7 @@ softae-eis-validate report --validation-name adaptive-2026-09
 no defaults**. `python -m softae.tools.eis_validate` is the exact equivalent — see the install-state
 note in [§5](#5-command-line-tools). `--dry-run` prints the plan and projection and runs nothing;
 `--mock` uses a grid-aware synthetic backend that never prompts, never arms and never emits a GO.
+`--project` on `run` and `report` follows [§5](#empty-values-and-the-project-directory).
 
 **Resolving window.** `Extended` reaches 1.351 Hz, so its arc closes only for an apex above
 ~13.5 Hz; below that its `R1` is an extrapolation. The baseline grid (6.475 Hz on the shipped

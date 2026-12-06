@@ -19,6 +19,7 @@ import pytest
 from softae.analysis.eis import regime_b as rb
 from softae.tools import regime_b_replay as tool
 from tests import eis_two_feature_synthetic as tf
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 RUN = "20260101T000000Z_replay"
 BOARD = 7
@@ -169,6 +170,22 @@ def test_regime_b_replay_parse_c_cell_refuses_malformed(text):
 def test_regime_b_replay_nothing_selected_fails(capsys):
     assert tool.main([]) == tool.EXIT_FAILED
     assert "Nothing selected" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_regime_b_replay_project_empty_refused_before_read(tmp_path, monkeypatch, capsys,
+                                                           value):
+    """Before the shared rule ``""`` read the production store and ``" "`` connected to
+    ``" /db/..."``. Both are refused before the read-only connect."""
+    def _never(*_a, **_k):
+        raise AssertionError("reached past the --project check")
+    monkeypatch.setattr(tool, "connect_ro", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(tool.main, ["--run", RUN, "--project", value])
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == tool.EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
 
 
 # ── --wide (regime_b_keep_legacy_spec.md §4) ─────────────────────────────────────────

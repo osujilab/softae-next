@@ -564,13 +564,13 @@ def resolve_project(explicit: str | None) -> Path:
     """``--project``, else the loader's ``[data] project_dir``. Never a literal.
 
     The repo root holds a 0-row database stub that a hardcoded relative path
-    would silently find and report as an empty validation.
+    would silently find and report as an empty validation. A blank value raises
+    :class:`~softae.core.project_arg.BlankProjectError` rather than reading as
+    absent; ``main`` refuses it first, so this is the backstop for direct callers.
     """
-    if explicit:
-        return Path(explicit).expanduser()
-    from softae.config import loader
+    from softae.core import project_arg
 
-    return Path(loader.data_project_dir()).expanduser()
+    return Path(project_arg.resolve(explicit)).expanduser()
 
 
 def resolve_db(project: Path) -> Path:

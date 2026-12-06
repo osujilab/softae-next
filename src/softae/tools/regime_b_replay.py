@@ -44,6 +44,7 @@ import structlog
 
 from softae.analysis.eis.cell_capacitance import preferred_record
 from softae.analysis.eis.regime_route import RegimeSettings
+from softae.core import project_arg
 from softae.tools import use_utf8_console
 from softae.tools.c_cell import _parse_channels, connect_ro, select_measurements
 
@@ -319,13 +320,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    project_arg.given_or_exit(args.project, exit_code=EXIT_FAILED,
+                              absent_means=project_arg.READ_ABSENT)
     if not (args.run or args.measurement):
         print("Nothing selected: give --run and/or --measurement.", file=sys.stderr)
         return EXIT_FAILED
     from softae.analysis.eis_data import EISResult
     from softae.config import loader
 
-    project = Path(args.project or loader.data_project_dir()).expanduser()
+    project = Path(project_arg.resolve(args.project)).expanduser()
     conn = connect_ro(project / "db" / loader.data_db_filename())
     notes: list[str] = []
     rows: list[ReplayRow] = []

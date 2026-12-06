@@ -104,6 +104,7 @@ from typing import Any, NamedTuple
 
 import structlog
 
+from softae.core import project_arg
 from softae.tools import (
     add_verbosity_flag,
     configure_logging,
@@ -1965,6 +1966,9 @@ def _write_report(store: Any, plan: ValidationPlan,
 def main(argv: list[str] | None = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    # First, on every subcommand (`--dry-run` included): a blank --project is
+    # refused before the manager, the rig peek, the prompt and the store.
+    project_arg.given_or_exit(getattr(args, "project", None), exit_code=EXIT_FAILED)
     # Before dispatch, so every subcommand is covered and there is exactly one
     # place the level is decided.
     configure_logging(getattr(args, "verbose", False))

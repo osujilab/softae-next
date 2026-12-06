@@ -86,6 +86,7 @@ from softae.tools.measurability_sweep import (
     sweep_summary,
     write_csv,
 )
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 # ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -798,6 +799,26 @@ def test_sweep_mismatched_digest_raises_nothing_and_main_still_exits_zero(
 
     assert code == 0
     assert "WRONG ENGINE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_measurability_sweep_project_dir_empty_refused_not_cwd(
+        tmp_path, monkeypatch, capsys, value):
+    """Before the shared rule ``--project-dir ""`` was ``Path("")`` = the current folder,
+    and ``" "`` a folder literally named with a space. Refused with argparse's usage code
+    before the sweep reads anything."""
+    from softae.tools import measurability_sweep as tool
+
+    def _never(*_a, **_k):
+        raise AssertionError("reached past the --project-dir check")
+    monkeypatch.setattr(tool, "sweep", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(main, ["--project-dir", value, "--out", str(tmp_path / "out.csv")])
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == 2
+    assert len(lines) == 1 and "--project-dir" in lines[0], lines
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
+    assert not (tmp_path / "out.csv").exists()
 
 
 def test_sweep_omitted_expectation_states_it_was_not_checked(

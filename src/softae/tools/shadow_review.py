@@ -75,6 +75,7 @@ from softae.analysis.eis.recommend import (
     recommend_all,
 )
 from softae.analysis.eis.recommend_report import as_toml_block
+from softae.core import project_arg
 from softae.tools import use_utf8_console
 from softae.tools.shadow_db import arc_summary, db_summary, railed_summary
 from softae.tools.shadow_render import render, render_status
@@ -89,6 +90,9 @@ __all__ = ["arc_summary", "db_summary", "railed_summary", "main", "parse_line",
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_NOT_A_SHADOW_RUN = 2
+
+#: What leaving ``review --project`` out means: absent reads no store at all.
+_REVIEW_ABSENT = "the DataStore half is then omitted"
 
 #: Events only the gated engine can emit.  Their presence is the proof the flip took;
 #: their absence means the log is from a legacy run whatever the config says now.
@@ -422,10 +426,11 @@ def _cmd_review(args) -> int:
     # ``{"error": …}`` of its own, so a project that answers one question and not
     # another reports exactly that rather than costing the whole database half.
     db = railed = arc = None
-    if args.project:
-        db = db_summary(args.project, args.run_id)
-        railed = railed_summary(args.project, args.run_id)
-        arc = arc_summary(args.project, args.run_id)
+    project = project_arg.given(args.project, absent_means=_REVIEW_ABSENT)
+    if project is not None:
+        db = db_summary(project, args.run_id)
+        railed = railed_summary(project, args.run_id)
+        arc = arc_summary(project, args.run_id)
     recs = recommendations(review, getattr(args, "min_evidence", DEFAULT_MIN_EVIDENCE))
     print(render(review, db, source, recs, railed=railed, arc=arc))
 
@@ -528,6 +533,10 @@ def _cmd_rehearse(args) -> int:
 def main(argv: "list[str] | None" = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    project_arg.given_or_exit(
+        getattr(args, "project", None), exit_code=EXIT_FAILED,
+        absent_means=(_REVIEW_ABSENT if args.cmd == "review"
+                      else project_arg.READ_ABSENT))
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

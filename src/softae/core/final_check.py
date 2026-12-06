@@ -591,11 +591,13 @@ def main(argv: "Sequence[str] | None" = None) -> int:
     """``py -m softae.core.final_check <spec.toml> [--project DIR] [--yes]``.
 
     The prototype surface, so the layout can be iterated on before it is wired
-    into ``softae-campaign run`` and the GUI. Exits 0 to proceed, 3 otherwise.
+    into ``softae-campaign run`` and the GUI. Exits 0 to proceed, 3 otherwise,
+    and 2 for a bad argument (argparse's, or a blank ``--project``).
     """
     import argparse
 
     from softae.config import loader
+    from softae.core import project_arg
     from softae.core.campaign_spec_io import load_campaign_spec
     from softae.core.task_catalog import TaskCatalog
     from softae.tools import use_utf8_console
@@ -607,15 +609,18 @@ def main(argv: "Sequence[str] | None" = None) -> int:
     parser.add_argument("--yes", "-y", action="store_true")
     parser.add_argument("--width", type=int, default=80)
     args = parser.parse_args(argv)
+    # Exit 2, argparse's usage code: 3 keeps its one meaning, "do not proceed".
+    project = project_arg.given_or_exit(
+        args.project, exit_code=2, absent_means=project_arg.UNCHECKED_ABSENT)
 
     spec = load_campaign_spec(args.spec)
     catalog = _try(lambda: TaskCatalog.load_toml(loader.tasks_toml_path()))
 
     store = None
-    if args.project:
+    if project is not None:
         from softae.core.data_store import DataStore
 
-        store = DataStore(args.project)
+        store = DataStore(project)
     try:
         digest = build_final_check(spec, data_store=store, task_catalog=catalog,
                                    source=str(args.spec))

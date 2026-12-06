@@ -22,6 +22,7 @@ from softae.core.campaign_spec_io import (
     write_campaign_spec_toml,
 )
 from softae.tools import campaign as cli
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 MINIMAL = {
     "name": "c",
@@ -977,6 +978,98 @@ class TestFinalCheckDigest:
                                 RuntimeError("catalog is unreadable")))
 
         assert cli._task_catalog_or_none() is None
+
+
+class TestProjectGivenButBlank:
+    """``--project ""`` / ``"   "`` is refused (exit 2) before the spec, the manager,
+    the rig peek, the claim, any prompt and any store, on every subcommand that
+    takes it. ``check`` with no ``--project`` still means "no store, unchecked"."""
+
+    @staticmethod
+    def _never_past_the_check(monkeypatch):
+        from softae.core import run_lock
+        from softae.drivers import factory, mock_factory
+
+        # The text must not name the option: `main`'s `except Exception` prints it,
+        # and the stderr assertion would then pass on the stub's line.
+        def _never(*_a, **_k):
+            raise AssertionError("reached past the front door")
+        monkeypatch.setattr(cli, "load_campaign_spec", _never)
+        monkeypatch.setattr(factory, "create_manager", _never)
+        monkeypatch.setattr(mock_factory, "create_mock_manager", _never)
+        monkeypatch.setattr(run_lock, "foreign_run_lock", _never)
+        monkeypatch.setattr(run_lock, "held_run_lock", _never)
+        monkeypatch.setattr("builtins.input", _never)
+
+    @staticmethod
+    def _assert_refused(code, paths, default, tmp_path, err, value):
+        lines = [ln for ln in err.splitlines() if ln.strip()]
+        assert code == cli.EXIT_USAGE
+        assert len(lines) == 1, lines
+        assert lines[0].startswith(f"--project {value!r}: given but empty"), lines
+        assert paths == []
+        assert not default.exists()
+        assert not (tmp_path / "db").exists()
+
+    def _refused(self, tmp_path, monkeypatch, capsys, argv):
+        self._never_past_the_check(monkeypatch)
+        default, paths = install_store_guard(monkeypatch, tmp_path)
+        code = exit_code(cli.main, argv)
+        self._assert_refused(code, paths, default, tmp_path,
+                             capsys.readouterr().err, value=argv[-1])
+
+    @pytest.mark.parametrize("value", EMPTY_VALUES)
+    def test_campaign_run_project_empty_refused_before_manager_and_claim(
+            self, tmp_path, monkeypatch, capsys, value):
+        spec = str(_write(tmp_path, DEMO))
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["run", spec, "--yes", "--head-up", "--project", value])
+
+    @pytest.mark.parametrize("value", EMPTY_VALUES)
+    def test_campaign_resume_project_empty_refused(self, tmp_path, monkeypatch,
+                                                   capsys, value):
+        spec = str(_write(tmp_path, DEMO))
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["resume", spec, "--yes", "--head-up", "--project", value])
+
+    @pytest.mark.parametrize("value", EMPTY_VALUES)
+    def test_campaign_check_project_empty_refused_not_read_as_absent(
+            self, tmp_path, monkeypatch, capsys, value):
+        spec = str(_write(tmp_path, DEMO))
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["check", spec, "--project", value])
+
+    def test_campaign_run_store_backstop_blank_raises_and_releases_claim(
+            self, tmp_path, monkeypatch):
+        """A direct ``_cmd_run`` caller bypasses ``main``: the store site raises
+        rather than building a store in the current directory, and the claim
+        taken just above it is handed back."""
+        import argparse
+
+        from softae.core import run_lock
+        from softae.core.project_arg import BlankProjectError
+
+        default, paths = install_store_guard(monkeypatch, tmp_path)
+        monkeypatch.setattr(run_lock, "foreign_run_lock", lambda: None)
+        released = []
+
+        class _Claim:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                released.append(True)
+
+        monkeypatch.setattr(run_lock, "held_run_lock", lambda **_k: _Claim())
+        monkeypatch.setattr(run_lock, "rig_is_simulated", lambda _m: False)
+        args = argparse.Namespace(spec=str(_write(tmp_path, DEMO)), project="  ",
+                                  mock=True, resume=False, yes=True)
+        with pytest.raises(BlankProjectError, match="--project"):
+            cli._cmd_run(args)
+        assert released == [True]
+        assert paths == []
+        assert not default.exists()
+        assert not (tmp_path / "db").exists()
 
 
 class TestSafeDefaults:

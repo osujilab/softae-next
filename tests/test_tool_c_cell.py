@@ -7,6 +7,7 @@ DataStore is only ever opened ``mode=ro``, by the stored-data test, which skips 
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 import sqlite3
@@ -18,6 +19,7 @@ import pytest
 from softae.analysis.eis import cell_capacitance as cc
 from softae.tools import c_cell as tool
 from tests import eis_regime_synthetic as syn
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 W = 2 * np.pi * syn.RIG_F
 RUN = "20260101T000000Z_test"
@@ -271,6 +273,26 @@ def test_c_cell_other_board_reads_refused_as_unrecorded(project, capsys):
                      input_fn=lambda p: "yes", store_cls=FakeStore)
     out = capsys.readouterr().out
     assert code == tool.EXIT_OK and "occupancy_unrecorded" in out and "C_cell =" not in out
+
+
+# ── --project given but blank: refused before any read ───────────────────────
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_c_cell_project_empty_refused_before_read(tmp_path, monkeypatch, capsys, value):
+    """Before the shared rule ``""`` read the production store and ``" "`` connected to
+    ``" /db/..."``; with ``--write`` the typed ``yes`` was next. Both are refused first."""
+    def _never(*_a, **_k):
+        raise AssertionError("reached past the --project check")
+    monkeypatch.setattr(tool, "connect_ro", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(functools.partial(tool.main, input_fn=_never, store_cls=FakeStore),
+                     ["--board", "5", "--run", RUN, "--write", "--accepted-by", "CO",
+                      "--project", value])
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == tool.EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
+    assert FakeStore.constructed == 0
 
 
 # ── Stored data: board 2 (read-only; skips when the store is absent) ─────────

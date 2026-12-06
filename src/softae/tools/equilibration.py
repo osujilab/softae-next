@@ -86,6 +86,7 @@ from softae.analysis.equilibration import (
     load_sigma_series,
     session_drift,
 )
+from softae.core import project_arg
 from softae.core.channel_spec import (
     ChannelSpecError,
     format_channel_spec,
@@ -247,16 +248,13 @@ def _open_store(args):
     ``--mock`` writes to an isolated ``<project>/mock`` store: a simulated σ(t)
     landing in the production store would let a later ``fit`` derive a
     conditioning hold time from synthetic data with nothing in the record to say
-    so.
+    so. A blank ``--project`` raises :class:`~softae.core.project_arg.BlankProjectError`.
     """
     from softae.config import loader
     from softae.core.data_store import DataStore
 
-    project = getattr(args, "project", None)
-    if not project:
-        project = loader.data_project_dir()
-        if getattr(args, "mock", False):
-            project = str(Path(project).expanduser() / "mock")
+    project = project_arg.resolve(getattr(args, "project", None),
+                                  mock=getattr(args, "mock", False))
     return DataStore(project, db_filename=loader.data_db_filename()), project
 
 
@@ -2655,6 +2653,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    project_arg.given_or_exit(args.project, exit_code=EXIT_FAILED,
+                              absent_means=project_arg.MOCK_ABSENT)
     # Before dispatch, so every subcommand is covered and there is exactly one
     # place the level is decided.
     configure_logging(getattr(args, "verbose", False))

@@ -28,6 +28,7 @@ import pytest
 from softae.tools import shadow_rehearse as R
 from softae.tools.shadow_review import GATED_ONLY_EVENTS, build_parser, parse_line, summarize
 from tests.eis_synthetic import as_eis_result, reference_spectrum
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 RUN_ID = "20260811T023757Z_equilibration_characterization"
 
@@ -693,3 +694,36 @@ class TestSummaryRendering:
         assert "EXTRAPOLATION" in text and "16 wells" in text
         assert "softae-shadow review logs/r.log --project ~/x" in text
         assert "Ldown/S3" in text
+
+
+# ── --project given but blank: refused, never the default store ──────────────
+
+def _never(*_a, **_k):
+    raise AssertionError("reached past the --project check")
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_shadow_rehearse_project_empty_refused(tmp_path, monkeypatch, capsys, value):
+    """Before the shared rule ``""`` fell back to ``[data] project_dir`` and ``" "``
+    looked for ``" /db/..."``. Refused at the ``softae-shadow`` front door instead."""
+    from softae.tools.shadow_review import EXIT_FAILED, main
+
+    monkeypatch.setattr(R, "_connect_ro", _never)
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(main, ["rehearse", "--project", value])
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == [] and not default.exists() and not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_shadow_rehearse_resolve_project_blank_raises(monkeypatch, value):
+    """The backstop below the front door: a direct caller gets the refusal, never the
+    configured default (patched to fail) and never a blank path."""
+    from softae.config import loader
+    from softae.core.project_arg import BlankProjectError
+
+    monkeypatch.setattr(loader, "data_project_dir", _never)
+    with pytest.raises(BlankProjectError):
+        R._resolve_project(value)

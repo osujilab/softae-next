@@ -22,8 +22,8 @@ from softae.config import loader
 from softae.core import data_store as data_store_mod
 from softae.tools import board_baseline, commission
 from softae.tools.commission_common import EXIT_FAILED, EXIT_OK
-
-EMPTY_VALUES = ["", "   "]
+from tests.project_guard import EMPTY_VALUES, install_store_guard
+from tests.project_guard import exit_code as _exit_code
 
 
 @pytest.fixture
@@ -33,32 +33,7 @@ def opened(tmp_path, monkeypatch):
     The guard raises before constructing anything outside ``tmp_path``, so no test here
     can create or open a store elsewhere, whatever the code under test resolves to.
     """
-    # A whitespace --project is a relative path; keep whatever it resolves to here.
-    monkeypatch.chdir(tmp_path)
-    default = tmp_path / "default"
-    monkeypatch.setattr(loader, "data_project_dir", lambda: str(default))
-    root = tmp_path.resolve()
-    paths: list[Path] = []
-    real = data_store_mod.DataStore
-
-    class GuardedStore(real):
-        def __init__(self, project_dir, *args, **kwargs):
-            resolved = Path(project_dir).expanduser().resolve()
-            if not resolved.is_relative_to(root):
-                raise AssertionError(f"store opened outside tmp_path: {resolved}")
-            paths.append(resolved)
-            super().__init__(project_dir, *args, **kwargs)
-
-    monkeypatch.setattr(data_store_mod, "DataStore", GuardedStore)
-    return default, paths
-
-
-def _exit_code(main, argv: list[str]) -> int:
-    """The process exit code *argv* produces, whether returned or raised."""
-    try:
-        return int(main(argv))
-    except SystemExit as exc:
-        return int(exc.code)
+    return install_store_guard(monkeypatch, tmp_path)
 
 
 # ── the instruments, proved first ────────────────────────────────────────────

@@ -41,6 +41,8 @@ from softae.tools.env_hold import (
     install_handlers,
     main,
 )
+from tests.project_guard import EMPTY_VALUES, install_store_guard
+from tests.project_guard import exit_code as _exit_code
 
 # ── Fixtures and fakes ───────────────────────────────────────────────────────
 
@@ -853,3 +855,73 @@ def test_an_unreadable_pv_renders_as_dashes_never_as_zero():
     assert "--C" in line
     assert "0.0%" not in line
     assert "[0:15:00]" in line
+
+
+# ── --project given but blank: refused, nothing opened ──────────────────────
+# Before the shared rule, "" fell back to the production store and "   " built a
+# store in the current directory -- for `hold --execute`, only after the prompt,
+# `create_manager` and the rig peek. The guard redirects the default into tmp_path.
+
+@pytest.fixture()
+def guarded(tmp_path, monkeypatch):
+    return install_store_guard(monkeypatch, tmp_path)
+
+
+def _forbid_rig(monkeypatch) -> list[str]:
+    """Patch the prompt, the peek, the manager and the claim to record and raise.
+
+    Recorded as well as raised because ``_cmd_hold`` wraps ``create_manager`` in
+    ``except Exception``: a raise alone could be swallowed into an exit code.
+    """
+    reached: list[str] = []
+
+    def _never(what):
+        def _boom(*_a, **_k):
+            reached.append(what)
+            raise AssertionError(f"{what}: reached past the --project check")
+        return _boom
+
+    monkeypatch.setattr("builtins.input", _never("input"))
+    monkeypatch.setattr("softae.core.run_lock.foreign_run_lock",
+                        _never("foreign_run_lock"))
+    monkeypatch.setattr("softae.drivers.factory.create_manager",
+                        _never("create_manager"))
+    monkeypatch.setattr("softae.core.rig_session.held_rig_session",
+                        _never("held_rig_session"))
+    return reached
+
+
+def _assert_refused(code, err, guarded, tmp_path, reached) -> None:
+    default, paths = guarded
+    assert reached == []
+    assert code == EXIT_FAILED
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1, lines
+    assert "--project" in lines[0]
+    assert paths == [], f"a store was opened: {paths}"
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_env_hold_hold_project_empty_refused_before_prompt_and_rig_peek(
+        guarded, tmp_path, monkeypatch, capsys, value):
+    reached = _forbid_rig(monkeypatch)
+    code = _exit_code(main, ["hold", "--rh", "45", "--execute", "--project", value])
+    _assert_refused(code, capsys.readouterr().err, guarded, tmp_path, reached)
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_env_hold_plan_project_empty_refused(guarded, tmp_path, monkeypatch, capsys,
+                                             value):
+    reached = _forbid_rig(monkeypatch)
+    code = _exit_code(main, ["plan", "--rh", "45", "--project", value])
+    _assert_refused(code, capsys.readouterr().err, guarded, tmp_path, reached)
+
+
+def test_env_hold_open_store_project_omitted_mock_opens_mock_subdirectory(guarded):
+    default, paths = guarded
+    store, project = env_hold._open_store(_args("hold", "--rh", "45", "--mock"))
+    store.close()
+    assert project == str(default / "mock")
+    assert paths == [(default / "mock").resolve()]

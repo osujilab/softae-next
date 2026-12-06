@@ -32,6 +32,7 @@ from typing import Any
 
 import structlog
 
+from softae.core import project_arg
 from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 from softae.core.thickness_series import (
     DEFAULT_MAX_CORRELATION,
@@ -57,7 +58,7 @@ def _open_store(args):
     from softae.config import loader
     from softae.core.data_store import DataStore
 
-    project = args.project or loader.data_project_dir()
+    project = project_arg.resolve(args.project)
     return DataStore(project, db_filename=loader.data_db_filename())
 
 
@@ -634,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    project_arg.given_or_exit(args.project, exit_code=EXIT_FAILED)
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

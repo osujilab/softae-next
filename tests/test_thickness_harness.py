@@ -13,6 +13,8 @@ import pytest
 from softae.core.data_store import DataStore
 from softae.core.thickness_series import plan_series
 from softae.tools import thickness as cli
+from tests.project_guard import EMPTY_VALUES, install_store_guard
+from tests.project_guard import exit_code as _exit_code
 
 
 @pytest.fixture
@@ -366,3 +368,41 @@ class TestCLI:
 
     # Channel syntax and its refusals are covered through `plan` in
     # tests/test_tool_channel_parsing.py, beside every other tool's.
+
+
+# ── --project given but blank: refused, nothing opened ──────────────────────
+# Before the shared rule, "" fell back to the production store and "   " built a
+# store in the current directory. The guard redirects the default into tmp_path
+# and refuses any store outside it, so neither can escape this test.
+
+@pytest.fixture
+def guarded(tmp_path, monkeypatch):
+    return install_store_guard(monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_thickness_list_project_empty_refused(guarded, tmp_path, capsys, value):
+    default, paths = guarded
+    code = _exit_code(cli.main, ["list", "--project", value])
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_FAILED
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1, lines
+    assert "--project" in lines[0]
+    assert paths == [], f"a store was opened: {paths}"
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()
+
+
+def test_thickness_list_project_surrounding_whitespace_uses_stripped_path(
+        guarded, tmp_path):
+    default, paths = guarded
+    assert _exit_code(cli.main, ["list", "--project", "  named  "]) == cli.EXIT_OK
+    assert paths == [(tmp_path / "named").resolve()]
+    assert not default.exists()
+
+
+def test_thickness_list_project_omitted_opens_default(guarded):
+    default, paths = guarded
+    assert _exit_code(cli.main, ["list"]) == cli.EXIT_OK
+    assert paths == [default.resolve()]

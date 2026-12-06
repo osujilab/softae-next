@@ -16,6 +16,7 @@ from typing import Any
 
 import structlog
 
+from softae.core import project_arg
 from softae.core.channel_spec import ChannelSpecError, parse_channel_spec
 
 #: One logger object for the hub and every sibling, named as the hub's always was, so a
@@ -66,13 +67,18 @@ def _given_but_empty(option: str, text: str | None, absent_means: str, *,
 
 
 def _project_given_but_empty(args) -> bool:
-    """:func:`_given_but_empty` for ``--project``: the one rule :func:`_open_store`
-    applies, callable before it by a subcommand that opens its store late (``run``)."""
+    """True, after one stderr line, if ``--project`` was typed with nothing in it: the
+    shared :mod:`~softae.core.project_arg` rule :func:`_open_store` applies, callable
+    before it by a subcommand that opens its store late (``run``)."""
     if args.project is None:
         return False
-    return _given_but_empty("--project", args.project,
-                            f"the store is then {_default_project(args)}",
-                            name="a project directory")
+    try:
+        project_arg.given(args.project,
+                          absent_means=f"the store is then {_default_project(args)}")
+    except project_arg.BlankProjectError as exc:
+        print(exc, file=sys.stderr)
+        return True
+    return False
 
 
 def _open_store(args):
@@ -97,23 +103,13 @@ def _open_store(args):
 
     if _project_given_but_empty(args):
         raise SystemExit(EXIT_FAILED)
-    project = _default_project(args) if args.project is None else args.project.strip()
+    project = project_arg.resolve(args.project, mock=getattr(args, "mock", False))
     return DataStore(project, db_filename=loader.data_db_filename()), project
 
 
 def _default_project(args) -> str:
     """``[data] project_dir``, or its ``mock`` subdirectory for a ``--mock`` run."""
-    from softae.config import loader
-
-    project = loader.data_project_dir()
-    # A --mock run writes synthetic spectra tagged exactly like real ones. Landing
-    # those in the production store would let a later `derive` build a calibration
-    # from simulated data with nothing in the record to say so — which happened
-    # once during development and had to be deleted by hand. Dry runs get their
-    # own store unless a project is named explicitly.
-    if getattr(args, "mock", False):
-        project = str(Path(project).expanduser() / "mock")
-    return project
+    return project_arg.default_project(mock=getattr(args, "mock", False))
 
 
 def _r19_warning(re_connection: str) -> str:

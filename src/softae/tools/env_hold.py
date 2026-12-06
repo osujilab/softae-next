@@ -50,7 +50,6 @@ import sys
 import textwrap
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable
 
 import structlog
@@ -157,18 +156,15 @@ def duration_s(args) -> float | None:
 def _open_store(args):
     """The project store, defaulting to the one the GUI and campaigns already use.
 
-    ``--mock`` writes to an isolated ``<project>/mock`` store. Copied from
-    ``tools/equilibration._open_store`` rather than imported: that module is on
-    this claim's NOT-touched list, and the rule is four lines.
+    ``--mock`` writes to an isolated ``<project>/mock`` store. A blank
+    ``--project`` raises :class:`~softae.core.project_arg.BlankProjectError`.
     """
     from softae.config import loader
+    from softae.core import project_arg
     from softae.core.data_store import DataStore
 
-    project = getattr(args, "project", None)
-    if not project:
-        project = loader.data_project_dir()
-        if getattr(args, "mock", False):
-            project = str(Path(project).expanduser() / "mock")
+    project = project_arg.resolve(getattr(args, "project", None),
+                                  mock=getattr(args, "mock", False))
     return DataStore(project, db_filename=loader.data_db_filename()), project
 
 
@@ -762,8 +758,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from softae.core import project_arg
+
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    project_arg.given_or_exit(args.project, exit_code=EXIT_FAILED,
+                              absent_means=project_arg.MOCK_ABSENT)
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

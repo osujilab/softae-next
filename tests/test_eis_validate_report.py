@@ -13,6 +13,7 @@ import sqlite3
 import pytest
 
 from softae.tools import eis_validate_report as R
+from tests.project_guard import EMPTY_VALUES, exit_code, install_store_guard
 
 # ── Builders ─────────────────────────────────────────────────────────────────
 
@@ -1151,6 +1152,50 @@ def test_quantiles_and_median_on_small_samples():
     assert R._quantile([0.0, 1.0, 2.0, 3.0], 0.5) == pytest.approx(1.5)
     assert R.describe([]).n == 0
     assert R.describe([float("nan"), None]).median is None
+
+
+# ── --project given but blank: refused, never read as the default ────────────
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_eis_validate_report_project_empty_refused(tmp_path, monkeypatch, capsys,
+                                                   value):
+    """``report --project ""`` used to read the production store, and ``"   "`` a
+    database under the current directory; both now refuse with one line."""
+    from softae.tools import eis_validate as V
+
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(V.main, ["report", "--validation-name", "blank",
+                              "--project", value])
+
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == V.EXIT_FAILED
+    assert len(lines) == 1 and "--project" in lines[0], lines
+    assert paths == []
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_eis_validate_resolve_project_blank_raises(monkeypatch, value):
+    """The backstop for a caller that bypasses ``main``: an exception, never the
+    configured default and never the current directory."""
+    from softae.config import loader
+    from softae.core.project_arg import BlankProjectError
+
+    monkeypatch.setattr(loader, "data_project_dir",
+                        lambda: pytest.fail("blank read as absent"))
+    with pytest.raises(BlankProjectError, match="--project"):
+        R.resolve_project(value)
+
+
+def test_eis_validate_resolve_project_given_and_absent_unchanged(tmp_path,
+                                                                monkeypatch):
+    """The control for the backstop: a name is used stripped, absence defaults."""
+    from softae.config import loader
+
+    monkeypatch.setattr(loader, "data_project_dir", lambda: str(tmp_path / "dflt"))
+    assert R.resolve_project(f"  {tmp_path / 'named'}  ") == tmp_path / "named"
+    assert R.resolve_project(None) == tmp_path / "dflt"
 
 
 def _status(verdict: R.Verdict, prefix: str) -> str:

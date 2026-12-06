@@ -66,6 +66,8 @@ from softae.workflows.equilibration import (
     ProgressEvent,
     project_duration,
 )
+from tests.project_guard import EMPTY_VALUES, install_store_guard
+from tests.project_guard import exit_code as _exit_code
 
 
 @pytest.fixture()
@@ -2572,3 +2574,75 @@ class TestRigClaim:
 
         assert EXIT_BUSY == ENV_HOLD_BUSY == CAMPAIGN_BUSY == 4
         assert EXIT_BUSY not in (EXIT_OK, EXIT_FAILED, EXIT_DECLINED)
+
+
+# ── --project given but blank: refused, nothing opened ──────────────────────
+# Before the shared rule, "" fell back to the production store and "   " built a
+# store in the current directory -- for `run --execute`, only inside the rig claim,
+# after both prompts. The guard redirects the default into tmp_path.
+
+@pytest.fixture()
+def guarded(tmp_path, monkeypatch):
+    return install_store_guard(monkeypatch, tmp_path)
+
+
+def _forbid_rig(monkeypatch) -> list[str]:
+    """Patch the prompts, the peek, the manager and the claim to record and raise.
+
+    Recorded as well as raised because ``_cmd_run`` wraps ``create_manager`` in
+    ``except Exception``: a raise alone could be swallowed into an exit code.
+    Patched after the autouse ``rig_lock_is_never_the_real_one``, so these win.
+    """
+    reached: list[str] = []
+
+    def _forbidden(what):
+        def _boom(*_a, **_kw):
+            reached.append(what)
+            raise AssertionError(f"{what}: reached past the --project check")
+        return _boom
+
+    monkeypatch.setattr("builtins.input", _forbidden("input"))
+    monkeypatch.setattr("softae.core.run_lock.foreign_run_lock",
+                        _forbidden("foreign_run_lock"))
+    monkeypatch.setattr("softae.drivers.factory.create_manager",
+                        _forbidden("create_manager"))
+    monkeypatch.setattr("softae.core.rig_session.held_rig_session",
+                        _forbidden("held_rig_session"))
+    return reached
+
+
+def _assert_refused(code, err, guarded, tmp_path, reached) -> None:
+    default, paths = guarded
+    assert reached == []
+    assert code == EXIT_FAILED
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1, lines
+    assert "--project" in lines[0]
+    assert paths == [], f"a store was opened: {paths}"
+    assert not default.exists()
+    assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_equilibration_run_project_empty_refused_before_peek_and_prompt(
+        guarded, tmp_path, monkeypatch, capsys, value):
+    reached = _forbid_rig(monkeypatch)
+    code = _exit_code(main, ["run", "--channels", "1-2", "--execute",
+                             "--project", value])
+    _assert_refused(code, capsys.readouterr().err, guarded, tmp_path, reached)
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_equilibration_fit_project_empty_refused(guarded, tmp_path, monkeypatch,
+                                                 capsys, value):
+    reached = _forbid_rig(monkeypatch)
+    code = _exit_code(main, ["fit", "--run", "R1", "--project", value])
+    _assert_refused(code, capsys.readouterr().err, guarded, tmp_path, reached)
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_equilibration_plan_project_empty_refused(guarded, tmp_path, monkeypatch,
+                                                  capsys, value):
+    reached = _forbid_rig(monkeypatch)
+    code = _exit_code(main, ["plan", "--project", value])
+    _assert_refused(code, capsys.readouterr().err, guarded, tmp_path, reached)
