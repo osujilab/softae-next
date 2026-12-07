@@ -243,6 +243,7 @@ def spec_from_dict(data: dict[str, Any], *, source: str = "<dict>") -> Any:
         check_pinning(spec)
     except PinnedRecipeError as exc:
         raise SpecLoadError(f"{source}: {exc}") from exc
+    _check_cure_limits(spec, source)
     # `campaign=` rather than `name=`: the key states what kind of identifier it
     # is, matching every other campaign log line in the codebase (T1.7).
     # `recipe_pinned` / `n_searched_axes` so a DataStore reader can tell a
@@ -255,6 +256,23 @@ def spec_from_dict(data: dict[str, Any], *, source: str = "<dict>") -> Any:
         n_searched_axes=len(searched_axes(spec)),
     )
     return spec
+
+
+def _check_cure_limits(spec: Any, source: str) -> None:
+    """Refuse a ``cure_temp_C`` the heater would refuse — now, not after the cast.
+
+    The driver checks a setpoint only when it writes one, which for an anneal is
+    after the board has been cast. Here rather than in the run-plan codec so
+    ``decode_run_plan`` stays free of config; and it acts only on a phase that
+    sets ``cure_temp_C`` (the limits are not even read otherwise), so no spec
+    without that override is affected. The limits are config reads, never an
+    instrument (:func:`~softae.core.anneal_override.cure_setpoint_limits`).
+    """
+    from softae.core.anneal_override import cure_limit_problems
+
+    problems = cure_limit_problems(getattr(spec, "run_plan", None))
+    if problems:
+        raise SpecLoadError(f"{source}: " + "; ".join(problems))
 
 
 def _pop_explicit_none(

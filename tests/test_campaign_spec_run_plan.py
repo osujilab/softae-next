@@ -600,6 +600,127 @@ class TestHoldS:
         assert spec.run_plan.phases[1].hold_s == 28800.0
 
 
+# ── The cure's temperature and ramp cross the boundary ───────────────────────
+
+ANNEAL_110 = {"kind": "anneal", "scope": "per_batch", "anneal_task": "anneal_110C_2h"}
+
+
+class TestCureOverrides:
+    """``cure_temp_C`` and ``ramp_C_per_min``: typed, beside ``hold_s``.
+
+    ``docs/SubAgent docs/anneal_override_spec.md`` §2. ``anneal_params`` stays
+    unwritable — the two refusals in :class:`TestEncoderRefusals` and
+    :class:`TestHoldS` are kept and stay true.
+    """
+
+    def test_encode_typed_cure_override_representable_where_anneal_params_is_not(self):
+        """One number, two spellings: only the typed one has a key in the file."""
+        from softae.core.campaign_spec_fields import UNREPRESENTABLE
+
+        def _plan(**anneal_kw):
+            return RunPlan((
+                RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+                RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                         anneal_task="anneal_110C_2h", **anneal_kw)))
+
+        typed = encode_run_plan(_plan(cure_temp_C=95.0))
+        free = encode_run_plan(_plan(anneal_params={"target_temp_C": 95.0}))
+
+        assert typed["phases"][1]["cure_temp_C"] == 95.0
+        assert free is UNREPRESENTABLE
+
+    def test_round_trip_cure_temp_and_ramp_on_anneal_phase_identical(self):
+        plan = RunPlan((
+            RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+            RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                     anneal_task="anneal_110C_2h", hold_s=3600.0,
+                     cure_temp_C=95.0, ramp_C_per_min=2.0,
+                     conditions=PhaseSetpoints("anneal", 25.0)),
+        ))
+
+        table = encode_run_plan(plan)
+
+        assert table["phases"][1]["cure_temp_C"] == 95.0
+        assert table["phases"][1]["ramp_C_per_min"] == 2.0
+        assert decode_run_plan(table) == plan
+        assert spec_from_dict(spec_to_dict(_spec_with(plan))).run_plan == plan
+
+    def test_encoder_absent_cure_keys_not_written(self):
+        """Absence is how "the task's own value" is spelled; nothing is written."""
+        plan = RunPlan((
+            RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+            RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                     anneal_task="anneal_110C_2h", hold_s=3600.0),
+        ))
+
+        table = encode_run_plan(plan)["phases"][1]
+
+        assert "cure_temp_C" not in table and "ramp_C_per_min" not in table
+        assert set(table) == {"kind", "scope", "anneal_task", "hold_s"}
+
+    @pytest.mark.parametrize("key, value", [("cure_temp_C", 95.0),
+                                            ("ramp_C_per_min", 2.0)])
+    def test_decode_cure_temp_on_measure_phase_refused(self, key, value):
+        with pytest.raises(SpecLoadError) as exc:
+            spec_from_dict({**MINIMAL, "run_plan": _phases(
+                {"kind": "measure", "scope": "per_batch", key: value})})
+
+        assert f"names a '{key}'" in str(exc.value)
+        assert "never reach the chamber" in str(exc.value)
+
+    @pytest.mark.parametrize("value", ["2C/min", True])
+    def test_decode_non_numeric_ramp_refused(self, value):
+        with pytest.raises(SpecLoadError, match="'ramp_C_per_min' must be a number"):
+            spec_from_dict({**MINIMAL, "run_plan": _phases(
+                {**ANNEAL_110, "ramp_C_per_min": value})})
+
+    def test_decode_ramp_zero_surfaces_run_phase_refusal(self):
+        with pytest.raises(SpecLoadError) as exc:
+            spec_from_dict({**MINIMAL, "run_plan": _phases(
+                {**ANNEAL_110, "ramp_C_per_min": 0})})
+
+        assert "phase #2 (anneal)" in str(exc.value)
+        assert "ramp_C_per_min must be positive" in str(exc.value)
+
+    @pytest.mark.parametrize("key", ["hold_s", "cure_temp_C"])
+    def test_decode_nonfinite_cure_value_surfaces_run_phase_refusal(self, key):
+        """``nan`` is legal TOML; the file must not carry it to the heater."""
+        with pytest.raises(SpecLoadError, match=f"{key} must be a finite number"):
+            spec_from_dict({**MINIMAL, "run_plan": _phases(
+                {**ANNEAL_110, key: float("nan")})})
+
+    def test_loaded_file_cure_temp_and_ramp_reach_the_plan(self, tmp_path):
+        """Through a real TOML file and the real loader — the file is the point."""
+        from softae.core.campaign_spec_io import load_campaign_spec
+
+        path = tmp_path / "cure.toml"
+        path.write_text(
+            'name = "c"\n'
+            "[parameter_space.vol_p0]\n"
+            'type = "float"\nlow = 5.0\nhigh = 30.0\n'
+            "[[run_plan.phases]]\n"
+            'kind = "formulate"\nscope = "per_sample"\n'
+            "[[run_plan.phases]]\n"
+            'kind = "anneal"\nscope = "per_batch"\n'
+            'anneal_task = "anneal_110C_2h"\n'
+            "cure_temp_C = 95.0\nramp_C_per_min = 2.0\n",
+            encoding="utf-8")
+
+        anneal = load_campaign_spec(path).run_plan.phases[1]
+
+        assert (anneal.cure_temp_C, anneal.ramp_C_per_min, anneal.hold_s) == \
+            (95.0, 2.0, None)
+        assert anneal.cure_overrides() == {"target_temp_C": 95.0,
+                                           "ramp_rate_C_per_min": 2.0}
+
+
+def _spec_with(plan: RunPlan):
+    """A loaded MINIMAL spec carrying *plan* — for the full spec round trip."""
+    spec = spec_from_dict(MINIMAL)
+    spec.run_plan = plan
+    return spec
+
+
 # ─────────────────────── the campaign-level [conditions] baseline (T11.28) ───────────────────────
 
 class TestTheBaselineConditionsCodec:

@@ -15,20 +15,25 @@ The file shape is one ``[run_plan]`` table carrying a ``phases`` array::
     [[run_plan.phases]]
     kind  = "anneal"
     scope = "per_batch"
-    anneal_task = "anneal_85C_8h"
-    hold_s      = 28800.0        # the cure; the task's own hold if omitted
+    anneal_task    = "anneal_85C_8h"
+    hold_s         = 28800.0     # the cure's duration; the task's own if omitted
+    cure_temp_C    = 95.0        # the cure's temperature; the task's own if omitted
+    ramp_C_per_min = 2.0         # the ramp to it; the task's own if omitted
       [run_plan.phases.conditions]
       name            = "anneal"
       temp_setpoint_C = 25.0     # what the chamber RESTORES to after the hold
       rh_setpoint_pct = 20.0
 
-``hold_s`` is the file's only per-run override of a catalog anneal task, and it
-is one typed float rather than a free table for the reason the decoder never
-guesses: handed ``hold_time_sec = 3600`` a dict-shaped override cannot tell a
-typo from a future key. ``anneal_params`` stays unwritable for exactly that
-reason — an encoder meeting one answers ``UNREPRESENTABLE``. Note the
-``conditions`` temperature above is the **restore** target, not the cure; the
-deposition engine warns when the two are equal.
+``hold_s``, ``cure_temp_C`` and ``ramp_C_per_min`` are the file's only per-run
+overrides of a catalog anneal task, each one typed float rather than a free
+table for the reason the decoder never guesses: handed ``hold_time_sec = 3600``
+a dict-shaped override cannot tell a typo from a future key. Each is written
+only when set, and :class:`~softae.core.run_plan.RunPhase` refuses one that is
+not finite, not positive, or also said in ``anneal_params``. ``anneal_params``
+stays unwritable for exactly that reason — an encoder meeting one answers
+``UNREPRESENTABLE``. Note the ``conditions`` temperature above is the
+**restore** target, not the cure; the deposition engine warns when the two are
+equal.
 
 This module obeys :mod:`softae.core.campaign_spec_fields`'s asymmetry rule
 verbatim — *"an encoder may answer* ``UNREPRESENTABLE`` *and be silently omitted,
@@ -40,7 +45,8 @@ same reason the axis keys of a composition are all written out:
   the whole plate at once. Those are different physical processes, and guessing
   between them would silently run the one nobody wrote down.
 * **A key that cannot reach the instrument is refused, not ignored** — an
-  ``anneal_task`` or a ``hold_s`` on a phase that does not anneal, a
+  ``anneal_task``, ``hold_s``, ``cure_temp_C`` or ``ramp_C_per_min`` on a
+  phase that does not anneal, a
   ``[measurement]`` block on a phase that does not measure (the last refused by
   :meth:`~softae.core.run_plan.RunPhase.__post_init__` itself, whose message is
   surfaced rather than restated).
@@ -108,6 +114,7 @@ import structlog
 from softae.core.measurement_spec import MeasurementSpec
 from softae.core.phase_setpoints import PhaseSetpoints
 from softae.core.run_plan import (
+    CURE_OVERRIDE_PARAMS,
     DEFAULT_ANNEAL_TASK,
     PhaseKind,
     PhaseScope,
@@ -144,9 +151,19 @@ RUN_PLAN_WHY_NOT = (
 #: The one key a ``[run_plan]`` table carries. The phases are the plan.
 _PLAN_KEYS = frozenset({"phases"})
 
+#: The typed per-run overrides of a catalog anneal task a phase may carry, and
+#: what only an ANNEAL phase does with each — the decoder's words for refusing
+#: one elsewhere. Keyed exactly as :data:`CURE_OVERRIDE_PARAMS`.
+_CURE_KEY_ACTS = {
+    "hold_s": "holds at temperature for a stated duration",
+    "cure_temp_C": "commands a cure temperature",
+    "ramp_C_per_min": "ramps the heater to its cure",
+}
+assert set(_CURE_KEY_ACTS) == set(CURE_OVERRIDE_PARAMS)
+
 _PHASE_KEYS = frozenset(
-    {"kind", "scope", "anneal_task", "hold_s", "conditions", "settle",
-     "measurement"})
+    {"kind", "scope", "anneal_task", "conditions", "settle", "measurement"}
+    | set(CURE_OVERRIDE_PARAMS))
 
 #: The two axes a phase may drive. Absent means ``None`` means *not driven*.
 _CONDITION_AXES = ("temp_setpoint_C", "rh_setpoint_pct")
@@ -256,8 +273,9 @@ def _phase_to_table(phase: RunPhase) -> dict[str, Any]:
     table: dict[str, Any] = {"kind": phase.kind.value, "scope": phase.scope.value}
     if phase.kind is PhaseKind.ANNEAL:
         table["anneal_task"] = str(phase.anneal_task)
-        if phase.hold_s is not None:
-            table["hold_s"] = float(phase.hold_s)
+        for key in CURE_OVERRIDE_PARAMS:        # written only when set
+            if (value := getattr(phase, key)) is not None:
+                table[key] = float(value)
     elif str(phase.anneal_task) != DEFAULT_ANNEAL_TASK:
         raise _NotWritable(
             f"{phase.kind.name} names anneal_task={phase.anneal_task!r}, which "
@@ -374,13 +392,17 @@ def _phase_from_dict(row: Any, index: int) -> RunPhase:
             raise ValueError(
                 f"phase #{index}: 'anneal_task' must be the name of a catalog task")
         kwargs["anneal_task"] = task
-    if "hold_s" in row:
+    for key in CURE_OVERRIDE_PARAMS:
+        if key not in row:
+            continue
         if kind is not PhaseKind.ANNEAL:
             raise ValueError(
-                f"phase #{index} ({kind.value}) names a 'hold_s'; only an "
-                f"ANNEAL phase holds at temperature for a stated duration, so "
-                f"it would be accepted here and never reach the chamber")
-        kwargs["hold_s"] = _number(row["hold_s"], f"phase #{index}: 'hold_s'")
+                f"phase #{index} ({kind.value}) names a '{key}'; only an "
+                f"ANNEAL phase {_CURE_KEY_ACTS[key]}, so it would be accepted "
+                f"here and never reach the chamber")
+        # Finiteness and positivity are RunPhase's, surfaced below with this
+        # phase's prefix: one rule for a file, a Python caller and a panel.
+        kwargs[key] = _number(row[key], f"phase #{index}: '{key}'")
     if "conditions" in row:
         kwargs["conditions"] = _conditions_from_dict(row["conditions"], index)
     if "settle" in row:

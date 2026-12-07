@@ -840,6 +840,52 @@ def test_conditions_disagreeing_leaves_task_temperature_on_the_wire():
     assert write_sp.params["T_SP"] == 65.0             # the restore, from the phase
 
 
+# ── Per-run cure temperature and ramp (anneal_override_spec.md §2) ───────────
+
+
+def test_emitter_cure_temp_override_reaches_anneal_step():
+    """THE CONTROL: both arms, or the assertion could not have failed.
+
+    The task says 150; the run says 95. Without the override the same plan
+    emits 150, so a ``== 95.0`` that passed by accident (an emitter ignoring
+    the field and a fixture already at 95) is ruled out. The timeout is the
+    hold's business, not the temperature's, so it must not move.
+    """
+    overridden = _emitted_anneal(_anneal_plan(cure_temp_C=95.0))
+    inherited = _emitted_anneal(_anneal_plan())
+
+    assert overridden.params["target_temp_C"] == 95.0
+    assert inherited.params["target_temp_C"] == 150
+    assert overridden.timeout_s == inherited.timeout_s
+    # Everything else is still the task's.
+    assert overridden.params["hold_time_s"] == 300
+    assert overridden.params["ramp_rate_C_per_min"] == 300
+
+
+def test_emitter_ramp_override_reaches_anneal_step():
+    overridden = _emitted_anneal(_anneal_plan(ramp_C_per_min=2.0, hold_s=3600.0))
+    inherited = _emitted_anneal(_anneal_plan(hold_s=3600.0))
+
+    assert overridden.params["ramp_rate_C_per_min"] == 2.0
+    assert inherited.params["ramp_rate_C_per_min"] == 300
+    # hold_s still lands before the ceiling is derived, beside the ramp.
+    assert overridden.timeout_s == 16_200.0
+
+
+def test_emitter_cure_override_equal_to_rest_temp_warns():
+    """The rest-equals-cure warning reads the EMITTED step, so the override
+    moves it: rest 95 trips it under a 95 override, and rest 150 (the task's
+    own temperature) no longer does."""
+    _, equal = _rest_warnings(_anneal_plan(
+        cure_temp_C=95.0, conditions=PhaseSetpoints("cure", 95.0, 20.0)))
+    _, at_task_temp = _rest_warnings(_anneal_plan(
+        cure_temp_C=95.0, conditions=PhaseSetpoints("cooldown", 150.0, 20.0)))
+
+    assert len(equal) == 1
+    assert equal[0]["temp_C"] == 95.0
+    assert at_task_temp == []
+
+
 # ── Refusing a named task the catalog does not hold ──────────────────────────
 #
 # The engine used to test membership and drop the step. A plan naming a flush

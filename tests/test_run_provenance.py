@@ -203,6 +203,67 @@ def test_provenance_stocks_absent_by_default(tmp_path) -> None:
         _write(tmp_path / "run").read_text(encoding="utf-8"))
 
 
+# ── Anneal ───────────────────────────────────────────────────────────────────
+
+ANNEAL_TASK = "anneal_110C_2h"
+
+
+def _anneal_tasks() -> TaskCatalog:
+    cat = _tasks()
+    cat.add(Task(name=ANNEAL_TASK, instrument="temp_controller", method="anneal",
+                 timeout_s=10200.0,
+                 params={"target_temp_C": 110, "hold_time_s": 7200,
+                         "ramp_rate_C_per_min": 4, "tolerance": 1.0}))
+    return cat
+
+
+def _plan_spec(*phases):
+    from softae.core.autonomous_wiring import CampaignSpec
+    from softae.core.run_plan import PhaseKind, PhaseScope, RunPhase, RunPlan
+
+    return CampaignSpec(
+        name="provenance_probe", channels=(1, 2),
+        parameter_space={"vol_p0": {"type": "float", "low": 5.0, "high": 30.0}},
+        run_plan=RunPlan((RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+                          *phases)),
+    )
+
+
+def test_run_provenance_schema_version_is_three() -> None:
+    """3 — the optional ``anneal`` block."""
+    assert SCHEMA_VERSION == 3
+
+
+def test_run_provenance_anneal_block_records_effective_and_overridden(tmp_path) -> None:
+    from softae.core.run_plan import PhaseKind, PhaseScope, RunPhase
+
+    spec = _plan_spec(RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                               anneal_task=ANNEAL_TASK, cure_temp_C=95.0,
+                               ramp_C_per_min=2.0))
+    loaded = json.loads(_write(tmp_path / "run", spec=spec, tasks=_anneal_tasks())
+                        .read_text(encoding="utf-8"))
+    assert loaded["anneal"] == [{
+        "phase": 2, "task": ANNEAL_TASK, "task_resolved": True,
+        "effective": {"target_temp_C": 95.0, "hold_time_s": 7200.0,
+                      "ramp_rate_C_per_min": 2.0},
+        "overridden": ["cure_temp_C", "ramp_C_per_min"],
+        "timeout_s": 20700.0,
+    }]
+    assert set(loaded) == PROMISED_KEYS | {"anneal"}
+    assert loaded["schema_version"] == 3
+
+
+def test_run_provenance_no_anneal_phase_writes_no_anneal_key(tmp_path) -> None:
+    from softae.core.run_plan import PhaseKind, PhaseScope, RunPhase
+
+    spec = _plan_spec(RunPhase(PhaseKind.MEASURE, PhaseScope.PER_BATCH))
+    for kwargs in ({"spec": spec}, {}):           # with a plan, and with none
+        loaded = json.loads(_write(tmp_path / "run", tasks=_anneal_tasks(),
+                                   **kwargs).read_text(encoding="utf-8"))
+        assert "anneal" not in loaded
+        assert set(loaded) == PROMISED_KEYS
+
+
 # ── Workflow serialisation ───────────────────────────────────────────────────
 
 def test_serialise_workflow_keeps_step_lists_separate() -> None:

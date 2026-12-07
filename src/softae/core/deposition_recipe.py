@@ -806,14 +806,12 @@ def build_recipe_deposition_workflow(
         step = _require_task(
             catalog, rp.anneal_task, phase=f"anneal phase over {where}",
         ).to_step(f"anneal_ch{ch}" if ch is not None else "anneal_all")
-        if rp.anneal_params:
-            step = step.with_params(**dict(rp.anneal_params))
-        if rp.hold_s is not None:
-            # BEFORE the ceiling is derived, and the order is the safety claim:
-            # `anneal_timeout_s` reads the *emitted step's* params, so a hold
-            # written after it would run under the task's hand-set ceiling and
-            # be aborted partway through.
-            step = step.with_params(hold_time_s=float(rp.hold_s))
+        # The run's overrides (anneal_params, hold_s, cure_temp_C,
+        # ramp_C_per_min), BEFORE the ceiling is derived, and the order is the
+        # safety claim: `anneal_timeout_s` reads the *emitted step's* params,
+        # so a hold written after it would run under the task's hand-set
+        # ceiling and be aborted partway through.
+        step = step.with_params(**rp.cure_overrides())
         # Derive the ceiling from the hold actually requested, so a long anneal
         # cannot be aborted partway by a task's short hand-set timeout.
         step = step.with_timeout(anneal_timeout_s(step.params, step.timeout_s))

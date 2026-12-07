@@ -35,6 +35,8 @@ campaign path instead.
 
 from __future__ import annotations
 
+import math
+import numbers
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping
@@ -61,11 +63,37 @@ __all__ = [
     "RunPhase",
     "RunPlan",
     "SettlePlan",
+    "CURE_OVERRIDE_PARAMS",
     "DEFAULT_ANNEAL_TASK",
 ]
 
 #: Catalog task used for an anneal phase when none is named.
 DEFAULT_ANNEAL_TASK = "anneal_150C_5min"
+
+#: Each typed per-run override of a catalogued anneal task, and the task param
+#: it replaces on the emitted step. The typed name is the file key; the value is
+#: the driver's. One table, so the refusals, :meth:`RunPhase.cure_overrides`
+#: and the codec cannot disagree about which fields exist.
+CURE_OVERRIDE_PARAMS: Mapping[str, str] = {
+    "hold_s": "hold_time_s",
+    "cure_temp_C": "target_temp_C",
+    "ramp_C_per_min": "ramp_rate_C_per_min",
+}
+
+#: Per typed field: its noun, what only ANNEAL does with it, and why zero or
+#: less is not a value. Wording for ``hold_s`` is the wording it always had.
+_CURE_FIELD_WORDS: Mapping[str, tuple[str, str, str]] = {
+    "hold_s": (
+        "hold", "holds at temperature for a stated duration",
+        "a hold of no time is not a cure, and 'no hold stated' is spelled None"),
+    "cure_temp_C": (
+        "cure temperature", "commands a cure temperature",
+        "the task's own temperature is spelled by omitting the key (None)"),
+    "ramp_C_per_min": (
+        "ramp", "ramps the heater to its cure",
+        "the driver reads 0 as \"step the setpoint, no ramp\" and an override "
+        "cannot spell that; omit the key (None) to use the task's ramp"),
+}
 
 
 class PhaseKind(Enum):
@@ -294,6 +322,38 @@ def _task_cure_temp_C(catalog: "TaskCatalog | None", task_name: str) -> Any | No
     return getattr(catalog.get(task_name), "params", {}).get("target_temp_C")
 
 
+def _cure_field_refusal(phase: "RunPhase", field: str) -> str | None:
+    """Why *phase*'s typed cure override *field* cannot run, or ``None``.
+
+    Five refusals, in this order: on a phase that does not anneal; not a real
+    number — a ``bool`` is an ``int`` to Python and would run as 1.0; said twice
+    (typed and in ``anneal_params``); not finite — ``nan`` and ``inf`` are legal
+    TOML and ``nan <= 0`` is False, so the positivity check alone would pass
+    them; and not positive.
+    """
+    value = getattr(phase, field)
+    if value is None:
+        return None
+    noun, acts, why_positive = _CURE_FIELD_WORDS[field]
+    if phase.kind is not PhaseKind.ANNEAL:
+        return (f"{phase.kind.name} carries {field}; only ANNEAL {acts}, so a "
+                f"{noun} named on any other phase would be accepted and never "
+                f"reach the chamber")
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return (f"{field} must be a real number, not {type(value).__name__} "
+                f"(got {value!r})")
+    param = CURE_OVERRIDE_PARAMS[field]
+    if param in (phase.anneal_params or {}):
+        return (f"anneal {noun} is specified twice: {field}={value:g} and "
+                f"anneal_params['{param}']={phase.anneal_params[param]} — say it "
+                f"once so the {noun} has one authority")
+    if not math.isfinite(value):
+        return f"{field} must be a finite number (got {value:g})"
+    if value <= 0:
+        return f"{field} must be positive (got {value:g}); {why_positive}"
+    return None
+
+
 @dataclass(frozen=True)
 class RunPhase:
     """One phase in a run plan.
@@ -310,6 +370,13 @@ class RunPhase:
     holds for a duration nobody wrote down. The emitter writes it into the step
     **before** the ceiling is derived, so
     :func:`~softae.core.deposition_recipe.anneal_timeout_s` covers it.
+
+    ``cure_temp_C`` and ``ramp_C_per_min`` are the same kind of field for the
+    task's ``target_temp_C`` and ``ramp_rate_C_per_min`` (operator ruling
+    2026-12-07, ``docs/SubAgent docs/anneal_override_spec.md``), under the same
+    rules: ANNEAL only, said once, finite and positive. :data:`CURE_OVERRIDE_PARAMS`
+    maps each typed field to its driver key, and :meth:`cure_overrides` is what
+    the emitter writes over the task's params.
 
     ``settle`` applies only to :attr:`PhaseKind.EQUILIBRATE`, where it is
     **required** — an equilibrate phase with no floor and no ceiling is a hold
@@ -336,8 +403,8 @@ class RunPhase:
     denser preset on a FORMULATE phase would be silently ignored, so it is
     refused instead.
 
-    Both are trailing and defaulted, so every existing positional construction
-    of a ``RunPhase`` is unchanged.
+    Every field after ``kind`` is trailing and defaulted, so every existing
+    positional construction of a ``RunPhase`` is unchanged.
     """
 
     kind: PhaseKind
@@ -348,6 +415,8 @@ class RunPhase:
     conditions: "PhaseSetpoints | None" = None
     measurement: "MeasurementSpec | None" = None
     hold_s: float | None = None
+    cure_temp_C: float | None = None
+    ramp_C_per_min: float | None = None
 
     def __post_init__(self) -> None:
         if self.measurement is not None and self.kind is not PhaseKind.MEASURE:
@@ -356,26 +425,26 @@ class RunPhase:
                 f"acquires data, so a preset named on any other phase would be "
                 f"accepted and never reach the instrument"
             )
-        if self.hold_s is None:
-            return
-        if self.kind is not PhaseKind.ANNEAL:
-            raise ValueError(
-                f"{self.kind.name} carries hold_s; only ANNEAL holds at "
-                f"temperature for a stated duration, so a hold named on any "
-                f"other phase would be accepted and never reach the chamber"
-            )
-        if "hold_time_s" in (self.anneal_params or {}):
-            raise ValueError(
-                f"anneal hold is specified twice: hold_s={self.hold_s:g} and "
-                f"anneal_params['hold_time_s']="
-                f"{self.anneal_params['hold_time_s']} — say it once so the "
-                f"hold has one authority"
-            )
-        if self.hold_s <= 0:
-            raise ValueError(
-                f"hold_s must be positive (got {self.hold_s:g}); a hold of no "
-                f"time is not a cure, and 'no hold stated' is spelled None"
-            )
+        for field in CURE_OVERRIDE_PARAMS:
+            if (refusal := _cure_field_refusal(self, field)) is not None:
+                raise ValueError(refusal)
+
+    def cure_overrides(self) -> dict[str, Any]:
+        """What this phase writes over its catalog task's params, in driver keys.
+
+        ``anneal_params`` first, then each typed field that is set, under the
+        key :data:`CURE_OVERRIDE_PARAMS` maps it to (``hold_s`` →
+        ``hold_time_s``, ``cure_temp_C`` → ``target_temp_C``,
+        ``ramp_C_per_min`` → ``ramp_rate_C_per_min``). The two spellings never
+        collide, because ``__post_init__`` refuses a value said in both. Empty
+        when the phase overrides nothing, so the task's step is emitted as-is.
+        """
+        overrides = dict(self.anneal_params or {})
+        for field, param in CURE_OVERRIDE_PARAMS.items():
+            value = getattr(self, field)
+            if value is not None:
+                overrides[param] = float(value)
+        return overrides
 
     def label(self, catalog: "TaskCatalog | None" = None) -> str:
         """Short human-readable phase label (for :meth:`RunPlan.describe`).
@@ -424,34 +493,42 @@ class RunPhase:
         task only                   ``Anneal (anneal_85C_8h)``
         task + hold                 ``Anneal (anneal_85C_8h: 8h)``
         task + cure temp + hold     ``Anneal (anneal_85C_8h: 85°C/8h)``
+        ... + ramp override         ``Anneal (anneal_85C_8h: 95°C @2°C/min)``
         =========================== ==============================================
 
-        The cure temperature comes from ``anneal_params["target_temp_C"]`` when
-        the run overrides it, otherwise from *catalog* when one is supplied and
-        holds the task — the same precedence the emitter applies to build the
-        step, so the label cannot name a temperature the rig will not use. With
-        no catalog and no override the row above degrades to the task name
-        alone, which is honest: the task is where the temperature is written
-        down. See :func:`_task_cure_temp_C` on why an absent catalog, an absent
-        task and a silent task all render alike.
+        The cure temperature comes from ``cure_temp_C``, then
+        ``anneal_params["target_temp_C"]`` (the two cannot both be set), then
+        *catalog* when one is supplied and holds the task — the same precedence
+        the emitter applies to build the step, so the label cannot name a
+        temperature the rig will not use. With no catalog and no override the
+        row above degrades to the task name alone, which is honest: the task is
+        where the temperature is written down. See :func:`_task_cure_temp_C` on
+        why an absent catalog, an absent task and a silent task all render alike.
+
+        The ramp is shown **only when the typed** ``ramp_C_per_min`` **is set** —
+        never the catalog's, and never an ``anneal_params`` one — so no label
+        written before that field existed changes, and with it no resume digest.
 
         The ``→ rests at`` suffix is unchanged and keeps its own role, because
         ``conditions`` on an ANNEAL phase is the RESTORE target rather than a
         second spelling of the cure — the distinction the driver already makes
         and the reason both numbers are worth one line.
         """
-        over = dict(self.anneal_params or {})
+        over = self.cure_overrides()
         temp = over.get("target_temp_C")
         if temp is None:
             temp = _task_cure_temp_C(catalog, self.anneal_task)
-        hold = self.hold_s if self.hold_s is not None else over.get("hold_time_s")
+        hold = over.get("hold_time_s")
         bits = []
         if temp is not None:
             bits.append(_degrees(temp))
         if hold is not None:
             bits.append(_minutes(float(hold)))
+        detail = "/".join(bits)
+        if self.ramp_C_per_min is not None:
+            detail = f"{detail} @{self.ramp_C_per_min:g}°C/min".lstrip()
         name = f"Anneal ({self.anneal_task}"
-        name = f"{name}: {'/'.join(bits)})" if bits else f"{name})"
+        name = f"{name}: {detail})" if detail else f"{name})"
         # `conditions` is the RESTORE target, not the cure, so the label says
         # which one it is — visible at `check` time rather than in a docstring.
         rest = self.conditions.temp_setpoint_C if self.conditions else None
@@ -554,6 +631,8 @@ class RunPlan:
         conditions: "Mapping[PhaseKind, PhaseSetpoints] | None" = None,
         measurement: "MeasurementSpec | None" = None,
         hold_s: float | None = None,
+        cure_temp_C: float | None = None,
+        ramp_C_per_min: float | None = None,
     ) -> "RunPlan":
         """Everything per-sample: formulate → (anneal) → (equilibrate) → (measure).
 
@@ -563,7 +642,9 @@ class RunPlan:
         return cls._assemble(PhaseScope.PER_SAMPLE, measure=measure, anneal=anneal,
                              anneal_task=anneal_task, anneal_params=anneal_params,
                              settle=settle, conditions=conditions,
-                             measurement=measurement, hold_s=hold_s)
+                             measurement=measurement, hold_s=hold_s,
+                             cure_temp_C=cure_temp_C,
+                             ramp_C_per_min=ramp_C_per_min)
 
     @classmethod
     def batch(
@@ -577,6 +658,8 @@ class RunPlan:
         conditions: "Mapping[PhaseKind, PhaseSetpoints] | None" = None,
         measurement: "MeasurementSpec | None" = None,
         hold_s: float | None = None,
+        cure_temp_C: float | None = None,
+        ramp_C_per_min: float | None = None,
     ) -> "RunPlan":
         """Formulate-all → anneal-all → measure-all: cast per-sample, the rest per-batch.
 
@@ -589,7 +672,9 @@ class RunPlan:
         return cls._assemble(PhaseScope.PER_BATCH, measure=measure, anneal=anneal,
                              anneal_task=anneal_task, anneal_params=anneal_params,
                              settle=settle, conditions=conditions,
-                             measurement=measurement, hold_s=hold_s)
+                             measurement=measurement, hold_s=hold_s,
+                             cure_temp_C=cure_temp_C,
+                             ramp_C_per_min=ramp_C_per_min)
 
     @classmethod
     def _assemble(
@@ -604,6 +689,8 @@ class RunPlan:
         conditions: "Mapping[PhaseKind, PhaseSetpoints] | None" = None,
         measurement: "MeasurementSpec | None" = None,
         hold_s: float | None = None,
+        cure_temp_C: float | None = None,
+        ramp_C_per_min: float | None = None,
     ) -> "RunPlan":
         """Cast per-sample, then the optional tail at *scope* — the shared spine.
 
@@ -617,6 +704,11 @@ class RunPlan:
         for a phase the arguments did not create is a silent no-op rather than a
         combinatorial signature. A plan needing two phases of one kind is built
         from ``RunPhase`` objects directly, which is what the TOML codec does.
+
+        ``hold_s``, ``cure_temp_C`` and ``ramp_C_per_min`` land on the ANNEAL
+        phase, and with ``anneal=False`` they are refused rather than dropped.
+        ``None`` means "the task's own value" — the shape a GUI panel of three
+        optional spinboxes fills.
         """
         if measurement is not None and not measure:
             raise ValueError(
@@ -627,16 +719,18 @@ class RunPlan:
         phases: list[RunPhase] = [RunPhase(
             PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE,
             conditions=by_kind.get(PhaseKind.FORMULATE))]
+        cure = {"hold_s": hold_s, "cure_temp_C": cure_temp_C,
+                "ramp_C_per_min": ramp_C_per_min}
         if anneal:
             phases.append(RunPhase(PhaseKind.ANNEAL, scope,
                                    anneal_task=anneal_task,
                                    anneal_params=anneal_params,
                                    conditions=by_kind.get(PhaseKind.ANNEAL),
-                                   hold_s=hold_s))
-        elif hold_s is not None:
+                                   **cure))
+        elif stated := [name for name, value in cure.items() if value is not None]:
             raise ValueError(
-                "hold_s states an anneal hold, but anneal=False builds no "
-                "ANNEAL phase; the hold would be silently dropped")
+                f"{', '.join(stated)} override the anneal task, but anneal=False "
+                f"builds no ANNEAL phase; the override would be silently dropped")
         if settle is not None:
             phases.append(RunPhase(PhaseKind.EQUILIBRATE, scope, settle=settle,
                                    conditions=by_kind.get(PhaseKind.EQUILIBRATE)))

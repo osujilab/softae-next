@@ -42,7 +42,10 @@ logger = structlog.get_logger(__name__)
 #: Bumped whenever the document's key set or meaning changes.
 #: 2 — an optional ``stocks`` block: which stock the run resolved onto which
 #: pump, in both directions, and which record said so.
-SCHEMA_VERSION = 2
+#: 3 — an optional ``anneal`` block: per ANNEAL phase, the effective cure
+#: temperature, hold and ramp, which of them the run overrode (file keys), and
+#: the compiled step ceiling (``core.anneal_override.anneal_record``).
+SCHEMA_VERSION = 3
 
 #: Written into the run directory, beside ``events.jsonl``.
 PROVENANCE_FILENAME = "provenance.json"
@@ -151,7 +154,13 @@ def build_run_provenance(
     written as absence**: a campaign that names no stocks gets no ``stocks``
     key, never an empty map. An empty map would read as "resolved, and nothing
     was on any pump", which is a claim about the bench that nothing here made.
+
+    ``anneal`` follows the same rule: one entry per ANNEAL phase of
+    ``spec.run_plan``, resolved against *tasks* by the calculation the
+    Final-Check page shows, and no key at all when there is no anneal phase.
     """
+    from softae.core.anneal_override import anneal_record
+
     config_hash, config_hash_reason = _config_hash()
     document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -170,6 +179,9 @@ def build_run_provenance(
     }
     if stocks is not None and not getattr(stocks, "is_empty", True):
         document["stocks"] = canonical(stocks.to_record())
+    anneal = anneal_record(getattr(spec, "run_plan", None), tasks)
+    if anneal is not None:
+        document["anneal"] = canonical(anneal)
     if extra:
         document["extra"] = canonical(extra)
     return document

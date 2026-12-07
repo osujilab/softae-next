@@ -193,6 +193,105 @@ def test_sequence_undriven_axis_is_named_not_omitted(monkeypatch):
     assert "RH not driven" in body
 
 
+# ── Section 3: the effective cure of an ANNEAL phase ────────────────────────
+#
+# `docs/SubAgent docs/anneal_override_spec.md` §3. The row appears under EVERY
+# anneal phase, overridden or not, so the operator always sees the cure being
+# approved; it adds no finding of any severity.
+
+ANNEAL_TASK = "anneal_110C_2h"
+
+
+def _anneal_catalog():
+    """The shipped task catalog plus the spec's worked example: 110 °C, 2 h, 4 °C/min."""
+    from softae.core.task_catalog import Task
+
+    cat = fixture_catalog.default_task_catalog()
+    cat.add(Task(name=ANNEAL_TASK, instrument="temp_controller", method="anneal",
+                 timeout_s=10200.0,
+                 params={"target_temp_C": 110, "hold_time_s": 7200,
+                         "ramp_rate_C_per_min": 4, "tolerance": 1.0}))
+    return cat
+
+
+def _anneal_spec(monkeypatch, **anneal_keys):
+    return make_spec(monkeypatch, run_plan={"phases": [
+        {"kind": "formulate", "scope": "per_sample"},
+        {"kind": "anneal", "scope": "per_batch", "anneal_task": ANNEAL_TASK,
+         **anneal_keys,
+         "conditions": {"name": "rest", "temp_setpoint_C": 25.0}},
+        {"kind": "measure", "scope": "per_batch"},
+    ]})
+
+
+def _sequence_rows(digest):
+    return next(s for s in digest.sections if s.title == "Sequence").rows
+
+
+def _cure_row(digest):
+    rows = _sequence_rows(digest)
+    (index,) = [i for i, (label, _) in enumerate(rows) if label == "2. anneal"]
+    return rows[index + 1][1]
+
+
+def test_final_check_sequence_anneal_row_shows_effective_cure_with_marks(monkeypatch):
+    spec = _anneal_spec(monkeypatch, cure_temp_C=95.0, ramp_C_per_min=2.0)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               task_catalog=_anneal_catalog())
+    expected = ("cure 95 °C (run; task 110 °C) · hold 2h (task) · "
+                "ramp 2 °C/min (run; task 4) · ceiling 5.75h")
+    assert _cure_row(digest) == expected
+    # The one text renderer — the CLI prints it, the GUI dialog shows it verbatim.
+    assert expected in render_final_check(digest, width=200)
+
+
+def test_final_check_sequence_temp_only_override_shows_inherited_hold_and_ramp(
+        monkeypatch):
+    spec = _anneal_spec(monkeypatch, cure_temp_C=95.0)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               task_catalog=_anneal_catalog())
+    row = _cure_row(digest)
+    assert "cure 95 °C (run; task 110 °C)" in row
+    assert "hold 2h (task)" in row and "ramp 4 °C/min (task)" in row
+
+
+def test_final_check_sequence_plain_catalog_anneal_shows_task_cure(monkeypatch):
+    """No override at all: the row still says what the task will run."""
+    spec = _anneal_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               task_catalog=_anneal_catalog())
+    assert _cure_row(digest) == ("cure 110 °C (task) · hold 2h (task) · "
+                                 "ramp 4 °C/min (task) · ceiling 5.75h")
+
+
+def test_final_check_sequence_no_catalog_says_unknown(monkeypatch):
+    spec = _anneal_spec(monkeypatch, cure_temp_C=95.0)
+    digest = build_final_check(spec, data_store=FakeStore())
+    assert _cure_row(digest) == (
+        "cure 95 °C (run; task unknown) · hold unknown · ramp unknown · "
+        "ceiling unknown — no task catalog supplied")
+
+
+def test_final_check_sequence_no_anneal_phase_adds_no_cure_row(monkeypatch):
+    spec = make_spec(monkeypatch)
+    digest = build_final_check(spec, data_store=FakeStore(),
+                               task_catalog=_anneal_catalog())
+    assert not any(v.startswith("cure ") for _, v in _sequence_rows(digest))
+
+
+def test_final_check_sequence_override_adds_no_block(monkeypatch):
+    """Same findings, same severities, with the override and without it."""
+    cat = _anneal_catalog()
+    store = FakeStore(loadout=dict(zip((0, 1, 2), STOCKS)))
+    overridden = build_final_check(
+        _anneal_spec(monkeypatch, cure_temp_C=95.0, ramp_C_per_min=2.0),
+        data_store=store, task_catalog=cat)
+    plain = build_final_check(_anneal_spec(monkeypatch),
+                              data_store=store, task_catalog=cat)
+    assert overridden.findings == plain.findings
+    assert overridden.n_block == 0
+
+
 # ── Section 4: the board ────────────────────────────────────────────────────
 
 def test_board_overlap_without_allocator_blocks(monkeypatch):

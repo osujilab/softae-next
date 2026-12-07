@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from softae.analysis.equilibration import (
@@ -12,6 +13,7 @@ from softae.analysis.equilibration import (
 from softae.core.measurement_spec import MeasurementSpec
 from softae.core.phase_setpoints import PhaseSetpoints
 from softae.core.run_plan import (
+    CURE_OVERRIDE_PARAMS,
     DEFAULT_ANNEAL_TASK,
     PhaseKind,
     PhaseScope,
@@ -153,6 +155,8 @@ def test_runphase_positional_construction_is_unchanged_by_the_new_fields():
     assert phase.conditions is None
     assert phase.measurement is None
     assert phase.hold_s is None
+    assert phase.cure_temp_C is None
+    assert phase.ramp_C_per_min is None
 
 
 def test_measurement_on_a_non_measure_phase_is_refused():
@@ -398,6 +402,148 @@ def test_factories_refuse_a_hold_with_no_anneal_phase():
     """
     with pytest.raises(ValueError, match="anneal=False"):
         RunPlan.batch(anneal=False, hold_s=3600.0)
+
+
+# ── cure_temp_C / ramp_C_per_min: typed overrides beside hold_s ─────────────
+#
+# `docs/SubAgent docs/anneal_override_spec.md` §2 (operator ruling 2026-12-07):
+# the same shape as `hold_s` — typed fields, validated by `RunPhase` itself, so
+# a file, a Python caller and a future panel are all held to one rule.
+
+def test_run_phase_cure_temp_on_non_anneal_phase_refused():
+    with pytest.raises(ValueError, match="never reach the chamber"):
+        RunPhase(PhaseKind.MEASURE, PhaseScope.PER_BATCH, cure_temp_C=95.0)
+
+
+@pytest.mark.parametrize("field", ["cure_temp_C", "ramp_C_per_min"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_run_phase_cure_temp_nonfinite_refused(field, value):
+    """``nan`` and ``inf`` are legal TOML; ``nan <= 0`` is False, so a bare
+    positivity check would wave them through to the heater."""
+    with pytest.raises(ValueError, match="must be a finite number"):
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, **{field: value})
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_run_phase_hold_nonfinite_refused(value):
+    """Spec F1: the hold had the same hole, and the same check closes it."""
+    with pytest.raises(ValueError, match="must be a finite number"):
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, hold_s=value)
+
+
+@pytest.mark.parametrize("temp", [0.0, -5.0])
+def test_run_phase_cure_temp_nonpositive_refused(temp):
+    with pytest.raises(ValueError, match="must be positive"):
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, cure_temp_C=temp)
+
+
+@pytest.mark.parametrize("ramp", [0.0, -1.0])
+def test_run_phase_ramp_zero_refused(ramp):
+    """The driver reads 0 as "no ramp, step the setpoint"; an override cannot say that."""
+    with pytest.raises(ValueError, match="must be positive") as exc:
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, ramp_C_per_min=ramp)
+    assert "no ramp" in str(exc.value)
+
+
+def test_run_phase_cure_temp_said_twice_refused():
+    with pytest.raises(ValueError, match="say it once") as exc:
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                 anneal_params={"target_temp_C": 110}, cure_temp_C=95.0)
+    assert "cure temperature" in str(exc.value)
+
+
+def test_run_phase_ramp_said_twice_refused():
+    with pytest.raises(ValueError, match="say it once") as exc:
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                 anneal_params={"ramp_rate_C_per_min": 4}, ramp_C_per_min=2.0)
+    assert "ramp" in str(exc.value)
+
+
+_CURE_FIELDS = ["hold_s", "cure_temp_C", "ramp_C_per_min"]
+
+
+@pytest.mark.parametrize("field", _CURE_FIELDS)
+def test_run_phase_cure_field_bool_refused(field):
+    """``True`` is an ``int`` to Python, so it would have run as 1.0: a typo
+    becomes a one-degree cure or a one-second hold. The file loader already
+    refuses it; a Python caller is held to the same rule here."""
+    with pytest.raises(ValueError,
+                       match=rf"{field} must be a real number, not bool \(got True\)"):
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, **{field: True})
+
+
+@pytest.mark.parametrize("field", _CURE_FIELDS)
+def test_run_phase_cure_field_string_refused_with_value_error(field):
+    """A string used to escape as ``TypeError`` from ``math.isfinite``."""
+    with pytest.raises(ValueError,
+                       match=rf"{field} must be a real number, not str \(got '95'\)"):
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, **{field: "95"})
+
+
+@pytest.mark.parametrize("field", _CURE_FIELDS)
+@pytest.mark.parametrize("value", [95, np.float64(95.0)], ids=["int", "numpy_float"])
+def test_run_phase_cure_field_int_and_numpy_float_accepted(field, value):
+    phase = RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, **{field: value})
+    assert phase.cure_overrides()[CURE_OVERRIDE_PARAMS[field]] == 95.0
+
+
+def test_run_phase_cure_overrides_maps_file_keys_to_driver_params():
+    """Typed fields come back under the keys the driver reads, beside any
+    ``anneal_params`` the phase also carries."""
+    phase = RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                     anneal_task="anneal_110C_2h",
+                     anneal_params={"tolerance": 2.0},
+                     cure_temp_C=95, ramp_C_per_min=2.0, hold_s=3600)
+
+    assert phase.cure_overrides() == {
+        "tolerance": 2.0, "target_temp_C": 95.0,
+        "ramp_rate_C_per_min": 2.0, "hold_time_s": 3600.0}
+    assert all(isinstance(phase.cure_overrides()[k], float)
+               for k in ("target_temp_C", "ramp_rate_C_per_min", "hold_time_s"))
+
+
+def test_run_phase_cure_overrides_nothing_set_empty():
+    assert RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH).cure_overrides() == {}
+
+
+def test_run_plan_batch_cure_temp_without_anneal_refused():
+    """Accepted and dropped on the floor otherwise — ``hold_s``'s rule."""
+    with pytest.raises(ValueError, match="anneal=False"):
+        RunPlan.batch(anneal=False, cure_temp_C=95.0)
+    with pytest.raises(ValueError, match="anneal=False"):
+        RunPlan.pointwise(anneal=False, ramp_C_per_min=2.0)
+
+
+def test_factories_thread_cure_overrides_onto_the_anneal_phase():
+    for plan in (RunPlan.pointwise(anneal=True, cure_temp_C=95.0, ramp_C_per_min=2.0),
+                 RunPlan.batch(anneal=True, cure_temp_C=95.0, ramp_C_per_min=2.0)):
+        anneal = next(p for p in plan.phases if p.kind is PhaseKind.ANNEAL)
+        assert (anneal.cure_temp_C, anneal.ramp_C_per_min) == (95.0, 2.0)
+
+
+def test_anneal_label_cure_temp_outranks_catalog_temperature():
+    """The catalog says 85; the run says 95; the rig ramps to 95, so the label does."""
+    phase = RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                     anneal_task="anneal_85C_8h", cure_temp_C=95.0)
+
+    assert phase.label(_catalog()) == "Anneal (anneal_85C_8h: 95°C) [per batch]"
+    assert phase.label() == "Anneal (anneal_85C_8h: 95°C) [per batch]"
+
+
+def test_anneal_label_ramp_override_shown_only_when_set():
+    """The catalog's ramp is never shown, so every existing label is unchanged;
+    a typed override is, because it is a choice the run made."""
+    plain = RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                     anneal_task="anneal_85C_8h", hold_s=28800.0)
+    ramped = RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                      anneal_task="anneal_85C_8h", cure_temp_C=95.0,
+                      ramp_C_per_min=2.0,
+                      conditions=PhaseSetpoints("cooldown", 25.0))
+
+    assert plain.label(_catalog()) == "Anneal (anneal_85C_8h: 85°C/8h) [per batch]"
+    assert "°C/min" not in plain.label(_catalog())
+    assert ramped.label(_catalog()).startswith(
+        "Anneal (anneal_85C_8h: 95°C @2°C/min) → rests at 25 °C")
 
 
 # ── the settle criterion and its band (T11.2) ───────────────────────────────

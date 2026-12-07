@@ -264,12 +264,29 @@ _NO_RUN_PLAN = (
 )
 
 
+def _cure_line(phase: Any, task_catalog: Any, index: int) -> str:
+    """The effective cure under an ANNEAL phase, with each value's source marked.
+
+    Shown under **every** anneal phase, overridden or not: the label names the
+    hold only when overridden and never the ramp or the ceiling, so without this
+    row a temperature-only override would hide the hold and ramp it inherits.
+    :func:`~softae.core.anneal_override.effective_cure` is the calculation
+    ``provenance.json`` records too, so the two cannot disagree. A row, never a
+    finding: no severity on the page moves.
+    """
+    from softae.core.anneal_override import effective_cure
+
+    return _try(lambda: effective_cure(phase, task_catalog, index=index).describe(),
+                "cure: could not be resolved")
+
+
 def _sequence_section(spec: Any, task_catalog: Any) -> Section:
     # The unconditioned-start advisory is preflight's, not ours, and is taken
     # from it verbatim: a second wording of the same condition is a second
     # opinion. Taken here as well as inside the projection so the digest still
     # says it when no task catalog was supplied and no projection ran.
     from softae.core.preflight import unconditioned_start_warnings
+    from softae.core.run_plan import PhaseKind
 
     run_plan = getattr(spec, "run_plan", None)
     baseline = getattr(spec, "conditions", None)
@@ -283,6 +300,8 @@ def _sequence_section(spec: Any, task_catalog: Any) -> Section:
     for i, phase in enumerate(run_plan.phases, start=1):
         rows.append((f"{i}. {phase.kind.value}",
                      _try(lambda p=phase: p.label(task_catalog), "?")))
+        if phase.kind is PhaseKind.ANNEAL:
+            rows.append(("", _cure_line(phase, task_catalog, i)))
         if phase.conditions is not None:
             rows.append(("", _conditions_line(phase.conditions)))
     findings = tuple(Finding(WARN, w)

@@ -587,3 +587,92 @@ def test_spec_io_axis_the_examples_checked_above_do_carry_axes(default_chemistry
     with_axes = {e for e in EXAMPLES if _example_axes(e)}
 
     assert with_axes == set(EXAMPLES_WITH_AXES)
+
+
+# ── The load-time cure-temperature limit (anneal_override_spec.md §4) ────────
+#
+# Limits are read from config, never from an instrument: ``[safety]`` and
+# ``[instruments.temp_controller]``, narrower wins. Patched at the loader, so a
+# limit hard-coded anywhere on the path would fail the wider-limits control.
+
+def _cure_spec(temp_C):
+    return {**MINIMAL, "run_plan": {"phases": [
+        {"kind": "formulate", "scope": "per_sample"},
+        {"kind": "anneal", "scope": "per_batch", "anneal_task": "anneal_85C_8h",
+         "cure_temp_C": temp_C},
+    ]}}
+
+
+def _limits(monkeypatch, *, safety=None, instruments=None):
+    """Point the two config reads at *safety* / *instruments*; an exception raises."""
+    from softae.config import loader
+
+    def _reader(value):
+        def read():
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return read
+
+    if safety is not None:
+        monkeypatch.setattr(loader, "safety", _reader(safety))
+    if instruments is not None:
+        monkeypatch.setattr(loader, "instruments", _reader(instruments))
+
+
+def test_spec_from_dict_cure_temp_above_limit_refused(monkeypatch):
+    _limits(monkeypatch, safety={"temp_min_C": 5.0, "temp_max_C": 200.0},
+            instruments={"temp_controller": {"min_temp": 5.0, "max_temp": 150.0}})
+    with pytest.raises(SpecLoadError) as exc:
+        spec_from_dict(_cure_spec(160.0), source="<hot>")
+    text = str(exc.value)
+    assert "phase #2: cure_temp_C = 160 °C is outside this rig's setpoint limits" in text
+    assert "[5, 150] °C" in text                             # narrower wins
+    assert "[safety] and [instruments.temp_controller], narrower wins" in text
+
+
+def test_spec_from_dict_cure_temp_above_limit_loads_under_wider_limits(monkeypatch):
+    """The control: the same 160 °C loads once both sources allow it."""
+    _limits(monkeypatch, safety={"temp_min_C": 5.0, "temp_max_C": 300.0},
+            instruments={"temp_controller": {"min_temp": 5.0, "max_temp": 300.0}})
+    spec = spec_from_dict(_cure_spec(160.0), source="<hot>")
+    assert spec.run_plan.phases[1].cure_temp_C == 160.0
+
+
+def test_spec_from_dict_cure_temp_shipped_config_limits_apply():
+    """Unpatched: the shipped config's 200 °C ceiling refuses 250 and passes 95."""
+    with pytest.raises(SpecLoadError, match="cure_temp_C = 250"):
+        spec_from_dict(_cure_spec(250.0), source="<shipped>")
+    assert spec_from_dict(_cure_spec(95.0)).run_plan.phases[1].cure_temp_C == 95.0
+
+
+def test_spec_from_dict_limits_unreadable_falls_back_to_safety_defaults(monkeypatch):
+    """[instruments] unreadable → [safety] alone; both silent → the 5–200 defaults."""
+    _limits(monkeypatch, safety={"temp_max_C": 120.0},
+            instruments=RuntimeError("no config"))
+    with pytest.raises(SpecLoadError) as exc:
+        spec_from_dict(_cure_spec(150.0), source="<fallback>")
+    assert "[5, 120] °C ([safety]" in str(exc.value)
+    assert "[instruments] could not be read (RuntimeError)" in str(exc.value)
+
+    _limits(monkeypatch, safety=RuntimeError("no config"))
+    assert spec_from_dict(_cure_spec(150.0)).run_plan.phases[1].cure_temp_C == 150.0
+    with pytest.raises(SpecLoadError) as exc:
+        spec_from_dict(_cure_spec(250.0), source="<fallback>")
+    assert "[5, 200] °C (the driver's 5–200 °C defaults" in str(exc.value)
+
+
+def test_spec_from_dict_no_cure_override_never_reads_limits(monkeypatch):
+    """No ``cure_temp_C``: nothing about the limit check can refuse the spec."""
+    from softae.core import anneal_override
+
+    def _never():
+        raise AssertionError("limits read for a spec with no cure override")
+
+    monkeypatch.setattr(anneal_override, "cure_setpoint_limits", _never)
+    spec = spec_from_dict({**MINIMAL, "run_plan": {"phases": [
+        {"kind": "formulate", "scope": "per_sample"},
+        {"kind": "anneal", "scope": "per_batch", "hold_s": 600.0,
+         "ramp_C_per_min": 2.0},
+    ]}})
+    assert spec.run_plan.phases[1].ramp_C_per_min == 2.0
