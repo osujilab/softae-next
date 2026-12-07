@@ -3800,7 +3800,8 @@ class TestDoeObservationJson:
         assert stored["reported"] == pytest.approx(4.65e-7)
         assert (stored["regime"], stored["regime_reason"]) == ("C", "no_plateau")
         assert (stored["admitted"], stored["classified"]) == (False, True)
-        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "bound_provenance"]
+        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "calibration",
+                                "bound_provenance"]
         assert stored["bound_provenance"] is None       # hand-built: carries none
         # The objective columns are untouched: R3a keeps them admitted-only.
         assert _doe_row(store, doe_id) == dict.fromkeys(
@@ -3882,7 +3883,8 @@ class TestDoeObservationJson:
         store.record_doe_observation(doe_id, obs)
 
         stored = self._stored(store, doe_id)
-        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "bound_provenance"]
+        assert list(stored) == [*DataStore.DOE_OBSERVATION_FIELDS, "calibration",
+                                "bound_provenance"]
         assert list(stored["bound_provenance"]) == list(BOUND_PROVENANCE_FIELDS)
         assert stored["bound_provenance"] == expected
 
@@ -3916,6 +3918,118 @@ class TestDoeObservationJson:
         # The old-shape row still reads through the store's own row reader.
         rows = {r["doe_id"]: r for r in store.query_doe_parameters(run_id=run_id)}
         assert json.loads(rows[old_id]["observation_json"]) == head_record
+
+    # `mock_store_and_well_calibration_spec.md` §5.1: the calibration each well's
+    # report was analysed under, keyed like `fit_results`' three columns.
+
+    @staticmethod
+    def _calibrated_bound(state: str, hash_: str = "hw:abc", reason: str = ""):
+        import dataclasses
+
+        report = TestDoeObservationJson._bound_report(absent=True)
+        return dataclasses.replace(report, calibration_state=state,
+                                   calibration_hash=hash_,
+                                   calibration_stale_reason=reason)
+
+    def test_record_doe_observation_calibration_before_bound_provenance(self, doe) -> None:
+        from softae.analysis.eis.observation import CALIBRATION_IDENTITY_FIELDS, sigma_observation
+
+        store, doe_id = doe
+        store.record_doe_observation(doe_id, sigma_observation(
+            self._calibrated_bound("stale", "hw:1", "hardware hash moved")))
+
+        stored = self._stored(store, doe_id)
+        assert list(stored)[-2:] == ["calibration", "bound_provenance"]
+        assert list(stored["calibration"]) == list(CALIBRATION_IDENTITY_FIELDS)
+        assert stored["calibration"] == {"calibration_state": "stale",
+                                         "calibration_hash": "hw:1",
+                                         "calibration_stale_reason": "hardware hash moved"}
+        # The objective columns are untouched: a record only.
+        assert _doe_row(store, doe_id) == dict.fromkeys(
+            ("objective_value",) + OBJECTIVE_COLUMNS)
+
+    def test_record_doe_observation_calibration_null_when_unread(self, doe) -> None:
+        from softae.analysis.eis.observation import unmeasured
+
+        store, doe_id = doe
+        store.record_doe_observation(doe_id, unmeasured("U", "incoherent",
+                                                        regime_aware=True))
+        stored = self._stored(store, doe_id)
+        assert "calibration" in stored and stored["calibration"] is None
+
+    def test_record_doe_observation_replicate_disagreement_written_as_list(
+        self, doe
+    ) -> None:
+        import dataclasses
+
+        from softae.analysis.eis.observation import (
+            merge_calibrations,
+            sigma_observation,
+            unmeasured,
+        )
+
+        store, doe_id = doe
+        applied = sigma_observation(self._calibrated_bound("applied", "hw:1"))
+        none = sigma_observation(self._calibrated_bound("none", ""))
+        merged = dataclasses.replace(
+            unmeasured("C", "no_plateau", regime_aware=True),
+            calibration=merge_calibrations([applied, none, unmeasured(regime_aware=True)]))
+        store.record_doe_observation(doe_id, merged)
+
+        assert self._stored(store, doe_id)["calibration"] == [
+            {"calibration_state": "applied", "calibration_hash": "hw:1",
+             "calibration_stale_reason": ""},
+            {"calibration_state": "none", "calibration_hash": "",
+             "calibration_stale_reason": ""},
+            None]
+
+    def test_record_doe_observation_report_without_state_writes_three_nulls(
+        self, doe
+    ) -> None:
+        """A report read that states no calibration writes three nulls — distinct from
+        the ``null`` of a report not read (``..._calibration_null_when_unread``)."""
+        from softae.analysis.eis.observation import (
+            CALIBRATION_IDENTITY_FIELDS,
+            sigma_observation,
+        )
+
+        store, doe_id = doe
+        store.record_doe_observation(doe_id, sigma_observation(
+            self._bound_report(absent=True)))
+        stored = self._stored(store, doe_id)
+        assert stored["calibration"] == dict.fromkeys(CALIBRATION_IDENTITY_FIELDS)
+
+    @pytest.mark.parametrize("calibration", ["applied", 7],
+                             ids=["str", "int"])
+    def test_record_doe_observation_unreadable_calibration_keeps_well_record(
+        self, doe, calibration
+    ) -> None:
+        """A calibration of no recognised shape costs its own key (``null``), never the
+        well's record: the loop swallows a raise here, so a raise would lose all of it."""
+        import dataclasses
+
+        from softae.analysis.eis.observation import sigma_observation
+
+        store, doe_id = doe
+        obs = sigma_observation(self._calibrated_bound("applied", "hw:1"))
+        store.record_doe_observation(doe_id, dataclasses.replace(
+            obs, calibration=calibration))
+        stored = self._stored(store, doe_id)
+        assert stored["calibration"] is None
+        assert stored["kind"] == obs.kind and stored["bound_provenance"] is not None
+
+    def test_record_doe_observation_mapping_calibration_written_as_dict(
+        self, doe
+    ) -> None:
+        import dataclasses
+
+        from softae.analysis.eis.observation import calibration_identity, sigma_observation
+
+        store, doe_id = doe
+        report = self._calibrated_bound("stale", "hw:1", "moved")
+        store.record_doe_observation(doe_id, dataclasses.replace(
+            sigma_observation(report), calibration=calibration_identity(report)))
+        assert self._stored(store, doe_id)["calibration"] == calibration_identity(report)
 
 
 # ---------------------------------------------------------------------------

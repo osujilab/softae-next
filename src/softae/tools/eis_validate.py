@@ -1141,6 +1141,8 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", help="read back and evaluate the rule")
     report.add_argument("--validation-name", required=True)
     report.add_argument("--project", default=None)
+    report.add_argument("--mock", action="store_true",
+                        help="read the mock store, where run --mock writes")
     report.add_argument("--out", default=None)
     report.add_argument("--min-treatment", type=int, default=None)
     from softae.tools.eis_validate_report import cmd_report
@@ -1292,7 +1294,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.mock and not _confirm(plan, projection, assume_yes=args.yes):
         return EXIT_DECLINED
 
-    store = DataStore(resolve_project(args.project))
+    # Under --mock with no --project: `<[data] project_dir>/mock`, never production.
+    store = DataStore(resolve_project(args.project, mock=bool(args.mock)))
     # Rebound the moment `_enter_run` yields a run_id. Until then there is no row
     # of ours to close: a `--resume` whose fingerprint has moved raises before one
     # is adopted, and stamping the *previous* plan's row would be a lie about a
@@ -1968,7 +1971,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # First, on every subcommand (`--dry-run` included): a blank --project is
     # refused before the manager, the rig peek, the prompt and the store.
-    project_arg.given_or_exit(getattr(args, "project", None), exit_code=EXIT_FAILED)
+    project_arg.given_or_exit(getattr(args, "project", None), exit_code=EXIT_FAILED,
+                              absent_means=project_arg.MOCK_ABSENT)
     # Before dispatch, so every subcommand is covered and there is exactly one
     # place the level is decided.
     configure_logging(getattr(args, "verbose", False))

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -1196,6 +1197,107 @@ def test_eis_validate_resolve_project_given_and_absent_unchanged(tmp_path,
     monkeypatch.setattr(loader, "data_project_dir", lambda: str(tmp_path / "dflt"))
     assert R.resolve_project(f"  {tmp_path / 'named'}  ") == tmp_path / "named"
     assert R.resolve_project(None) == tmp_path / "dflt"
+
+
+def test_eis_validate_resolve_project_absent_mock_returns_mock_subdirectory(
+        tmp_path, monkeypatch):
+    """Absent under ``--mock`` is the ``mock`` subfolder, where ``run --mock`` writes."""
+    from softae.config import loader
+
+    monkeypatch.setattr(loader, "data_project_dir", lambda: str(tmp_path / "dflt"))
+    assert R.resolve_project(None, mock=True) == tmp_path / "dflt" / "mock"
+
+
+def test_eis_validate_resolve_project_given_under_mock_not_redirected(
+        tmp_path, monkeypatch):
+    """Naming a project under ``--mock`` is the explicit choice: used as given."""
+    from softae.config import loader
+
+    monkeypatch.setattr(loader, "data_project_dir",
+                        lambda: pytest.fail("a named project read the default"))
+    named = tmp_path / "named"
+    assert R.resolve_project(f"  {named}  ", mock=True) == named
+
+
+def _seed_mock_store(default: Path) -> Path:
+    """A one-cell validation ``v`` in ``<default>/mock``, as ``run --mock`` leaves it."""
+    db = R.resolve_db(default / "mock")
+    db.parent.mkdir(parents=True)
+    _seed_db(db, _treatment_cell(1, d_scout=-0.3, d_adaptive=-0.1))
+    return db
+
+
+def test_eis_validate_report_mock_flag_reads_mock_store(tmp_path, monkeypatch, capsys):
+    """``report --mock`` reads where ``run --mock`` wrote; a bare ``report`` still
+    reads production, and nothing under production is created by either."""
+    from softae.tools import eis_validate as V
+
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    _seed_mock_store(default)
+
+    assert V.main(["report", "--validation-name", "v", "--mock"]) == 0
+    assert "No sweeps recorded" not in capsys.readouterr().out
+
+    assert V.main(["report", "--validation-name", "v"]) == 1
+    assert f"No database at {R.resolve_db(default)}" in capsys.readouterr().out
+    assert paths == []
+    assert sorted(p.name for p in default.iterdir()) == ["mock"]
+
+
+def test_eis_validate_report_production_empty_names_existing_mock_store(
+        tmp_path, monkeypatch, capsys):
+    """A bare ``report`` after a mock run finds nothing in production; it says the
+    mock store exists rather than leaving the operator to guess where rows went."""
+    from softae.tools import eis_validate as V
+
+    default, _ = install_store_guard(monkeypatch, tmp_path)
+    _seed_mock_store(default)
+
+    assert V.main(["report", "--validation-name", "v"]) == 1
+    out = capsys.readouterr().out
+    assert str(default / "mock" / "db") in out
+    assert "rerun with --mock" in out                   # says what to do, not only where
+
+
+def test_eis_validate_report_mock_flag_no_hint(tmp_path, monkeypatch, capsys):
+    """Already under ``--mock`` there is no further mock store to point at — not even a
+    ``mock/mock/db`` beside the one it read."""
+    from softae.tools import eis_validate as V
+
+    default, _ = install_store_guard(monkeypatch, tmp_path)
+    (default / "mock" / "mock" / "db").mkdir(parents=True)   # what HEAD's hint looked at
+
+    assert V.main(["report", "--validation-name", "v", "--mock"]) == 1
+    out = capsys.readouterr().out
+    assert "No database at" in out
+    assert "mock store exists" not in out
+
+
+def test_eis_validate_report_explicit_project_no_hint(tmp_path, monkeypatch, capsys):
+    """A named project is the operator's explicit choice: rerunning with ``--mock`` would
+    not change where it reads, so no hint says it would."""
+    from softae.tools import eis_validate as V
+
+    install_store_guard(monkeypatch, tmp_path)
+    named = tmp_path / "named"
+    (named / "mock" / "db").mkdir(parents=True)
+
+    assert V.main(["report", "--validation-name", "v", "--project", str(named)]) == 1
+    out = capsys.readouterr().out
+    assert "No database at" in out
+    assert "mock store exists" not in out
+
+
+def test_eis_validate_report_no_mock_store_no_hint(tmp_path, monkeypatch, capsys):
+    """The control: with no mock store there is nothing to point at."""
+    from softae.tools import eis_validate as V
+
+    default, _ = install_store_guard(monkeypatch, tmp_path)
+
+    assert V.main(["report", "--validation-name", "v"]) == 1
+    out = capsys.readouterr().out
+    assert "No database at" in out
+    assert str(default / "mock") not in out
 
 
 def _status(verdict: R.Verdict, prefix: str) -> str:

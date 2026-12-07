@@ -6448,3 +6448,81 @@ def test_eis_validate_run_project_empty_refused_before_manager_and_rig_peek(
     assert paths == []
     assert not default.exists()
     assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("mock", [[], ["--mock"]], ids=["real", "mock"])
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_eis_validate_run_blank_project_message_names_mock(
+        tmp_path, monkeypatch, capsys, value, mock):
+    """The refusal's "or leave --project out (...)" clause names both defaults,
+    because what absence means depends on ``--mock``, typed or not."""
+    from softae.core import project_arg
+
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    code = exit_code(V.main, ["run", "--channels", "18,19,20",
+                              "--rh-setpoint-pct", "30", "--temp-setpoint-c", "25",
+                              "--validation-name", "blank", "--project", value,
+                              "--dry-run", *mock])
+
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert code == V.EXIT_FAILED
+    assert len(lines) == 1 and project_arg.MOCK_ABSENT in lines[0], lines
+    assert paths == []
+    assert not default.exists()
+
+
+# ── --mock with no --project: the mock subfolder, never production ───────────
+
+_MOCK_RUN = ["run", "--channels", "18,19,20", "--rh-setpoint-pct", "30",
+             "--temp-setpoint-c", "25", "--mock", "--min-treatment", "1",
+             "--drift-check", "0"]
+
+
+def test_eis_validate_run_mock_no_project_writes_mock_store(tmp_path, monkeypatch):
+    """``run --mock`` used to open ``[data] project_dir`` itself, so synthetic
+    sweeps tagged like real ones landed in production. It now writes to the
+    ``mock`` subfolder, as commissioning, env-hold and equilibration do."""
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+
+    assert V.main([*_MOCK_RUN, "--validation-name", "m"]) == V.EXIT_OK
+
+    mock_store = default / "mock"
+    assert paths == [mock_store.resolve()]
+    assert _rows(mock_store, "m")
+    # Nothing of production's own was created: only the subfolder exists.
+    assert sorted(p.name for p in default.iterdir()) == ["mock"]
+    assert not (default / "db").exists()
+
+
+def test_eis_validate_run_mock_explicit_project_honoured(tmp_path, monkeypatch):
+    """The control: a named project is the explicit choice and is never redirected."""
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    named = tmp_path / "named"
+
+    assert V.main([*_MOCK_RUN, "--validation-name", "m",
+                   "--project", str(named)]) == V.EXIT_OK
+
+    assert paths == [named.resolve()]
+    assert _rows(named, "m")
+    assert not (named / "mock").exists()
+    assert not default.exists()
+
+
+def test_eis_validate_run_mock_resume_reads_mock_store(tmp_path, monkeypatch):
+    """``--resume`` follows the store it opened: the same mock subfolder, the same
+    run id, the completed cells skipped, and production never touched."""
+    default, paths = install_store_guard(monkeypatch, tmp_path)
+    argv = [*_MOCK_RUN, "--validation-name", "mr"]
+    mock_store = default / "mock"
+
+    assert V.main(argv) == V.EXIT_OK
+    first = _rows(mock_store, "mr")
+    assert first
+    assert V.main([*argv, "--resume"]) == V.EXIT_OK
+
+    assert paths == [mock_store.resolve()] * 2
+    after = _rows(mock_store, "mr")
+    assert len(after) == len(first)
+    assert {r.run_id for r in after} == {r.run_id for r in first}
+    assert R.load_checkpoint(R.resolve_db(mock_store), "mr")["hold_epoch"] == 2
+    assert not (default / "db").exists()

@@ -2441,12 +2441,11 @@ def test_settle_round_fits_needs_no_thickness_to_produce_a_rate():
 
 def _told_number(objective):
     """What the loop tells for an extractor result: a float as is; for an admitted value
-    observation carrying ``unrouted`` (route A displaced a report, operator Q1), its
-    ``reported``. Any other observation tells nothing and fails here."""
+    observation — every admitted σ value since the calibration wave, with or without
+    ``unrouted`` — its ``reported``. Any other observation tells nothing and fails here."""
     if not hasattr(objective, "counts_as_measured"):
         return objective
     assert objective.kind == "value" and objective.admitted, objective
-    assert objective.unrouted is not None, objective
     return objective.reported
 
 
@@ -3498,7 +3497,7 @@ def test_sigma_extractor_route_a_bound_admitted_only_with_the_flag():
 
     assert (on.kind, on.admitted) == ("upper_bound", True)
     assert on.lower is not None and on.lower < on.reported
-    assert isinstance(off, float)
+    assert isinstance(_told_number(off), float)         # off: today's told value
 
 
 def test_eis_objective_for_channel_bound_returns_observation_not_float():
@@ -3522,8 +3521,8 @@ def test_eis_aggregate_objective_values_and_bounds_returns_mean_of_values_only()
         {measure_step_name(5): _a_value_raw(), measure_step_name(6): _b_bound_raw()},
         PARAMS, thickness_for=lambda ch: 150.0, kind="sigma", regime=_regime(False))
 
-    assert isinstance(value_only, float)
-    assert mixed == pytest.approx(value_only, rel=1e-12)
+    assert isinstance(_told_number(value_only), float)
+    assert _told_number(mixed) == pytest.approx(_told_number(value_only), rel=1e-12)
 
 
 def test_eis_aggregate_objective_two_bounds_not_combined_returns_kindless_measured():
@@ -4201,3 +4200,192 @@ async def test_campaign_attaches_temp_events_to_the_run_stream_and_detaches(
     timeouts = [e for e in on_file if e["type"] == "temp_wait_timeout"]
     assert [(e["sp_C"], e["pv_C"]) for e in timeouts] == [(25.0, 28.0)]
     assert tc.on_event is None
+
+
+# ── Calibration on every well record (`mock_store_and_well_calibration_spec.md` §5) ──
+#
+# The hard constraint: only what is RECORDED changes. The value told, the admission,
+# the park streak, `on_result` and every objective column must be what HEAD produced.
+
+
+def test_eis_aggregate_objective_two_values_records_merged_mean_identical_float():
+    """§5.2 (ii): two replicate values tell HEAD's float — the identical expression over
+    the identical members — now carried by a value observation with their calibration."""
+    from softae.analysis.eis.observation import REPLICATE_MEAN
+    from softae.core.autonomous_wiring import eis_impedance_objective
+
+    def thickness(ch):
+        return 150.0 if ch == 5 else 300.0            # two films, two distinct σ
+
+    steps = {measure_step_name(5): _a_value_raw(), measure_step_name(6): _a_value_raw()}
+    members = [eis_impedance_objective_for_channel(
+        steps, ch, thickness_for=thickness, kind="sigma", regime=_regime(False))
+        for ch in (5, 6)]
+    scalars = [_told_number(m) for m in members]
+    assert scalars[0] != scalars[1]                     # premise: a real mean
+
+    out = eis_impedance_objective(steps, PARAMS, thickness_for=thickness, kind="sigma",
+                                  regime=_regime(False))
+
+    assert (out.kind, out.admitted, out.basis) == ("value", True, REPLICATE_MEAN)
+    assert out.reported == float(sum(scalars) / len(scalars))   # exact, not approx
+    assert type(out.reported) is float and out.unrouted is None
+    assert out.calibration is not None and out.calibration == members[0].calibration
+
+
+def test_eis_aggregate_objective_untold_merge_carries_calibration(monkeypatch):
+    """§5.2 (iii): the kindless merge of untold replicates keeps today's verdict and adds
+    the members' calibration — one record when they agree, a list when they do not."""
+    import dataclasses
+
+    from softae.analysis.eis.observation import calibration_json
+    from softae.core import autonomous_wiring as aw
+
+    steps = {measure_step_name(5): _b_bound_raw(), measure_step_name(6): _b_bound_raw()}
+    member = eis_impedance_objective_for_channel(
+        steps, 5, thickness_for=lambda ch: 150.0, kind="sigma", regime=_regime(True))
+    out = aw.eis_impedance_objective(steps, PARAMS, thickness_for=lambda ch: 150.0,
+                                     kind="sigma", regime=_regime(True))
+    assert (out.kind, out.basis, out.counts_as_measured) == (
+        None, "replicates_not_combined", True)
+    assert member.calibration is not None and out.calibration == member.calibration
+
+    other = dataclasses.replace(member, calibration=(
+        ("calibration_state", "applied"), ("calibration_hash", "hw:1"),
+        ("calibration_stale_reason", "")))
+    outcomes = {5: member, 6: other}
+    monkeypatch.setattr(aw, "_scalar_from_eis_raw",
+                        lambda raw, *, channel, **_k: outcomes[channel])
+    mixed = aw.eis_impedance_objective(steps, PARAMS, kind="sigma",
+                                       step_tags={n: {"channel": str(ch)} for n, ch in
+                                                  zip(steps, (5, 6))})
+    assert calibration_json(mixed.calibration) == [dict(member.calibration),
+                                                   dict(other.calibration)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("simulated", [True, False])
+async def test_run_provenance_extra_records_simulated_rig(connected, tmp_path: Path,
+                                                          monkeypatch, simulated):
+    """§5.4: ``provenance.json`` says whether the rig was simulated, by the session
+    predicate — ``false`` meaning *not confirmed simulated*, which the record says."""
+    from softae.core import rig_session
+
+    assert rig_session.session_is_simulated(connected) is True     # premise: all mocks
+    if not simulated:
+        monkeypatch.setattr(rig_session, "session_is_simulated", lambda manager: False)
+    store = DataStore(tmp_path / "proj_rig")
+    result = await run_autonomous_campaign(_spec(budget=1), manager=connected,
+                                           data_store=store)
+    document = json.loads((store.run_dir(result.run_id) / "provenance.json")
+                          .read_text(encoding="utf-8"))
+    store.close()
+
+    rig = document["extra"]["rig"]
+    assert rig["simulated"] is simulated
+    assert rig["predicate"] == "rig_session.session_is_simulated"
+    assert "not confirmed" in rig["false_means"]
+    assert "workflow_trial" in document["extra"]                    # still beside it
+
+
+#: Every `doe_parameters` column the told path writes or the record could disturb.
+_OBJECTIVE_COLUMNS = ("objective_value", "objective_reported", "objective_kind",
+                      "objective_lower", "outcome", "failure_reason")
+#: The loop's decision events: what was told, measured-untold, or counted as failed.
+_DECISION_EVENTS = ("result", "result_untold", "trial_unmeasured", "bound_streak",
+                    "parked")
+
+
+async def _composition_run(tmp_path: Path, monkeypatch, name: str, *, channels,
+                           aware: bool, head: bool):
+    """One mock composition campaign; *head* restores HEAD's extractor returns exactly:
+    a bare float for an admitted value no route replaced (§5.2 (i)) and a bare float
+    for a replicate mean (§5.2 (ii)). The second wrapper is load-bearing: regime-aware
+    members are route-A values carrying ``unrouted``, which the first passes through
+    whole, so the aggregate still builds a mean observation. Nothing else differs."""
+    from softae.analysis.eis import regime_route as rr
+    from softae.analysis.eis.observation import REPLICATE_MEAN, SigmaObservation
+    from softae.core import autonomous_wiring as aw
+    from softae.tools.eis_validate_mock import MockRig, install_mock_picos
+    from tests.test_autonomous_composition import FILM_APEX_HZ
+    from tests.test_autonomous_composition import _spec as composition_spec
+
+    with monkeypatch.context() as m:
+        m.setattr(rr, "regime_settings", lambda config=None: rr.RegimeSettings(
+            enabled=aware, regime_b=False))
+        if head:
+            sigma, aggregate = aw._sigma_from_eis_raw, aw.eis_impedance_objective
+
+            def sigma_at_head(*a, **k):
+                out = sigma(*a, **k)
+                if (isinstance(out, SigmaObservation) and out.kind == "value"
+                        and out.admitted and out.unrouted is None):
+                    return out.reported
+                return out
+
+            def aggregate_at_head(*a, **k):
+                out = aggregate(*a, **k)
+                return float(out.reported) if getattr(out, "basis", "") == REPLICATE_MEAN \
+                    else out
+
+            m.setattr(aw, "_sigma_from_eis_raw", sigma_at_head)
+            m.setattr(aw, "eis_impedance_objective", aggregate_at_head)
+        mgr = create_mock_manager(config={})
+        install_mock_picos(mgr, MockRig(default_apex_hz=FILM_APEX_HZ))
+        await mgr.connect_all()
+        store = DataStore(tmp_path / name)
+        events: list[dict] = []
+        try:
+            result = await run_autonomous_campaign(
+                composition_spec(channels=channels, budget=2), manager=mgr,
+                data_store=store, on_event=events.append)
+            rows = store.query_doe_parameters(run_id=result.run_id)
+        finally:
+            store.close()
+            await mgr.disconnect_all()
+    decisions = [{k: v for k, v in e.items() if k not in ("ts", "timestamp", "run_id")}
+                 for e in events if e["type"] in _DECISION_EVENTS]
+    return result, sorted(rows, key=lambda r: r["doe_id"]), decisions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channels", "aware"), [((21, 22), True), ((21,), False)],
+                         ids=["replicates_regime_aware", "single_well_flag_off"])
+async def test_campaign_calibration_record_new_objective_columns_unchanged(
+        tmp_path: Path, monkeypatch, channels, aware):
+    """§6's end-to-end control, over every objective column and every decision event:
+    the same mock campaign with HEAD's extractor returns and with this wave's. Every row
+    with a report gains a ``calibration`` record; nothing told, decided or written to an
+    objective column moves. ``replicates_regime_aware`` is the spec's configuration
+    (regime_aware on, regime_b off: path (ii)); ``single_well_flag_off`` reaches path (i),
+    an admitted value no route replaced."""
+    head, head_rows, head_events = await _composition_run(
+        tmp_path, monkeypatch, "head", channels=channels, aware=aware, head=True)
+    new, new_rows, new_events = await _composition_run(
+        tmp_path, monkeypatch, "new", channels=channels, aware=aware, head=False)
+
+    from softae.analysis.eis.observation import REPLICATE_MEAN, VALUE_ADMITTED_BASES
+
+    told = [r for r in new_rows if r["objective_kind"] == "value"]
+    assert told, "premise: the run told values, so the told path was exercised"
+    # The path each configuration names was the one taken: path (ii) records every
+    # told trial as a replicate mean, path (i) as the single well's own basis.
+    bases = [json.loads(r["observation_json"])["basis"] for r in told]
+    if len(channels) > 1:
+        assert bases == [REPLICATE_MEAN] * len(told), bases
+    else:
+        assert all(b in VALUE_ADMITTED_BASES for b in bases), bases
+    # Positive control: HEAD's returns recorded nothing for the told wells this wave
+    # now records — the two runs did take different extractor paths.
+    assert all(r["observation_json"] is None for r in head_rows
+               if r["objective_kind"] == "value")
+    for row in new_rows:
+        assert "calibration" in json.loads(row["observation_json"]), row["doe_id"]
+    assert [{c: r[c] for c in _OBJECTIVE_COLUMNS} for r in new_rows] == [
+        {c: r[c] for c in _OBJECTIVE_COLUMNS} for r in head_rows]
+    assert [type(r["objective_value"]) for r in new_rows] == [
+        type(r["objective_value"]) for r in head_rows]
+    assert new_events == head_events
+    assert (new.n_trials, new.best_objective, new.best_params, new.final_state) == (
+        head.n_trials, head.best_objective, head.best_params, head.final_state)
+    assert new.history == head.history

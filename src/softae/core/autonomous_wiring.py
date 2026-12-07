@@ -2819,6 +2819,8 @@ def _probe_params(spec: CampaignSpec) -> dict[str, Any]:
             probe[name] = (float(bounds["low"]) + float(bounds["high"])) / 2.0
         elif isinstance(bounds, (list, tuple)) and len(bounds) >= 2:
             probe[name] = (float(bounds[0]) + float(bounds[1])) / 2.0
+        elif isinstance(bounds, dict) and bounds.get("choices"):
+            probe[name] = bounds["choices"][0]    # as _parameter_midpoint and preflight
     return probe
 
 
@@ -3170,7 +3172,7 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
     """The trial metric for one EIS step result, or None if unusable.
 
     mean |Z| (a float) under a volume campaign; under a σ campaign, whatever
-    :func:`_sigma_from_eis_raw` returns — a float, a ``SigmaObservation`` or None.
+    :func:`_sigma_from_eis_raw` returns — a ``SigmaObservation`` or None.
     *regime* is the campaign's one ``RegimeSettings`` (R6), passed through, and
     *cell_capacitance* is this channel's C_cell on its board (slice 2), likewise.
 
@@ -3259,16 +3261,16 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
                         thickness_um: float | None = None,
                         regime: Any = None,
                         cell_capacitance: float | None = None) -> Any:
-    """σ for one EIS step result: a float, a ``SigmaObservation``, or ``None``.
+    """σ for one EIS step result: a ``SigmaObservation``, or ``None``.
 
     Three answers, read off :func:`~softae.analysis.eis.observation.sigma_observation`
     (the one mapping from a report to *value / lower bound / upper bound*):
 
-    * **a float** — an admitted σ value, exactly as before; the loop tells it.
-    * **an admitted value ``SigmaObservation``** — the same value when a regime route
-      replaced the report: it carries the displaced statement (``unrouted``), so it is
-      returned whole for the loop to record before telling ``reported``
-      (``regime_b_keep_legacy_spec.md`` §2.4).
+    * **an admitted value ``SigmaObservation``** — returned whole for the loop to record
+      (its calibration, and the displaced statement ``unrouted`` when a regime route
+      replaced the report) before telling ``reported``, the float this returned before
+      the record existed (``regime_b_keep_legacy_spec.md`` §2.4;
+      ``mock_store_and_well_calibration_spec.md`` §5.2).
     * **a ``SigmaObservation``** — a successful measurement with no told value: an
       admitted bound (a regime-route bound, which the store records with its kind),
       or a classified spectrum — A, B, C, or an unrecognised-shape U (treated like
@@ -3297,8 +3299,7 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
 
     obs = sigma_observation(report)          # never raises
     if obs.kind == VALUE and obs.admitted:
-        # finite and > 0 by construction; whole only when there is a record to keep
-        return obs if obs.unrouted is not None else obs.reported
+        return obs                           # reported is finite and > 0 by construction
     try:
         if not report.ok:
             logger.warning("objective_rejected_by_gates",
@@ -3494,17 +3495,18 @@ def eis_impedance_objective(
 
     **Bounds are never averaged (R4).** The replicates are distinct films, and a
     bound on one film says nothing numeric about another, so only *values* enter
-    the mean. With at least one value the trial returns that mean, exactly as
-    before, and any bounds beside it are logged — except that a lone value arriving
-    as an observation (a route replaced its report, so it carries ``unrouted``) is
-    returned as that observation, for the loop to record and then tell; averaged,
-    such records are logged as lost (operator Q4 (a)). With no value but at least one
-    measured channel (a bound, or a classified spectrum) the trial is a
-    measurement with nothing to tell: one channel's observation is returned as it
-    is, and several are not combined — the trial gets a classified, kind-less
-    observation, so it resets the park streak and labels feasible without
-    claiming a number for the trial row (``channel=0``). Each spectrum's own bound
-    is still on its ``fit_results`` row.
+    the mean, and any bounds beside it are logged. A lone value is returned as the
+    observation it arrived as, for the loop to record and then tell; two or more are
+    averaged into the same float as before, returned as a
+    :func:`~softae.analysis.eis.observation.replicate_mean` observation carrying the
+    members' calibration (spec §5.2 (ii)) — their ``unrouted`` records are logged as
+    lost (operator Q4 (a)). Floats only (mean |Z|) return the bare mean. With no
+    value but at least one measured channel (a bound, or a classified spectrum) the
+    trial is a measurement with nothing to tell: one channel's observation is returned
+    as it is, and several are not combined — the trial gets a classified, kind-less
+    observation carrying the members' calibration, so it resets the park streak and
+    labels feasible without claiming a number for the trial row (``channel=0``).
+    Each spectrum's own bound is still on its ``fit_results`` row.
     """
     measured: list[tuple[str, int, Any]] = []  # (step name, channel, raw result)
     if step_tags is not None:
@@ -3535,7 +3537,7 @@ def eis_impedance_objective(
         kind, has_thickness=any(t is not None for t in thickness.values()))
 
     scalars: list[float] = []
-    told_obs: list[Any] = []                  # told values that carry a record
+    told_values: list[Any] = []               # each told member as returned, in order
     untold: list[Any] = []                    # measured channels with no value
     for name, channel, raw in measured:
         value = _scalar_from_eis_raw(
@@ -3548,27 +3550,33 @@ def eis_impedance_objective(
             untold.append(value)
             continue
         scalars.append(told)
-        if hasattr(value, "counts_as_measured"):
-            told_obs.append(value)
+        told_values.append(value)
     if scalars:
         if untold:
             logger.info("objective_bounds_not_averaged", n_values=len(scalars),
                         kinds=[o.kind for o in untold],
                         msg="replicate bounds are kept out of the mean (R4)")
+        told_obs = [v for v in told_values if hasattr(v, "counts_as_measured")]
         if len(scalars) == 1 and told_obs:
             return told_obs[0]                # the loop records it, then tells the float
-        if told_obs:
+        mean = float(sum(scalars) / len(scalars))
+        if not told_obs:
+            return mean                       # floats only (mean |Z|): nothing to record
+        lost = sum(o.unrouted is not None for o in told_obs)
+        if lost:
             # Operator Q4 (a): a mean has no one DOE row for its members' records.
             logger.warning("objective_unrouted_not_recorded", n_values=len(scalars),
-                           n_records=len(told_obs),
+                           n_records=lost,
                            msg="replicate values averaged into one told mean; their "
                                "unrouted records are not persisted")
-        return float(sum(scalars) / len(scalars))
+        from softae.analysis.eis.observation import replicate_mean
+
+        return replicate_mean(told_values, mean)  # the loop records it, tells `mean`
     if not untold:
         return None
     if len(untold) == 1:
         return untold[0]
-    from softae.analysis.eis.observation import unmeasured
+    from softae.analysis.eis.observation import merge_calibrations, unmeasured
 
     # Every member counts as measured, so at least one is classified (an admitted
     # bound is a regime-A route answer); that one's label makes the trial measured.
@@ -3579,7 +3587,8 @@ def eis_impedance_objective(
     # A withheld value stays classified with the flag off (Q3 option B), which
     # `unmeasured` cannot know from the flag alone: keep the anchor's verdict.
     return replace(merged, basis="replicates_not_combined",
-                   classified=merged.classified or anchor.classified)
+                   classified=merged.classified or anchor.classified,
+                   calibration=merge_calibrations(untold))
 
 
 def eis_impedance_objective_for_channel(
@@ -4539,13 +4548,20 @@ async def run_autonomous_campaign(
             _stocks = resolve_stocks(spec, load_loadout(data_store), _sols)
             emit("stocks_resolved", **stocks_resolved_event(_stocks))
 
+            from softae.core import rig_session
+
             _mid = _parameter_midpoint()
+            # Nothing else in a run says it was simulated (spec §5.4). The predicate
+            # answers False on any failure, so the record says what False means.
+            _rig = {"simulated": rig_session.session_is_simulated(manager),
+                    "predicate": "rig_session.session_is_simulated",
+                    "false_means": "not confirmed simulated (any check failure)"}
             write_run_provenance(
                 data_store.run_dir(run_id),
                 spec=spec,
                 workflow=build_trial_workflow(spec, _mid, catalog=catalog),
                 tasks=catalog, chemicals=_chems, solutions=_sols,
-                stocks=_stocks, extra=_provenance_trial_note(spec, _mid),
+                stocks=_stocks, extra={**_provenance_trial_note(spec, _mid), "rig": _rig},
             )
         except Exception:
             logger.warning("run_provenance_skipped", exc_info=True)

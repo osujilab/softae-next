@@ -49,16 +49,16 @@ def _raw(f: np.ndarray, Z: np.ndarray) -> list[np.ndarray]:
 def _told(objective):
     """The number a σ objective tells the optimizer.
 
-    A bare float is told as it is. Since the keep-legacy wave (operator Q1: route A keeps
-    the statement it displaced), a route-A value arrives as an admitted ``value``
-    ``SigmaObservation`` carrying ``unrouted`` instead, and the loop tells its
-    ``reported`` — so that is the number these tests compare. Anything else (a bound, a
-    withheld value) tells nothing, and is refused here rather than compared.
+    A bare float is told as it is. Since the calibration wave
+    (``mock_store_and_well_calibration_spec.md`` §5.2) every admitted σ value arrives as
+    an admitted ``value`` ``SigmaObservation`` — with ``unrouted`` when a route displaced
+    a report, without it otherwise — and the loop tells its ``reported``, so that is the
+    number these tests compare. Anything else (a bound, a withheld value) tells nothing,
+    and is refused here rather than compared.
     """
     if not hasattr(objective, "counts_as_measured"):
         return objective
     assert objective.kind == "value" and objective.admitted, objective
-    assert objective.unrouted is not None, "an observation is returned only with a record"
     return objective.reported
 
 
@@ -363,7 +363,7 @@ class TestOneSigmaEverywhere:
         self._use_engine(monkeypatch, "legacy")
         f, Z = _measurable_spectrum()
 
-        objective = _sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0)
+        objective = _told(_sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0))
 
         assert objective is not None
         assert objective == pytest.approx(

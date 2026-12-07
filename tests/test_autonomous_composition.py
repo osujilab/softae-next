@@ -365,3 +365,65 @@ async def test_a_composition_axes_campaign_runs_end_to_end(connected, tmp_path: 
     # Every trial recorded the formulation it cast, so a thickness exists per well.
     assert store.predicted_thickness_um(result.run_id, 21) is not None
     store.close()
+
+
+# ── The objective probe's categorical axes (`mock_store_and_well_calibration_spec.md` §4) ──
+
+
+def _categorical_axis_spec() -> CampaignSpec:
+    """An axes campaign whose molar-ratio axis is searched over discrete choices."""
+    space = {"ratio_PEO_LiCl": {"type": "categorical", "choices": [10.0, 20.0, 30.0]},
+             "driedfrac_SiO2": {"type": "float", "low": 0.0, "high": 0.2}}
+    return TestCampaignFromCompositionAxes()._spec_from_axes(parameter_space=space)
+
+
+def _axis_missing(logs) -> list[dict]:
+    return [e for e in logs if e["event"] == "composition_axis_missing"]
+
+
+def test_resolve_objective_categorical_composition_axis_no_axis_missing_warning():
+    """The launch-time probe hands the solver every axis, a categorical one at
+    ``choices[0]`` as its siblings do, so no ``composition_axis_missing`` fires."""
+    from structlog.testing import capture_logs
+
+    from softae.core.autonomous_wiring import resolve_objective
+
+    with capture_logs() as logs:
+        resolve_objective(_categorical_axis_spec())
+    assert not _axis_missing(logs), _axis_missing(logs)
+
+
+def test_resolve_objective_categorical_axis_answer_unchanged():
+    """HEAD's answer for this spec, pinned: the probe value moved, the decision did not."""
+    from softae.core.autonomous_wiring import resolve_objective
+
+    assert resolve_objective(_categorical_axis_spec()) == (
+        "sigma", "composition mode — the twin can predict a thickness")
+
+
+def test_resolve_objective_ternary_categorical_axis_returns_sigma():
+    """The probe change is a behaviour change for the ternary preset (``spec.formulation``,
+    not ``general_formulation``): HEAD's probe skipped a categorical ``eo_li_ratio``, so
+    ``plan_formulation`` raised ``KeyError('eo_li_ratio')`` out of ``resolve_objective``.
+    Probed at ``choices[0]`` it now plans, and the campaign is composition mode."""
+    from softae.core.autonomous_wiring import resolve_objective
+
+    space = {"eo_li_ratio": {"type": "categorical", "choices": [10.0, 20.0, 30.0]},
+             "silica_vol_frac": {"type": "float", "low": 0.0, "high": 0.2}}
+    spec = _spec(parameter_space=space)
+    assert spec.formulation is not None and spec.general_formulation is None  # premise
+    assert resolve_objective(spec) == (
+        "sigma", "composition mode — the twin can predict a thickness")
+
+
+def test_build_targets_from_axes_missing_axis_still_warns():
+    """Positive control: a suggestion genuinely lacking a searched axis still warns —
+    the warning was silenced at the probe, not in ``composition_axes``."""
+    from structlog.testing import capture_logs
+
+    from softae.core.composition_axes import build_targets_from_axes
+
+    build = build_targets_from_axes(TestCampaignFromCompositionAxes()._axes())
+    with capture_logs() as logs:
+        build({"driedfrac_SiO2": 0.1})
+    assert [e["axis"] for e in _axis_missing(logs)] == ["ratio_PEO_LiCl"]

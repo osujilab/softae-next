@@ -10,9 +10,10 @@ wiring, the checkpoint and the loop.
 The golden strings below were captured from HEAD ``fd643cf`` **before** any source edit
 and are committed as literals: they are the regime_b-off byte-identity pin, never to be
 regenerated from the code under test. Since ``floor_provenance_persist_spec.md`` §3.4 the
-record carries exactly one more key, ``"bound_provenance"``, always written and always
-last; the pins below assert *HEAD's bytes plus that one key*, so any other drift still
-fails.
+record carries one more key, ``"bound_provenance"``, always written and always last, and
+since ``mock_store_and_well_calibration_spec.md`` §5.1 one more, ``"calibration"``, always
+written immediately before it; the pins below assert *HEAD's bytes plus those two keys*,
+so any other drift still fails.
 """
 
 from __future__ import annotations
@@ -138,11 +139,13 @@ GOLDEN_OBS = {
 }
 
 
-def _head_plus_provenance(head: str, value: str = "null") -> str:
-    """*head* with exactly one key appended, ``"bound_provenance"``, as ``_safe_json``
-    spells it. HEAD's bytes stay a byte-for-byte prefix: only the closing brace moves."""
+def _head_plus_records(head: str) -> str:
+    """*head* with exactly two keys appended, ``"calibration"`` then
+    ``"bound_provenance"``, both ``null`` as ``_safe_json`` spells them (a hand-built
+    observation carries neither). HEAD's bytes stay a byte-for-byte prefix: only the
+    closing brace moves."""
     assert head.endswith("}") and '"bound_provenance"' not in head
-    return f'{head[:-1]}, "bound_provenance": {value}}}'
+    return f'{head[:-1]}, "calibration": null, "bound_provenance": null}}'
 
 
 #: The keys every record carries, in written order, before any conditional key.
@@ -151,28 +154,32 @@ FIXED_KEYS = list(DataStore.DOE_OBSERVATION_FIELDS)
 
 @pytest.mark.parametrize("name", sorted(GOLDEN_OBS))
 def test_record_doe_observation_flag_off_json_byte_identical_to_head(doe, name):
-    """HEAD's record byte for byte, plus ``"bound_provenance": null`` (a hand-built
-    observation carries none). Still a full-string equality: any other drift fails."""
+    """HEAD's record byte for byte, plus ``"calibration": null, "bound_provenance":
+    null`` (a hand-built observation carries neither). Still a full-string equality: any
+    other drift fails."""
     store, run_id = doe
     obs, head = GOLDEN_OBS[name]
-    assert obs.provenance is None
+    assert obs.provenance is None and obs.calibration is None
     doe_id = _new_doe(store, run_id)
     store.record_doe_observation(doe_id, obs)
-    assert _stored(store, doe_id) == _head_plus_provenance(head)
+    assert _stored(store, doe_id) == _head_plus_records(head)
 
 
 @pytest.mark.parametrize("key", ["b_off", "a_off"])
 def test_record_doe_observation_engine_unrouted_report_has_no_unrouted_key(doe, reports,
                                                                           key):
-    """A report no route replaced writes HEAD's fixed shape plus ``bound_provenance``:
-    no ``"unrouted"`` key, and the provenance is the observation's, verbatim."""
+    """A report no route replaced writes HEAD's fixed shape plus ``calibration`` and
+    ``bound_provenance``: no ``"unrouted"`` key, and both records are the observation's,
+    verbatim."""
     store, run_id = doe
     obs = sigma_observation(reports[key])
     assert obs.unrouted is None and obs.provenance is not None
+    assert obs.calibration is not None
     doe_id = _new_doe(store, run_id)
     store.record_doe_observation(doe_id, obs)
     stored = json.loads(_stored(store, doe_id))
-    assert list(stored) == FIXED_KEYS + ["bound_provenance"]
+    assert list(stored) == FIXED_KEYS + ["calibration", "bound_provenance"]
+    assert stored["calibration"] == dict(obs.calibration)
     assert stored["bound_provenance"] == json.loads(json.dumps(dict(obs.provenance)))
 
 
@@ -184,7 +191,7 @@ def test_record_doe_observation_with_unrouted_nests_record_under_unrouted_key(do
     obs = sigma_observation(routed)
     store.record_doe_observation(doe_id, obs)
     stored = json.loads(_stored(store, doe_id))
-    assert list(stored) == FIXED_KEYS + ["unrouted", "bound_provenance"]
+    assert list(stored) == FIXED_KEYS + ["unrouted", "calibration", "bound_provenance"]
     assert stored["bound_provenance"] == json.loads(json.dumps(dict(obs.provenance)))
     assert stored["basis"] == REGIME_B_FILM_ARC and stored["admitted"] is True
     record = stored["unrouted"]
@@ -231,13 +238,17 @@ def test_sigma_from_eis_raw_route_a_value_told_returns_observation_with_unrouted
     assert record["mode"] == off.mode and record["R_basis"] == off.R_basis
 
 
-def test_sigma_from_eis_raw_admitted_value_without_record_returns_float(monkeypatch,
-                                                                       reports):
-    """Positive control: the same told value with no record is HEAD's bare float."""
+def test_sigma_from_eis_raw_admitted_value_without_route_returns_observation(
+        monkeypatch, reports):
+    """The same told value with no route is an observation too since the calibration
+    wave (spec §5.2 (i)): no ``unrouted``, its calibration, and the number HEAD's bare
+    float was — a Python float, so the loop tells exactly what it told."""
     r = reports["b_on"]
     bare = dataclasses.replace(r, sigma=dataclasses.replace(r.sigma, unrouted=None))
     out = _extract(monkeypatch, bare)
-    assert type(out) is float and out == r.sigma.value
+    assert isinstance(out, SigmaObservation) and out.unrouted is None
+    assert (out.kind, out.admitted) == ("value", True) and out.calibration is not None
+    assert type(out.reported) is float and out.reported == r.sigma.value
 
 
 # ── T12 / Q4: the replicate aggregate ────────────────────────────────────────────────
@@ -269,10 +280,14 @@ def test_eis_impedance_objective_admitted_observation_counts_as_scalar_not_untol
 
 
 def test_eis_impedance_objective_averaged_records_logged_lost_mean_told(monkeypatch):
-    """Q4 (a): two values average to one told float; the loss is a log line."""
+    """Q4 (a): two values average to one told mean, now a merged value observation
+    (spec §5.2 (ii)); the unrouted record's loss is still a log line."""
+    from softae.analysis.eis.observation import REPLICATE_MEAN
+
     with structlog.testing.capture_logs() as logs:
         out = _aggregate(monkeypatch, {1: _told_obs(2e-5), 2: 4e-5})
-    assert type(out) is float and out == pytest.approx(3e-5)
+    assert (out.kind, out.basis, out.admitted) == ("value", REPLICATE_MEAN, True)
+    assert type(out.reported) is float and out.reported == pytest.approx(3e-5)
     lost = [e for e in logs if e["event"] == "objective_unrouted_not_recorded"]
     assert len(lost) == 1 and lost[0]["n_records"] == 1 and lost[0]["n_values"] == 2
 
@@ -544,6 +559,33 @@ async def test_run_autonomous_campaign_checkpoint_c_cell_rows_only_when_live_res
     detail = changed[0]["detail"]
     assert f"#{launched_row} at launch" in detail and f"#{superseding_row} now" in detail
     assert f"board {board} ch21" in detail and f"board {board} ch22" in detail
+
+
+#: Every ``doe_parameters`` column the told path writes or the record could disturb.
+OBJECTIVE_COLUMNS = ("objective_value", "objective_reported", "objective_kind",
+                     "objective_lower", "outcome", "failure_reason")
+
+
+@pytest.mark.asyncio
+async def test_close_well_unrouted_admitted_value_records_calibration_then_tells_same_float(
+        store, manager, monkeypatch, reports):
+    """Spec §5.2 (i) end to end through ``_close_well``: the extractor's observation (no
+    route) lands in ``observation_json`` with its calibration FIRST, then the loop tells
+    exactly the float HEAD's extractor returned — every objective column identical to
+    that float's own closing (the control run below)."""
+    r = reports["b_on"]
+    bare = dataclasses.replace(r, sigma=dataclasses.replace(r.sigma, unrouted=None))
+    obs = _extract(monkeypatch, bare)
+    assert obs.unrouted is None and obs.calibration is not None
+    calls, row = await _close_through_loop(store, manager, monkeypatch, obs)
+    assert [name for name, _ in calls] == ["record_doe_observation", "update_doe_objective"]
+    assert calls[1][1] == r.sigma.value and type(calls[1][1]) is float
+    stored = json.loads(row["observation_json"])
+    assert list(stored)[-2:] == ["calibration", "bound_provenance"]
+    assert stored["calibration"] == dict(obs.calibration)
+    _, head = await _close_through_loop(store, manager, monkeypatch, r.sigma.value)
+    assert head["observation_json"] is None                     # the control is HEAD's path
+    assert {c: row[c] for c in OBJECTIVE_COLUMNS} == {c: head[c] for c in OBJECTIVE_COLUMNS}
 
 
 @pytest.mark.asyncio

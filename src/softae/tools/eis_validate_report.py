@@ -560,8 +560,10 @@ def generate(
     return build_payload(records, cells, spec, verdict)
 
 
-def resolve_project(explicit: str | None) -> Path:
-    """``--project``, else the loader's ``[data] project_dir``. Never a literal.
+def resolve_project(explicit: str | None, *, mock: bool = False) -> Path:
+    """``--project``, else the loader's ``[data] project_dir`` -- or its ``mock``
+    subfolder under *mock*, where ``run --mock`` writes. Never a literal. A named
+    project is used as given, *mock* or not.
 
     The repo root holds a 0-row database stub that a hardcoded relative path
     would silently find and report as an empty validation. A blank value raises
@@ -570,7 +572,7 @@ def resolve_project(explicit: str | None) -> Path:
     """
     from softae.core import project_arg
 
-    return Path(project_arg.resolve(explicit)).expanduser()
+    return Path(project_arg.resolve(explicit, mock=mock)).expanduser()
 
 
 def resolve_db(project: Path) -> Path:
@@ -583,11 +585,24 @@ def resolve_db(project: Path) -> Path:
     return Path(project) / "db" / name
 
 
+def _mock_hint(project: Path, *, explicit: bool, mock: bool) -> str:
+    """Where a bare ``report`` may have missed rows: the default project's mock store.
+    Only then — under ``--mock`` it is the store read, and a named project is the
+    operator's choice, which ``--mock`` would not redirect."""
+    mock_db = project / "mock" / "db"
+    if explicit or mock or not mock_db.is_dir():
+        return ""
+    return f" (a mock store exists at {mock_db}; rerun with --mock to read it)"
+
+
 def cmd_report(args: Any) -> int:
-    project = resolve_project(getattr(args, "project", None))
+    explicit = getattr(args, "project", None) is not None
+    mock = bool(getattr(args, "mock", False))
+    project = resolve_project(getattr(args, "project", None), mock=mock)
     db_path = resolve_db(project)
+    hint = _mock_hint(project, explicit=explicit, mock=mock)
     if not db_path.exists():
-        print(f"No database at {db_path}")
+        print(f"No database at {db_path}{hint}")
         return 1
 
     payload = generate(
@@ -595,7 +610,7 @@ def cmd_report(args: Any) -> int:
         min_treatment=getattr(args, "min_treatment", None),
     )
     if not payload["completeness"]["n_sweeps"]:
-        print(f"No sweeps recorded for validation '{args.validation_name}'.")
+        print(f"No sweeps recorded for validation '{args.validation_name}'.{hint}")
         return 1
 
     print(render(payload))

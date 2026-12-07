@@ -105,6 +105,7 @@ No I/O and no config reads (a warning is logged on an unreadable report); never 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -212,14 +213,18 @@ _CEILING_FIELDS = BOUND_PROVENANCE_FIELDS[6:]
 #: :data:`~softae.analysis.eis.report.CALIBRATION_STATES` and discriminates the other two.
 CALIBRATION_IDENTITY_FIELDS = ("calibration_state", "calibration_hash",
                                "calibration_stale_reason")
+#: :attr:`SigmaObservation.basis` of the told mean of two or more replicate values
+#: (:func:`replicate_mean`): a statement about the trial, not one spectrum's basis.
+REPLICATE_MEAN = "replicate_mean"
 
 __all__ = ["VALUE", "LOWER_BOUND", "UPPER_BOUND", "KINDS", "CLASSIFIED_REGIMES",
            "U_SHAPE_REASONS", "U_BAD_DATA_REASONS", "VALUE_WITHHELD_REGIMES",
            "VALUE_ADMITTED_BASES", "WITHHELD_REGIME", "WITHHELD_BASIS", "WITHHELD_GATES",
            "WITHHELD_REASONS", "UNROUTED_OBSERVATION_FIELDS", "UNROUTED_REPORT_FIELDS",
            "BOUND_PROVENANCE_FIELDS", "FLOOR_SOURCE_NONE", "FLOOR_SOURCE_UNLABELLED",
-           "FLOOR_SOURCES", "CALIBRATION_IDENTITY_FIELDS", "SigmaObservation",
-           "bound_provenance", "calibration_identity", "is_classified",
+           "FLOOR_SOURCES", "CALIBRATION_IDENTITY_FIELDS", "REPLICATE_MEAN",
+           "SigmaObservation", "bound_provenance", "calibration_identity",
+           "calibration_json", "is_classified", "merge_calibrations", "replicate_mean",
            "sigma_observation", "unmeasured"]
 
 
@@ -261,6 +266,11 @@ class SigmaObservation:
     #: return, a kind-``None`` one included, so a bound with no ceiling still records
     #: why. ``None`` = not read (built by :func:`unmeasured` alone, or unreadable).
     provenance: tuple[tuple[str, Any], ...] | None = field(default=None, compare=False)
+    #: The calibration the report was analysed under, as ``((field, value), ...)`` over
+    #: :data:`CALIBRATION_IDENTITY_FIELDS` — three ``None`` when the report states none;
+    #: ``None`` = not read. A replicate merge whose members disagree holds one such
+    #: record (or ``None``) per member instead (:func:`merge_calibrations`).
+    calibration: tuple[Any, ...] | None = field(default=None, compare=False)
 
     @property
     def counts_as_measured(self) -> bool:
@@ -314,13 +324,14 @@ def _regime_aware(report: Any) -> bool:
 def sigma_observation(report: Any) -> SigmaObservation:
     """Map a ``SpectrumReport`` to its :class:`SigmaObservation`. Never raises.
 
-    Every return carries :attr:`SigmaObservation.provenance`, the kind-``None`` ones
-    too: a ceiling-less bound states nothing and is exactly the row that most needs
-    to say why.
+    Every return carries :attr:`SigmaObservation.provenance` and
+    :attr:`~SigmaObservation.calibration`, the kind-``None`` ones too: a ceiling-less
+    bound states nothing and is exactly the row that most needs to say why.
     """
     prov = bound_provenance(report)
     record = None if prov is None else tuple(prov.items())
-    return replace(_sigma_observation(report), provenance=record)
+    return replace(_sigma_observation(report), provenance=record,
+                   calibration=_calibration_record(report))
 
 
 def _sigma_observation(report: Any) -> SigmaObservation:
@@ -477,6 +488,102 @@ def _calibration_fields(report: Any) -> dict[str, Any]:
             "calibration_hash": _text(getattr(report, "calibration_hash", None)),
             "calibration_stale_reason": _text(
                 getattr(report, "calibration_stale_reason", None))}
+
+
+def _calibration_record(report: Any) -> tuple[tuple[str, Any], ...] | None:
+    """:func:`calibration_identity` as a record — or ``None`` when *not read* (no report,
+    or one whose calibration part raises), never the three nulls that
+    :func:`calibration_identity` returns for both, which mean *read, none stated*."""
+    if report is None:
+        return None
+    read = _read_part(_calibration_fields, report, CALIBRATION_IDENTITY_FIELDS)
+    return None if read is None else tuple(read.items())
+
+
+def merge_calibrations(members: Any) -> tuple[Any, ...] | None:
+    """The calibration record of replicate *members*, in order. Never raises.
+
+    Anything without a record (a bare float, an unread report) counts as *not read*.
+    ``None`` when no member's was read; the one shared record when every member's was
+    read and all agree, so the trial reads like a single well; otherwise a tuple of one
+    record (or ``None``) per member, logged — one record would claim a single
+    calibration for a value read under several (spec §5.3).
+    """
+    records = tuple(getattr(m, "calibration", None) for m in members)
+    if all(r is None for r in records):
+        return None
+    # Equality, not a set: a hand-built record may hold an unhashable value.
+    if None not in records and all(r == records[0] for r in records[1:]):
+        return records[0]
+    logger.info("objective_replicate_calibration_mixed", n_members=len(records),
+                n_unread=sum(r is None for r in records))
+    return records
+
+
+def _calibration_dict(x: Any) -> dict[str, Any] | None:
+    """One well's calibration as a dict — from a mapping (:func:`calibration_identity`'s
+    shape) or a record of ``(field, value)`` pairs — else ``None`` (not one well's)."""
+    if isinstance(x, Mapping):
+        return dict(x)
+    if (isinstance(x, tuple) and x
+            and all(isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], str)
+                    for p in x)):
+        return dict(x)
+    return None
+
+
+def _unrecognised_calibration(x: Any) -> None:
+    logger.warning("calibration_json_unrecognised", type=type(x).__name__)
+    return None
+
+
+def _member_json(member: Any) -> dict[str, Any] | None:
+    if member is None:
+        return None
+    one = _calibration_dict(member)
+    return one if one is not None else _unrecognised_calibration(member)
+
+
+def calibration_json(record: Any) -> dict[str, Any] | list[Any] | None:
+    """:attr:`SigmaObservation.calibration` as ``observation_json`` writes it: ``None``
+    (not read); a dict keyed by :data:`CALIBRATION_IDENTITY_FIELDS`; or, for replicates
+    that disagreed, a list of one such dict (or ``None``) per member. Never raises.
+
+    A mapping is taken as one well's dict and a tuple or list of such is a merge. Any
+    other shape — whole, or as a member — is written ``None`` (*not read*) after a
+    warning, never raised: this runs inside ``record_doe_observation``, whose caller
+    swallows a raise, so one unreadable key would otherwise cost the well's whole
+    record. Members are converted one level deep, so no input recurses.
+    """
+    if record is None:
+        return None
+    one = _calibration_dict(record)
+    if one is not None:
+        return one
+    if isinstance(record, (tuple, list)):
+        return [_member_json(member) for member in record]
+    return _unrecognised_calibration(record)
+
+
+def replicate_mean(members: Any, reported: float) -> SigmaObservation:
+    """The told mean of two or more replicate values, as a value observation.
+
+    *reported* is the caller's mean, kept exactly as given: the number told is the one
+    computed before this record existed (spec §5.2 (ii)). The rest describes the trial,
+    not one spectrum — the members' shared label (else ``""``), classified only if every
+    member was, no route record, no provenance — plus :func:`merge_calibrations`.
+    """
+    def shared(name: str) -> Any:
+        values = {getattr(m, name, "") for m in members}
+        return values.pop() if len(values) == 1 else ""
+
+    return SigmaObservation(
+        kind=VALUE, reported=reported, lower=None, regime=shared("regime"),
+        basis=REPLICATE_MEAN, R_film_ohm=None, admitted=True,
+        classified=all(getattr(m, "classified", False) for m in members),
+        regime_reason=shared("regime_reason"),
+        regime_aware=all(getattr(m, "regime_aware", False) is True for m in members),
+        calibration=merge_calibrations(members))
 
 
 def _unrouted_record(s: Any, ok: bool, regime: str, reason: str,

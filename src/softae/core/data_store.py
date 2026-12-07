@@ -54,6 +54,7 @@ from softae.analysis.eis.observation import (
     SigmaObservation,
     bound_provenance,
     calibration_identity,
+    calibration_json,
     sigma_observation,
 )
 from softae.analysis.eis.report import HEADROOM_REGIME_B
@@ -2318,6 +2319,14 @@ class DataStore:
         record). Non-finite numbers become ``null`` at the JSON boundary
         (:func:`_safe_json`).
 
+        ``"calibration"`` is always written, immediately before ``"bound_provenance"``:
+        the observation's
+        :attr:`~softae.analysis.eis.observation.SigmaObservation.calibration` through
+        ``calibration_json`` — a dict keyed by ``CALIBRATION_IDENTITY_FIELDS`` (all three
+        ``null`` when the report states no calibration), ``null`` when not read, or a
+        list of one per member when replicates disagreed. A row **without** the key
+        predates it.
+
         ``"bound_provenance"`` is always written, last: the observation's
         :attr:`~softae.analysis.eis.observation.SigmaObservation.provenance` as a dict
         keyed by ``BOUND_PROVENANCE_FIELDS``, or ``null`` when it carries none (built
@@ -2330,6 +2339,7 @@ class DataStore:
         unrouted = getattr(observation, "unrouted", None)
         if unrouted is not None:
             record["unrouted"] = dict(unrouted)
+        record["calibration"] = calibration_json(getattr(observation, "calibration", None))
         provenance = getattr(observation, "provenance", None)
         record["bound_provenance"] = None if provenance is None else dict(provenance)
         self._conn.execute(

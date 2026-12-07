@@ -891,3 +891,170 @@ def test_sigma_observation_provenance_excluded_from_equality():
     report = _carried(_decision(), "sweep", **A_VALUE)
     assert ob.sigma_observation(report) == dataclasses.replace(
         ob.sigma_observation(report), provenance=None)
+
+
+# ── Calibration on the well record (``mock_store_and_well_calibration_spec.md`` §5) ──
+
+
+def _calibrated(state="applied", hash_="hw:abc", reason="", **sigma) -> SpectrumReport:
+    """A report stating the calibration it was analysed under, as ``analyze_spectrum``
+    stamps it; a route-A value unless *sigma* says otherwise."""
+    return dataclasses.replace(_report(**(sigma or A_VALUE)), calibration_state=state,
+                               calibration_hash=hash_, calibration_stale_reason=reason)
+
+
+class _CalibrationRaises:
+    """A report whose calibration part cannot be read; every other part reads through."""
+
+    def __init__(self, report) -> None:
+        self._report = report
+
+    def __getattr__(self, name):
+        if name.startswith("calibration"):
+            raise RuntimeError(name)
+        return getattr(self._report, name)
+
+
+def test_sigma_observation_calibration_attached_from_report():
+    report = _calibrated("stale", "hw:1", "hardware hash moved")
+    o = ob.sigma_observation(report)
+    assert o.calibration == (("calibration_state", "stale"), ("calibration_hash", "hw:1"),
+                             ("calibration_stale_reason", "hardware hash moved"))
+    assert dict(o.calibration) == ob.calibration_identity(report)   # one reading
+    hash(o)                                                          # stays hashable
+    # A kind-None return carries it too: nothing stated is still a read report.
+    nothing = ob.sigma_observation(_calibrated("none", "", mode="unavailable"))
+    assert nothing.kind is None
+    assert dict(nothing.calibration)["calibration_state"] == "none"
+
+
+def test_sigma_observation_unreadable_calibration_is_none():
+    """*Not read* is ``None`` — never the all-null dict that ``calibration_identity``
+    turns a read failure into, which would spell *read, no state* instead."""
+    from structlog.testing import capture_logs
+
+    broken = _CalibrationRaises(_calibrated())
+    with capture_logs() as logs:
+        o = ob.sigma_observation(broken)
+    assert o.calibration is None
+    assert (o.kind, o.admitted) == ("value", True)                   # the value stands
+    assert any(e["event"] == "bound_provenance_unreadable"
+               and e["part"] == "calibration_state" for e in logs)
+    assert ob.calibration_identity(broken) == dict.fromkeys(
+        ob.CALIBRATION_IDENTITY_FIELDS)                              # why not that reader
+
+
+def test_sigma_observation_hand_built_report_dict_of_nulls():
+    """A report read that states no calibration: a record of three nulls, not ``None``."""
+    o = ob.sigma_observation(_report(**A_VALUE))
+    assert o.calibration is not None
+    assert dict(o.calibration) == dict.fromkeys(ob.CALIBRATION_IDENTITY_FIELDS)
+
+
+def test_sigma_observation_calibration_not_compared():
+    applied = ob.sigma_observation(_calibrated("applied", "hw:1"))
+    none = ob.sigma_observation(_calibrated("none", ""))
+    assert applied.calibration != none.calibration                   # premise
+    assert applied == none and hash(applied) == hash(none)
+
+
+def test_merge_calibrations_agree_returns_single():
+    a, b = (ob.sigma_observation(_calibrated("applied", "hw:1")) for _ in range(2))
+    merged = ob.merge_calibrations([a, b])
+    assert merged == a.calibration                                   # reads like one well
+    assert ob.calibration_json(merged) == dict(a.calibration)
+
+
+def test_merge_calibrations_disagree_returns_members():
+    """One entry per member in step order, an unread member as ``None``, and a log line;
+    a float member (no record) is unread too."""
+    from structlog.testing import capture_logs
+
+    applied = ob.sigma_observation(_calibrated("applied", "hw:1"))
+    uncommissioned = ob.sigma_observation(_calibrated("none", ""))
+    with capture_logs() as logs:
+        merged = ob.merge_calibrations([applied, uncommissioned, 2e-5])
+    assert merged == (applied.calibration, uncommissioned.calibration, None)
+    assert ob.calibration_json(merged) == [dict(applied.calibration),
+                                           dict(uncommissioned.calibration), None]
+    assert [e["event"] for e in logs] == ["objective_replicate_calibration_mixed"]
+    # Agreeing members beside an unread one still disagree: "which?" has two answers.
+    assert ob.merge_calibrations([applied, applied, 2e-5]) == (
+        applied.calibration, applied.calibration, None)
+
+
+def test_merge_calibrations_all_unread_returns_none():
+    unread = ob.unmeasured("A", regime_aware=True)
+    assert unread.calibration is None
+    assert ob.merge_calibrations([unread, 2e-5]) is None
+    assert ob.calibration_json(None) is None
+
+
+def _with_calibration(record):
+    return dataclasses.replace(ob.sigma_observation(_calibrated()), calibration=record)
+
+
+def test_merge_calibrations_unhashable_record_compares_by_equality():
+    """A hand-built record holding a list cannot be hashed; agreement is equality."""
+    record = (("calibration_state", "applied"), ("calibration_hash", ["hw", 1]),
+              ("calibration_stale_reason", ""))
+    twin = (("calibration_state", "applied"), ("calibration_hash", ["hw", 1]),
+            ("calibration_stale_reason", ""))
+    other = (("calibration_state", "applied"), ("calibration_hash", ["hw", 2]),
+             ("calibration_stale_reason", ""))
+    assert ob.merge_calibrations([_with_calibration(record),
+                                  _with_calibration(twin)]) == record
+    assert ob.merge_calibrations([_with_calibration(record),
+                                  _with_calibration(other)]) == (record, other)
+
+
+def test_calibration_json_mapping_returns_dict():
+    """What ``calibration_identity`` returns is already the stored shape: a copy of it."""
+    identity = ob.calibration_identity(_calibrated("stale", "hw:1", "moved"))
+    out = ob.calibration_json(identity)
+    assert out == identity and out is not identity
+
+
+def test_calibration_json_record_returns_dict():
+    record = ob.sigma_observation(_calibrated("applied", "hw:1")).calibration
+    assert ob.calibration_json(record) == dict(record)
+
+
+@pytest.mark.parametrize("container", [tuple, list])
+def test_calibration_json_members_returns_list_per_member(container):
+    """A disagreeing merge, as tuple or list: one entry per member, each converted once."""
+    record = ob.sigma_observation(_calibrated("applied", "hw:1")).calibration
+    identity = ob.calibration_identity(_calibrated("none", ""))
+    assert ob.calibration_json(container([record, None, identity])) == [
+        dict(record), None, identity]
+
+
+@pytest.mark.parametrize("value", ["applied", 7, 2.5e-5, object()],
+                         ids=["str", "int", "float", "object"])
+def test_calibration_json_unrecognised_shape_returns_none_and_logs(value):
+    """Never a recursion, never an exception: an unreadable calibration is *not read*
+    (``None``) after a warning, so the well's ``observation_json`` keeps everything else."""
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        assert ob.calibration_json(value) is None
+    assert [e["event"] for e in logs] == ["calibration_json_unrecognised"]
+
+
+def test_calibration_json_unrecognised_member_is_none_in_list():
+    record = ob.sigma_observation(_calibrated("applied", "hw:1")).calibration
+    assert ob.calibration_json((record, "applied")) == [dict(record), None]
+
+
+def test_replicate_mean_is_told_value_with_merged_calibration():
+    """The replicate mean as a value observation: the caller's number untouched, the
+    members' shared label, and their merged calibration."""
+    a = ob.sigma_observation(_calibrated("applied", "hw:1"))
+    b = dataclasses.replace(a, reported=4e-4)
+    mean = float((a.reported + b.reported) / 2)
+    o = ob.replicate_mean([a, b], mean)
+    assert (o.kind, o.basis, o.admitted, o.regime) == (
+        ob.VALUE, ob.REPLICATE_MEAN, True, "A")
+    assert o.reported is mean and o.calibration == a.calibration
+    assert o.unrouted is None and o.provenance is None
+    assert ob.REPLICATE_MEAN == "replicate_mean"

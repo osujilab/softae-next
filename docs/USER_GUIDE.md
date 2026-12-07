@@ -420,7 +420,7 @@ Every tool that takes a project directory follows it:
 | `softae-env`, `softae-equilibration` | `--project` | 1 | `[data] project_dir`; its `mock` subfolder under `--mock` |
 | `softae-thickness` | `--project` | 1 | `[data] project_dir` |
 | `python -m softae.tools.c_cell`, `python -m softae.tools.regime_b_replay` | `--project` | 1 | `[data] project_dir` |
-| `softae-eis-validate` (`run`, `report`) | `--project` | 1 | `[data] project_dir`, under `--mock` too |
+| `softae-eis-validate` (`run`, `report`) | `--project` | 1 | `[data] project_dir`; its `mock` subfolder under `--mock` (`run --mock` writes there, `report --mock` reads it) |
 | `softae-shadow rehearse` | `--project` | 1 | `[data] project_dir` |
 | `softae-shadow review` | `--project` | 1 | No store is read; the review covers the log only |
 | `python -m softae.tools.measurability_sweep` | `--project-dir` | 2 | `[data] project_dir` |
@@ -760,7 +760,7 @@ auto_save_eis = true
 | `fixture_corrections` | One row per analysed spectrum, including declined ones |
 | `thickness_plans`, `measured_thickness` | Thickness plans and profilometer readings |
 | `schema_version` | Append-only epoch ledger — schema shape and changes of meaning |
-| `doe_parameters` | One row per campaign well and iteration: its parameters, the admitted objective, and `observation_json`, what the engine stated ([§14](#regime-aware-sigma-and-bounds)) |
+| `doe_parameters` | One row per campaign well and iteration: its parameters, the admitted objective, and `observation_json`, what the engine stated ([§14](#which-floor-decided-the-label)) and the calibration it was read under (below) |
 
 **Which calibration a fit row was read under.** The fixture calibration ([§13](#13-softae-commission))
 sets the instrument envelope and the lead correction an analysis uses. `fit_results.calibration_state`
@@ -781,6 +781,22 @@ does not by itself mean the lead correction ran on that channel.
 NULL never means "no calibration"; that is `none`. The column is added to an existing store the
 first time the new code opens it, and old rows are not backfilled. Which save paths carry it is in
 [§14](#which-floor-decided-the-label).
+
+**Which calibration a campaign well was read under.** A campaign writes no fit rows, so each
+well's `doe_parameters.observation_json` carries the same three fields under one key,
+`"calibration"`:
+
+| `"calibration"` holds | Means |
+|---|---|
+| Key absent | The row was written before 2026-12-05 |
+| `null` | Not read: no report reached the record, its calibration part could not be read, or no replicate's was |
+| A dict, all three fields `null` | The report was read and stated no known calibration state |
+| A dict with `calibration_state`, `calibration_hash`, `calibration_stale_reason` | The calibration, read as in the table above |
+| A list | Replicates recorded as one well did not all carry the same calibration (or one was not read): one entry, a dict or `null`, per replicate in step order. Replicates that agree give their one shared dict |
+
+A simulated campaign's wells show the calibration on file for the real fixture (`applied`, for
+example): the calibration file is read whatever the drivers are. Only the run's `provenance.json`
+says the run was simulated ([§12](#declaring-stock-and-what-a-run-records)).
 
 **Payloads.** Alongside the transitional `runs/<run_id>/data/eis/<stem>.txt`, every routed
 measurement writes `runs/<run_id>/data/<modality>/<stem>.nc` — a self-describing xarray Dataset
@@ -987,6 +1003,11 @@ Each run's `provenance.json` then records `stocks` **both ways**: `by_pump` (the
 `pump_assignment` was authoritative, `declared` when the bench loadout was — plus the catalog rows
 and any disagreement. A wrong name is therefore checkable afterwards against the pump the volume
 actually left, from the run directory alone.
+
+Its `extra` block also records `rig`: `simulated` is `true` when every instrument that opens a port
+is a shipped mock driver. `false` means **not confirmed simulated**: one real instrument, or any failure of the check,
+gives `false`. Nothing else in a run says it was simulated; the wells' calibration record does not
+([§10](#10-datastore)).
 
 ### Spec file
 
@@ -1644,7 +1665,10 @@ them back.
 | Unmeasured: acquisition failure, unreadable report, bad-data U | Counts | 3 in a row → park |
 
 A bad-data-U spectrum is unmeasured even when today's route extracts a *value* from it: the value
-is recorded, never admitted or told, in either flag state. An unrecognised-shape U is handled like
+is never admitted or told, in either flag state, and appears only in the log line
+`objective_declined_bound` (or `objective_rejected_by_gates` when the gates failed). The well
+counts as a failed trial (`trial_unmeasured` event) and gets no observation record
+([which wells get one](#which-floor-decided-the-label)). An unrecognised-shape U is handled like
 B: it counts as measured, and its value is recorded and withheld.
 
 #### What reaches the optimiser
@@ -1673,10 +1697,11 @@ displaced statement is kept rather than lost. `SigmaReport.unrouted` carries it,
 writes it into `doe_parameters.observation_json` under one extra key, `"unrouted"`: the displaced
 kind, number, basis, film resistance, whether it would be told under today's rules, and the report
 fields behind it (mode, value, bound and its frequency, `R_basis`, ρ, `cross_check_pct`,
-`rel_uncertainty`, `provisional`). The key is **present only when a route replaced the report**;
-every other row keeps the fixed shape. Nothing decides on it. When several replicates are averaged
-into one told mean, their records are not persisted and a `objective_unrouted_not_recorded` warning
-says so.
+`rel_uncertainty`, `provisional`). The key is **present only when a route replaced the report**,
+after the observation's fixed fields and before `"calibration"` and `"bound_provenance"`, which
+every record carries, in that order, last ([below](#which-floor-decided-the-label)). Nothing decides
+on it. When several replicates are averaged into one told mean, their `"unrouted"` records are not
+persisted and a `objective_unrouted_not_recorded` warning says so.
 
 **Reading a route-A report.** `regime_route_detail` names why the route chose its claim
 (`resolved_in_band`, `pair_disagrees`, `plateau_headroom_bound`, …); it reads `pair_unavailable`
@@ -1700,7 +1725,7 @@ replayed (for example with `regime_b_replay`, below).
 #### Which floor decided the label
 
 *Added 2026-12-03, landed in `2a56b53`. The calibration identity, the GUI save paths and the
-regime-B headroom rule were added 2026-12-04 and are uncommitted.* Whether a σ is a value or a bound depends on the
+regime-B headroom rule were added 2026-12-04, landed in `2047c59`.* Whether a σ is a value or a bound depends on the
 **phase floor**: the smallest loss angle the instrument can resolve at the film's impedance, read
 from the reference resistors ([above](#reading-a-sigma-upper-bound)). Each fit row now records
 which floor decided its label and, for a bound, the ceiling it states or why it states none.
@@ -1754,10 +1779,22 @@ calibration in force: `calibration_state`, `calibration_hash` and `calibration_s
 **Campaigns write no fit rows.** A campaign's measure step requests no fit, so it writes no
 per-spectrum `fit_results` row: rungs 3a, 3b and 3c hold 292 measurements and no fit row (store
 checked 2026-12-04). Per well it writes one `doe_parameters` row with the objective and
-`observation_json`, and the floor record goes there, under one key, `"bound_provenance"`, holding
-the same ten fields. A row **without** the key predates the change; `null` means the observation
-carried no report (for example, replicates averaged into one mean); a record whose `floor_source` is
-`"none"` means a report was read and carried no floor decision. No campaign has run since this
+`observation_json`, which holds, in order: `kind`, `reported`, `lower`, `regime`, `regime_reason`,
+`basis`, `admitted`, `classified`, `regime_aware`, `R_film_ohm`, `R_film_basis`; `"unrouted"` only
+when a route replaced the report ([above](#the-unrouted-record)); `"calibration"` (read as in
+[§10](#10-datastore)); and, last, `"bound_provenance"`, the floor record with the same ten fields.
+In `"bound_provenance"`, a missing key means the row predates the change; `null` means no single
+report stands behind the record (replicates recorded as one well); a `floor_source` of `"none"`
+means a report was read and carried no floor decision.
+
+| Well | `observation_json` |
+|---|---|
+| A told value; two or more replicate values are averaged into the told mean and recorded as one value with `basis = replicate_mean` | Written |
+| Measured, nothing told: a bound, a withheld value, a classified spectrum; replicates with no value are recorded as one, `basis = replicates_not_combined` | Written |
+| A reading that counts as unmeasured (bad-data U, unclassified, no thickness), or no report at all | Empty |
+| Every well of a volume-mode (mean \|Z\|) campaign | Empty |
+
+No campaign has run since this
 record was added (all 863 stored `doe_parameters` rows have an empty `observation_json`), so this
 path is tested but not yet exercised on a live run.
 
@@ -2210,7 +2247,10 @@ softae-eis-validate report --validation-name adaptive-2026-09
 no defaults**. `python -m softae.tools.eis_validate` is the exact equivalent — see the install-state
 note in [§5](#5-command-line-tools). `--dry-run` prints the plan and projection and runs nothing;
 `--mock` uses a grid-aware synthetic backend that never prompts, never arms and never emits a GO.
-`--project` on `run` and `report` follows [§5](#empty-values-and-the-project-directory).
+Without `--project`, `run --mock` writes to the `mock` subfolder of `[data] project_dir`, never to
+the production store, and `--resume` and the closing report read the same place; `report --mock`
+reads it afterwards. A named `--project` is used as given, `--mock` or not. `--project` on `run`
+and `report` follows [§5](#empty-values-and-the-project-directory).
 
 **Resolving window.** `Extended` reaches 1.351 Hz, so its arc closes only for an apex above
 ~13.5 Hz; below that its `R1` is an extrapolation. The baseline grid (6.475 Hz on the shipped
@@ -2237,6 +2277,7 @@ setpoint; that loosens the over-temperature gate for the whole run.
 | Survivors | `--survivors`, `--min-treatment`, `--max-consecutive-failures` | Whether a partial board may proceed, and what it may conclude |
 | Measurement | `--channels`, `--baseline`, `--reference-preset`, `--order`, `--max-follow-ups`, `--drift-check`, `--retries` | Which cells, which grids, how pairs are sequenced |
 | End state | `--end-state`, `--resume`, `--yes`, `--project`, `--out`, `--dry-run`, `--mock` | Whether hardware moves, and what is left behind |
+| `report` | `--validation-name`, `--project`, `--mock`, `--out`, `--min-treatment` | Which store is read (`--mock`: the mock subfolder) and what is concluded |
 
 | Flag | Default | Note |
 |---|---|---|
