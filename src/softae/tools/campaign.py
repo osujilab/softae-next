@@ -762,6 +762,44 @@ def _cmd_control(args) -> int:
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
+def _refuse_mock_into_production(args) -> "int | None":
+    """``EXIT_USAGE`` after one stderr line when ``run --mock`` (or ``resume --mock``)
+    names the production store; ``None`` otherwise.
+
+    A simulated campaign writes spectra and DOE rows tagged exactly like real ones,
+    so in the production store nothing would mark them as simulated. Only the store
+    itself is refused: ``<project_dir>/mock`` and every other directory pass. A
+    production path that cannot be read refuses too, because "could not check"
+    must not be spelled like "not production".
+    """
+    if args.command != "run" or not getattr(args, "mock", False):
+        return None
+    from softae.config import loader
+
+    given = project_arg.given(args.project, absent_means=None)
+    try:
+        production = loader.data_project_dir()
+    except Exception as exc:  # noqa: BLE001 - any failure here is "could not check"
+        print(f"--mock --project {given}: [data] project_dir could not be read "
+              f"({exc}), so this cannot be shown not to be the production store; "
+              "refused rather than assumed.", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        same = project_arg.same_project(given, production)
+    except Exception as exc:  # noqa: BLE001 - any failure here is "could not check"
+        print(f"--mock --project {given}: could not be compared with the production "
+              f"store ([data] project_dir {production}) ({exc}), so this cannot be "
+              "shown not to be it; refused rather than assumed.", file=sys.stderr)
+        return EXIT_USAGE
+    if not same:
+        return None
+    print(f"--mock --project {given}: that is the production store ([data] "
+          "project_dir); a simulated campaign would write rows there that nothing "
+          f"marks as simulated. Use --project {project_arg.mock_subdir(production)}.",
+          file=sys.stderr)
+    return EXIT_USAGE
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="softae-campaign",
@@ -791,7 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--resume", action="store_true",
                      help="continue this campaign's saved checkpoint")
     run.add_argument("--mock", action="store_true",
-                     help="run against mock instruments")
+                     help="run against mock instruments; refused when --project is "
+                          "[data] project_dir, so name its mock subfolder")
     head = run.add_mutually_exclusive_group()
     head.add_argument("--head-up", action="store_true",
                       help="dispenser head is raised")
@@ -845,6 +884,9 @@ def main(argv: "list[str] | None" = None) -> int:
     project_arg.given_or_exit(
         getattr(args, "project", None), exit_code=EXIT_USAGE,
         absent_means=None if args.command == "run" else project_arg.UNCHECKED_ABSENT)
+    refused = _refuse_mock_into_production(args)
+    if refused is not None:
+        return refused
 
     try:
         if args.command == "check":

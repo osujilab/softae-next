@@ -313,7 +313,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="comma-separated, e.g. 1,11,13,14. Must equal the "
                              "spec's channels when given.")
     parser.add_argument("--mock", action="store_true",
-                        help="all-mock run: claims no rig and touches nothing.")
+                        help="all-mock run: claims no rig and touches nothing. "
+                             "softae-campaign refuses --mock with the production "
+                             "store as --project; use the production store's "
+                             "'mock' subfolder or another directory.")
     parser.add_argument("--yes", "-y", action="store_true",
                         help="pass -y through to the campaign CLI.")
     args = parser.parse_args(argv)

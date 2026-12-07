@@ -153,9 +153,16 @@ def campaign_run_argv(
     the loop drives the head with **conditional** commands, so a guess costs one
     wrong flip. ``None`` produces no flag, which the child refuses to start on —
     which is the correct outcome, loudly, rather than a guess.
+
+    Under *mock* the child's ``--project`` is ``<project_dir>/mock``: the window's
+    store is the production store, which ``softae-campaign run --mock`` refuses.
+    The spec file and the log stay under *project_dir* (launch records, not rows).
     """
+    from softae.core import project_arg
+
+    project = project_arg.mock_subdir(project_dir) if mock else str(project_dir)
     argv = ["-m", "softae.tools.campaign", "run", str(spec_path),
-            "--project", str(project_dir), "--yes"]
+            "--project", project, "--yes"]
     if mock:
         argv.append("--mock")
     if head_up is not None:

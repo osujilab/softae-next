@@ -265,6 +265,38 @@ class TestSingleOccupancy:
         assert host._refuse_if_rig_busy(None) is True
         assert "Nothing was started" in shown[0]
 
+    @staticmethod
+    def _plain_spec():
+        from softae.core.autonomous_wiring import CampaignSpec
+
+        return CampaignSpec(
+            name="phase_map", channels=(1,),
+            parameter_space={"vol_p0": {"type": "float", "low": 5.0, "high": 30.0}},
+            vol_params=("vol_p0",), pump_ids=(0,), budget=2)
+
+    def test_autonomous_run_preserve_rejected_launch_passes_mock(self, panel_host):
+        """An all-mock window's relaunch command must not lose ``--mock``: pasted, it
+        would run ``create_manager(mock=False)``, which means real drivers."""
+        from softae.gui.campaign_launch import campaign_runs_on_mocks
+
+        assert campaign_runs_on_mocks(panel_host._manager) is True   # precondition
+        out = panel_host._preserve_rejected_launch(self._plain_spec())
+        parts = out.command.split()
+        assert "--mock" in parts
+        assert parts[parts.index("--project") + 1] == str(
+            panel_host._project_dir() / "mock")
+
+    def test_autonomous_run_preserve_rejected_launch_real_rig_no_mock(
+        self, panel_host, monkeypatch
+    ):
+        """Control: the flag follows the manager, it is not always on."""
+        monkeypatch.setattr("softae.core.rig_session.session_is_simulated",
+                            lambda _m: False)
+        out = panel_host._preserve_rejected_launch(self._plain_spec())
+        parts = out.command.split()
+        assert "--mock" not in parts
+        assert parts[parts.index("--project") + 1] == str(panel_host._project_dir())
+
     def test_refuse_if_rig_busy_logs_the_holder_to_the_campaign_log(
         self, panel_host, monkeypatch
     ):

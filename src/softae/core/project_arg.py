@@ -15,6 +15,7 @@ than returning a second falsy token, because ``None`` already means *absent* and
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -70,9 +71,30 @@ def default_project(*, mock: bool = False) -> str:
     # from simulated data with nothing in the record to say so — which happened
     # once during development and had to be deleted by hand. Dry runs get their
     # own store unless a project is named explicitly.
-    if mock:
-        project = str(Path(project).expanduser() / "mock")
-    return project
+    return mock_subdir(project) if mock else project
+
+
+def mock_subdir(project: "str | os.PathLike[str]") -> str:
+    """``<project>/mock``, the store a ``--mock`` run writes to, ``~`` expanded."""
+    return str(Path(project).expanduser() / "mock")
+
+
+def same_project(a: "str | os.PathLike[str]", b: "str | os.PathLike[str]") -> bool:
+    """Whether *a* and *b* name one project directory.
+
+    ``~`` is expanded on both sides. Two existing paths are compared by
+    ``os.path.samefile``; otherwise each is resolved against the current directory,
+    as ``DataStore`` would, and compared case-normalised, so ``.``, a trailing
+    separator or a Windows case difference does not split one directory into two.
+    """
+    first, second = Path(a).expanduser(), Path(b).expanduser()
+    if first.exists() and second.exists():
+        try:
+            return os.path.samefile(first, second)
+        except OSError:
+            pass  # unreadable entry: fall back to comparing the resolved spellings
+    return (os.path.normcase(str(first.resolve()))
+            == os.path.normcase(str(second.resolve())))
 
 
 def resolve(value: str | None, *, mock: bool = False, option: str = "--project") -> str:

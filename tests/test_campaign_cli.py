@@ -9,6 +9,8 @@ experiment from the one the file describes.
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -1070,6 +1072,179 @@ class TestProjectGivenButBlank:
         assert paths == []
         assert not default.exists()
         assert not (tmp_path / "db").exists()
+
+
+class TestMockIntoProduction:
+    """``run --mock`` / ``resume --mock`` naming the production store is refused (exit
+    2) before the spec, the manager, the rig peek, the claim, any prompt and any store.
+
+    ``install_store_guard`` points ``[data] project_dir`` at ``tmp_path/default``, so
+    "production" in these tests is that directory and nothing real is ever named.
+    """
+
+    _never_past_the_check = staticmethod(TestProjectGivenButBlank._never_past_the_check)
+
+    def _refused(self, tmp_path, monkeypatch, capsys, argv, *, make_default=False):
+        self._never_past_the_check(monkeypatch)
+        default, paths = install_store_guard(monkeypatch, tmp_path)
+        if make_default:
+            default.mkdir()
+        code = exit_code(cli.main, argv)
+        lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+        assert code == cli.EXIT_USAGE
+        assert len(lines) == 1, lines
+        assert lines[0].startswith("--mock --project "), lines
+        assert paths == []
+        assert not (default / "db").exists()
+        assert not (tmp_path / "db").exists()
+        return default, lines[0]
+
+    @staticmethod
+    def _reached_manager(tmp_path, monkeypatch, capsys, argv):
+        """Run *argv* with a sentinel manager factory; ``True`` when it was reached.
+
+        The spec is loaded for real: reaching the factory proves dispatch got past
+        every check ``main`` makes, and the sentinel stops before any store opens.
+        """
+        from softae.drivers import factory
+
+        reached: list[bool] = []
+
+        def _sentinel(*, mock):
+            reached.append(mock)
+            raise RuntimeError("sentinel manager")
+        monkeypatch.setattr(factory, "create_manager", _sentinel)
+        _, paths = install_store_guard(monkeypatch, tmp_path)
+        code = exit_code(cli.main, argv)
+        assert code == cli.EXIT_FAILED
+        assert "sentinel manager" in capsys.readouterr().err
+        assert paths == []
+        return reached
+
+    def test_campaign_run_mock_production_project_refused_before_spec_manager_and_claim(
+            self, tmp_path, monkeypatch, capsys):
+        spec = str(_write(tmp_path, DEMO))
+        default = tmp_path / "default"
+        _, line = self._refused(
+            tmp_path, monkeypatch, capsys,
+            ["run", spec, "--mock", "--yes", "--head-up", "--project", str(default)])
+        assert line == (
+            f"--mock --project {default}: that is the production store "
+            "([data] project_dir); a simulated campaign would write rows there that "
+            f"nothing marks as simulated. Use --project {default / 'mock'}.")
+        assert not default.exists()
+
+    def test_campaign_run_mock_production_project_existing_refused(
+            self, tmp_path, monkeypatch, capsys):
+        """The ``samefile`` branch: the production store already exists on disk."""
+        spec = str(_write(tmp_path, DEMO))
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["run", spec, "--mock", "--yes", "--head-up",
+                       "--project", str(tmp_path / "default")], make_default=True)
+
+    @pytest.mark.parametrize("make_default", [True, False], ids=["exists", "absent"])
+    @pytest.mark.parametrize("form", [
+        "relative", "dot_relative", "trailing_sep",
+        pytest.param("upper_case", marks=pytest.mark.skipif(
+            sys.platform != "win32", reason="case-insensitive paths are Windows")),
+    ])
+    def test_campaign_run_mock_production_other_spelling_refused(
+            self, tmp_path, monkeypatch, capsys, form, make_default):
+        """``install_store_guard`` changes into ``tmp_path``, so ``default`` is the
+        production store spelled relative to the current directory."""
+        spec = str(_write(tmp_path, DEMO))
+        given = {"relative": "default",
+                 "dot_relative": os.path.join(".", "default"),
+                 "trailing_sep": str(tmp_path / "default") + os.sep,
+                 "upper_case": str(tmp_path / "default").upper()}[form]
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["run", spec, "--mock", "--yes", "--head-up", "--project", given],
+                      make_default=make_default)
+
+    def test_campaign_resume_mock_production_project_refused(
+            self, tmp_path, monkeypatch, capsys):
+        spec = str(_write(tmp_path, DEMO))
+        self._refused(tmp_path, monkeypatch, capsys,
+                      ["resume", spec, "--mock", "--yes", "--head-up",
+                       "--project", str(tmp_path / "default")])
+
+    def test_campaign_run_mock_production_unreadable_refused(
+            self, tmp_path, monkeypatch, capsys):
+        """"Could not check" must not read as "not production"."""
+        from softae.config import loader
+
+        spec = str(_write(tmp_path, DEMO))
+        self._never_past_the_check(monkeypatch)
+        install_store_guard(monkeypatch, tmp_path)
+
+        def _unreadable():
+            raise OSError("config unreadable")
+        monkeypatch.setattr(loader, "data_project_dir", _unreadable)
+        code = exit_code(cli.main, ["run", spec, "--mock", "--yes", "--head-up",
+                                    "--project", str(tmp_path / "elsewhere")])
+        lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+        assert code == cli.EXIT_USAGE
+        assert len(lines) == 1, lines
+        assert lines[0].startswith(f"--mock --project {tmp_path / 'elsewhere'}: "
+                                   "[data] project_dir could not be read"), lines
+        assert "config unreadable" in lines[0]
+        assert not (tmp_path / "elsewhere").exists()
+
+    def test_campaign_run_mock_production_comparison_failure_refused_with_own_line(
+            self, tmp_path, monkeypatch, capsys):
+        """The production path was read; comparing it failed. Still refused, and
+        the line says the comparison failed rather than that the config was
+        unreadable."""
+        from softae.core import project_arg
+
+        spec = str(_write(tmp_path, DEMO))
+        self._never_past_the_check(monkeypatch)
+        install_store_guard(monkeypatch, tmp_path)
+
+        def _incomparable(a, b):
+            raise OSError("cannot compare")
+        monkeypatch.setattr(project_arg, "same_project", _incomparable)
+        elsewhere = tmp_path / "elsewhere"
+        code = exit_code(cli.main, ["run", spec, "--mock", "--yes", "--head-up",
+                                    "--project", str(elsewhere)])
+        lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+        assert code == cli.EXIT_USAGE
+        assert len(lines) == 1, lines
+        assert lines[0].startswith(
+            f"--mock --project {elsewhere}: could not be compared with the "
+            f"production store ([data] project_dir {tmp_path / 'default'})"), lines
+        assert "cannot compare" in lines[0]
+        assert "could not be read" not in lines[0]
+        assert lines[0].endswith("refused rather than assumed."), lines
+        assert not elsewhere.exists()
+
+    def test_campaign_run_mock_mock_subdirectory_allowed(
+            self, tmp_path, monkeypatch, capsys):
+        spec = str(_write(tmp_path, DEMO))
+        reached = self._reached_manager(
+            tmp_path, monkeypatch, capsys,
+            ["run", spec, "--mock", "--yes", "--head-up",
+             "--project", str(tmp_path / "default" / "mock")])
+        assert reached == [True]
+
+    def test_campaign_run_mock_unrelated_project_allowed(
+            self, tmp_path, monkeypatch, capsys):
+        spec = str(_write(tmp_path, DEMO))
+        reached = self._reached_manager(
+            tmp_path, monkeypatch, capsys,
+            ["run", spec, "--mock", "--yes", "--head-up",
+             "--project", str(tmp_path / "elsewhere")])
+        assert reached == [True]
+
+    def test_campaign_run_real_production_project_not_refused(
+            self, tmp_path, monkeypatch, capsys):
+        """The rule is about simulated rows in the production store; a real run
+        belongs there."""
+        spec = str(_write(tmp_path, DEMO))
+        reached = self._reached_manager(
+            tmp_path, monkeypatch, capsys,
+            ["run", spec, "--yes", "--head-up", "--project", str(tmp_path / "default")])
+        assert reached == [False]
 
 
 class TestSafeDefaults:

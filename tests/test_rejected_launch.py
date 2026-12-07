@@ -118,6 +118,29 @@ class TestTheCommandIsEarned:
                                        mock=True, now=WHEN)
         assert "--mock" in out.command
 
+    @staticmethod
+    def _command_project(command: str) -> str:
+        parts = command.split()
+        return parts[parts.index("--project") + 1]
+
+    def test_preserve_rejected_launch_mock_command_names_mock_subdirectory(
+            self, tmp_path):
+        """The printed relaunch keeps ``--mock`` and names ``<project>/mock``, the
+        store ``softae-campaign run --mock`` accepts; the files stay where the
+        refusal said they were."""
+        out = preserve_rejected_launch(project_dir=tmp_path, panel_state=PANEL,
+                                       spec=_plain_spec(), mock=True, now=WHEN)
+        assert "--mock" in out.command.split()
+        assert self._command_project(out.command) == str(tmp_path / "mock")
+        assert out.toml_path.parent == tmp_path / "rejected"
+        assert out.panel_state_path.parent == tmp_path / "rejected"
+
+    def test_preserve_rejected_launch_real_command_names_project(self, tmp_path):
+        out = preserve_rejected_launch(project_dir=tmp_path, spec=_plain_spec(),
+                                       now=WHEN)
+        assert "--mock" not in out.command.split()
+        assert self._command_project(out.command) == str(tmp_path)
+
     def test_preserve_quotes_a_project_path_containing_spaces(self, tmp_path):
         spaced = tmp_path / "my project"
         out = preserve_rejected_launch(project_dir=spaced, spec=_plain_spec(),

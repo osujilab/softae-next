@@ -40,6 +40,7 @@ from typing import Any
 
 import structlog
 
+from softae.core import project_arg
 from softae.core.campaign_spec_io import (
     SpecCompleteness,
     spec_toml_completeness,
@@ -143,6 +144,11 @@ def preserve_rejected_launch(
     Never raises. This runs on a path where the operator has already been told
     "no", and a traceback there would take away the one thing the refusal was
     supposed to leave them.
+
+    Under *mock* the command keeps ``--mock`` and names ``<project_dir>/mock``, the
+    store ``softae-campaign run --mock`` accepts, as the GUI's own launch does
+    (:func:`softae.gui.campaign_launch.campaign_run_argv`). The files themselves
+    stay under *project_dir*.
     """
     base = Path(project_dir).expanduser() / REJECTED_DIRNAME
     stem = _slug((panel_state or {}).get("name") or getattr(spec, "name", ""))
@@ -170,7 +176,9 @@ def preserve_rejected_launch(
         toml_path = base / f"{stem}.toml"
         try:
             write_campaign_spec_toml(spec, toml_path)
-            command = _relaunch_command(toml_path, Path(project_dir).expanduser(),
+            command_project = (Path(project_arg.mock_subdir(project_dir)) if mock
+                               else Path(project_dir).expanduser())
+            command = _relaunch_command(toml_path, command_project,
                                         mock=mock, head_up=head_up)
         except (OSError, TypeError, ValueError) as exc:
             errors.append(f"{toml_path}: {exc}")

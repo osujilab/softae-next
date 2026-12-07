@@ -5,6 +5,8 @@ No test here opens a store: the config read is redirected, or patched to fail.
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,91 @@ def test_project_arg_resolve_absent_returns_config_default(config_default):
 def test_project_arg_resolve_absent_mock_returns_mock_subdirectory(config_default):
     assert project_arg.resolve(None, mock=True) == str(config_default / "mock")
     assert project_arg.default_project(mock=True) == str(config_default / "mock")
+
+
+def test_project_arg_default_project_mock_unchanged(config_default):
+    """Control for the refactor onto :func:`mock_subdir`: both modes answer as before."""
+    assert project_arg.default_project() == str(config_default)
+    assert project_arg.default_project(mock=True) == str(config_default / "mock")
+    assert project_arg.default_project(mock=True) == project_arg.mock_subdir(
+        str(config_default))
+
+
+def test_project_arg_mock_subdir_appends_mock(tmp_path):
+    assert project_arg.mock_subdir(tmp_path) == str(tmp_path / "mock")
+    assert project_arg.mock_subdir(str(tmp_path)) == str(tmp_path / "mock")
+
+
+def test_project_arg_mock_subdir_tilde_expanded(monkeypatch, tmp_path):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert project_arg.mock_subdir("~/data") == str(tmp_path / "data" / "mock")
+
+
+# ── same_project ─────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("exists", [True, False], ids=["exists", "absent"])
+def test_project_arg_same_project_identical_returns_true(tmp_path, exists):
+    prod = tmp_path / "prod"
+    if exists:
+        prod.mkdir()
+    assert project_arg.same_project(str(prod), str(prod)) is True
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["exists", "absent"])
+def test_project_arg_same_project_relative_dot_resolved_returns_true(
+        monkeypatch, tmp_path, exists):
+    prod = tmp_path / "prod"
+    if exists:
+        prod.mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert project_arg.same_project("prod", str(prod)) is True
+    assert project_arg.same_project("./prod", str(prod)) is True
+    assert project_arg.same_project(".", str(tmp_path)) is True
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["exists", "absent"])
+def test_project_arg_same_project_trailing_separator_returns_true(tmp_path, exists):
+    prod = tmp_path / "prod"
+    if exists:
+        prod.mkdir()
+    assert project_arg.same_project(str(prod) + os.sep, str(prod)) is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="case-insensitive paths are Windows")
+@pytest.mark.parametrize("exists", [True, False], ids=["exists", "absent"])
+def test_project_arg_same_project_case_differs_windows_returns_true(tmp_path, exists):
+    prod = tmp_path / "Prod"
+    if exists:
+        prod.mkdir()
+    assert project_arg.same_project(str(prod).upper(), str(prod)) is True
+    assert project_arg.same_project(str(prod).lower(), str(prod)) is True
+
+
+def test_project_arg_same_project_tilde_expanded_returns_true(monkeypatch, tmp_path):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert project_arg.same_project("~/softae_data", str(tmp_path / "softae_data"))
+    assert project_arg.same_project(str(tmp_path / "softae_data"), "~/softae_data")
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["exists", "absent"])
+def test_project_arg_same_project_subdirectory_returns_false(tmp_path, exists):
+    prod = tmp_path / "prod"
+    if exists:
+        (prod / "mock").mkdir(parents=True)
+    assert project_arg.same_project(str(prod / "mock"), str(prod)) is False
+    assert project_arg.same_project(str(prod), str(prod / "mock")) is False
+
+
+def test_project_arg_same_project_unrelated_returns_false(tmp_path):
+    (tmp_path / "prod").mkdir()
+    (tmp_path / "other").mkdir()
+    assert project_arg.same_project(str(tmp_path / "other"),
+                                    str(tmp_path / "prod")) is False
+    # One side existing and the other not is never the same directory.
+    assert project_arg.same_project(str(tmp_path / "nowhere"),
+                                    str(tmp_path / "prod")) is False
 
 
 def test_project_arg_resolve_given_under_mock_not_redirected(config_unreadable):

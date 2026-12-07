@@ -144,6 +144,7 @@ class AutonomousRunMixin(CampaignHandoverMixin):
         whether a terminal command may be handed over at all.
         """
         from softae.core.rejected_launch import preserve_rejected_launch
+        from softae.gui.campaign_launch import campaign_runs_on_mocks
 
         panel_state_fn = getattr(self, "_panel_state", None)
         try:
@@ -151,8 +152,11 @@ class AutonomousRunMixin(CampaignHandoverMixin):
         except Exception:
             logger.warning("panel_state_unavailable", exc_info=True)
             panel_state = None
+        # The same predicate the handover uses for the child's --mock: a pasted
+        # command without it would run on real drivers.
         return preserve_rejected_launch(
-            project_dir=self._project_dir(), panel_state=panel_state, spec=spec)
+            project_dir=self._project_dir(), panel_state=panel_state, spec=spec,
+            mock=campaign_runs_on_mocks(self._manager))
 
     def _project_dir(self):
         """Where this surface's files live — the store's project, or the data root."""

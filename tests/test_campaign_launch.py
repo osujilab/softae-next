@@ -69,6 +69,19 @@ class TestArgv:
         assert "--mock" not in launch.campaign_run_argv(
             tmp_path / "s.toml", tmp_path, mock=False, head_up=True)
 
+    def test_campaign_run_argv_mock_project_is_mock_subdirectory(self, tmp_path):
+        """``softae-campaign run --mock`` refuses the production store, and the GUI's
+        store is production; a simulated child writes to ``<store>/mock`` instead."""
+        argv = launch.campaign_run_argv(tmp_path / "s.toml", tmp_path,
+                                        mock=True, head_up=True)
+        assert argv[argv.index("--project") + 1] == str(tmp_path / "mock")
+        assert argv.count("--project") == 1
+
+    def test_campaign_run_argv_real_project_unchanged(self, tmp_path):
+        argv = launch.campaign_run_argv(tmp_path / "s.toml", tmp_path,
+                                        mock=False, head_up=True)
+        assert argv[argv.index("--project") + 1] == str(tmp_path)
+
 
 class TestSpecFile:
     def test_the_launched_spec_is_written_beside_the_project(self, tmp_path):
