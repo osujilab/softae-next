@@ -141,12 +141,20 @@ def palmsens_on_path():
     ``src/softae/drivers`` — a side effect of connecting the real potentiostat.
     Reproducing that here is what makes this test exercise the branch the rig
     takes rather than the ImportError fallback beneath it.
+
+    Teardown restores ``sys.modules`` as well as ``sys.path``: a ``palmsens``
+    module left imported keeps that branch reachable for every later test in the
+    process, so a test's answer would depend on whether this one ran first.
     """
     import pathlib
     import sys
 
     from softae.drivers.palmsens import mscript as vendored
 
+    def sdk_modules() -> set[str]:
+        return {m for m in sys.modules if m == "palmsens" or m.startswith("palmsens.")}
+
+    already_imported = sdk_modules()
     drivers_dir = str(pathlib.Path(vendored.__file__).resolve().parent.parent)
     added = drivers_dir not in sys.path
     if added:
@@ -158,6 +166,8 @@ def palmsens_on_path():
     finally:
         if added and drivers_dir in sys.path:
             sys.path.remove(drivers_dir)
+        for name in sdk_modules() - already_imported:
+            del sys.modules[name]
 
 
 def _mscript_rows(mscript, freq, z_real, z_imag):
@@ -210,6 +220,45 @@ class TestTheDriverShape:
         numeric = np.column_stack([decoded[:, 0], decoded[:, 1], -decoded[:, 2]])
 
         assert validate_raw_eis(raw) == validate_raw_eis(numeric)
+
+    def test_from_raw_zero_data_packages_empty_spectrum_either_sdk_state(
+        self, palmsens_on_path, monkeypatch
+    ):
+        """``[]`` is the driver's result for zero data packages: an empty spectrum.
+
+        The SDK is the REFERENCE, not the guard. With it loaded — always so in a
+        rig process — ``get_values_by_column([])`` reads zero points, and
+        ``from_raw`` agreed with it before its empty branch existed. The guard is
+        the no-SDK call: the array fallback used to index a 1-D array and raise,
+        so one input gave a spectrum or an exception by import state. Both calls
+        must equal the SDK's own reading, and each other, field by field.
+        """
+        import dataclasses
+        import sys
+        from datetime import datetime
+
+        import palmsens.mscript as sdk             # resolvable via the fixture
+
+        from softae.analysis.eis_data import EISResult
+
+        sdk_reading = np.array(sdk.get_values_by_column([], 0))
+        when = datetime(2026, 12, 7)
+        with_sdk = EISResult.from_raw([], channel=3, timestamp=when)
+        with monkeypatch.context() as m:           # a None entry makes the import raise
+            m.setitem(sys.modules, "palmsens", None)
+            m.setitem(sys.modules, "palmsens.mscript", None)
+            without_sdk = EISResult.from_raw([], channel=3, timestamp=when)
+
+        assert (sdk_reading.shape, sdk_reading.dtype) == ((0,), np.float64)
+        for eis in (with_sdk, without_sdk):
+            for arr in (eis.frequency, eis.z_real, eis.z_imag_neg,
+                        eis.z_magnitude, eis.phase):
+                assert (arr.shape, arr.dtype) == (sdk_reading.shape, sdk_reading.dtype)
+        for f in dataclasses.fields(EISResult):
+            np.testing.assert_equal(getattr(without_sdk, f.name),
+                                    getattr(with_sdk, f.name), err_msg=f.name)
+        assert without_sdk.channel == 3 and without_sdk.npts == 0
+        assert validate_raw_eis([]).issues == ["empty trace"]
 
     def test_a_dead_channel_is_still_rejected_through_the_driver_shape(
         self, palmsens_on_path

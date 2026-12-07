@@ -594,3 +594,176 @@ async def test_close_well_bare_float_no_observation_json(store, manager, monkeyp
     calls, row = await _close_through_loop(store, manager, monkeypatch, 2.5e-5)
     assert [name for name, _ in calls] == ["update_doe_objective"]
     assert row["observation_json"] is None and row["objective_value"] == 2.5e-5
+
+
+# ── The unmeasured-well record (`unmeasured_well_record_spec.md`) ────────────────────
+
+
+async def _fail_through_loop(store, manager, monkeypatch, objective):
+    """One placed well whose extractor returns *objective*, parking on its first failure.
+
+    Returns the store calls, the DOE row, the loop and its ``on_trial_unmeasured``
+    payloads, so the observation arm can be held against the ``None`` arm field by field.
+    """
+    from softae.core.autonomous_loop import AutonomousLoop
+    from softae.core.electrode_allocator import ElectrodeAllocator
+    from softae.optimizers import GridSearchOptimizer
+    from softae.workflows.workflow_model import Workflow
+
+    run_id = store.start_run("auto_test", "{}")
+    calls: list[tuple[str, Any]] = []
+    for name in ("record_doe_observation", "update_doe_objective"):
+        real = getattr(store, name)
+
+        def spy(doe_id, value, *a, _real=real, _name=name, **k):
+            calls.append((_name, value))
+            return _real(doe_id, value, *a, **k)
+
+        monkeypatch.setattr(store, name, spy)
+    optimizer = GridSearchOptimizer({"x": {"type": "float", "low": 0.0, "high": 1.0}},
+                                    n_points=2)
+    loop = AutonomousLoop(
+        optimizer=optimizer, workflow_template=Workflow(name="empty_trial"),
+        manager=manager, data_store=store, run_id=run_id,
+        objective_extractor=lambda r: 1.0, auto_approve=True, batch_size=1,
+        electrode_allocator=ElectrodeAllocator(capacity=2),
+        placement_workflow_builder=lambda batch, chs: Workflow(name="empty_trial"),
+        placement_objective_extractor=lambda *_a: objective,
+        max_iterations=1, convergence_fn=lambda h: False, park_after_failed_trials=1)
+    payloads: list[dict] = []
+    loop.on_trial_unmeasured = payloads.append
+    await loop.run()
+    row, = store.query_doe_parameters(run_id=run_id)
+    return calls, row, loop, payloads
+
+
+def _bad_data_report(reports):
+    """The B film's report relabelled bad-data U: neither admitted nor classified."""
+    r = reports["b_off"]
+    return dataclasses.replace(r, sigma=dataclasses.replace(
+        r.sigma, regime="U", regime_reason="incoherent"))
+
+
+def _thickness_missing(monkeypatch, reports):
+    """A classified, measured spectrum (B, withheld value) analysed with no thickness."""
+    monkeypatch.setattr(aw, "_spectrum_report_from_raw", lambda *a, **k: reports["b_off"])
+    return aw._sigma_from_eis_raw(object(), channel=15, thickness_um=None)
+
+
+def test_sigma_from_eis_raw_bad_data_returns_unmeasured_observation_with_calibration(
+        monkeypatch, reports):
+    """Design 1: a report exists and its observation does not count as measured — it
+    comes back whole (was ``None``), calibration and provenance included."""
+    report = _bad_data_report(reports)
+    out = _extract(monkeypatch, report)
+    assert isinstance(out, SigmaObservation)
+    assert out == sigma_observation(report)
+    assert out.counts_as_measured is False and out.admitted is False
+    assert out.calibration is not None and out.calibration == sigma_observation(
+        report).calibration
+
+
+def test_sigma_from_eis_raw_no_thickness_returns_unmeasured_never_classified(
+        monkeypatch, reports):
+    """Design 2: the measured spectrum it would have been comes back unclassified,
+    unadmitted and kind-less, its basis naming the missing thickness."""
+    assert sigma_observation(reports["b_off"]).counts_as_measured     # premise
+    out = _thickness_missing(monkeypatch, reports)
+    assert out.basis == aw.THICKNESS_MISSING
+    assert (out.kind, out.reported, out.admitted, out.classified) == (
+        None, None, False, False)
+    assert out.counts_as_measured is False and aw._told_sigma(out) is None
+    assert out.calibration == sigma_observation(reports["b_off"]).calibration
+
+
+def _pin_palmsens_sdk(monkeypatch, *, loaded: bool) -> None:
+    """Pin whether ``import palmsens.mscript`` resolves — restored on teardown.
+
+    It decides which branch ``EISResult.from_raw`` takes for a list that is not the mock's
+    arrays: the SDK's ``get_values_by_column``, or the ``ImportError`` fallback. A live rig
+    process always has it loaded — ``AsyncESPico.connect`` and ``sendscript_getdata`` both
+    import it before any spectrum exists. Left unpinned, the answer was whatever an earlier
+    test left behind: ``test_quality_gate.py``'s ``palmsens_on_path`` once restored
+    ``sys.path`` but left ``palmsens.mscript`` in ``sys.modules``. Pinning keeps both
+    states exercised whatever ran first.
+    """
+    import sys
+
+    if loaded:
+        from softae.drivers import palmsens as sdk
+        from softae.drivers.palmsens import mscript
+
+        monkeypatch.setitem(sys.modules, "palmsens", sdk)
+        monkeypatch.setitem(sys.modules, "palmsens.mscript", mscript)
+    else:                                    # a None entry makes the import raise
+        monkeypatch.setitem(sys.modules, "palmsens", None)
+        monkeypatch.setitem(sys.modules, "palmsens.mscript", None)
+
+
+@pytest.mark.parametrize("sdk_loaded", [True, False], ids=["sdk", "no_sdk"])
+@pytest.mark.parametrize("raw", [None, "unreadable"], ids=["none", "garbage"])
+def test_sigma_from_eis_raw_no_report_returns_none(monkeypatch, raw, sdk_loaded):
+    """Design 5: with no report there is no calibration to record — still ``None``,
+    whether or not the SDK is loaded."""
+    _pin_palmsens_sdk(monkeypatch, loaded=sdk_loaded)
+    assert aw._spectrum_report_from_raw(raw, channel=15, thickness_um=150.0) is None
+    assert aw._sigma_from_eis_raw(raw, channel=15, thickness_um=150.0) is None
+
+
+def test_sigma_from_eis_raw_empty_driver_result_returns_unmeasured_observation(monkeypatch):
+    """``[]`` is not a no-report path: it is what the real driver returns when the
+    instrument sent zero data packages (``parse_result_lines`` with nothing to parse), and
+    in that process the SDK is loaded. The engine reports ``no_surviving_points``, so the
+    well comes back as a not-measured observation carrying its calibration (Design 1's
+    shape), never told."""
+    _pin_palmsens_sdk(monkeypatch, loaded=True)
+    report = aw._spectrum_report_from_raw([], channel=15, thickness_um=150.0)
+    assert report is not None and report.sigma.mode == "unavailable"     # premise
+    out = aw._sigma_from_eis_raw([], channel=15, thickness_um=150.0)
+    assert isinstance(out, SigmaObservation)
+    assert out == sigma_observation(report)
+    assert (out.kind, out.reported, out.admitted) == (None, None, False)
+    assert out.counts_as_measured is False and aw._told_sigma(out) is None
+    assert out.calibration is not None
+
+
+def test_sigma_from_eis_raw_empty_driver_result_same_without_sdk(monkeypatch):
+    """``EISResult.from_raw`` reads ``[]`` as an empty spectrum in both SDK states, so the
+    observation does not depend on whether ``palmsens.mscript`` happens to be imported."""
+    _pin_palmsens_sdk(monkeypatch, loaded=True)
+    with_sdk = aw._sigma_from_eis_raw([], channel=15, thickness_um=150.0)
+    assert isinstance(with_sdk, SigmaObservation)                       # premise
+    _pin_palmsens_sdk(monkeypatch, loaded=False)
+    assert aw._sigma_from_eis_raw([], channel=15, thickness_um=150.0) == with_sdk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["bad_data", "thickness_missing"])
+async def test_close_well_unmeasured_observation_records_calibration_counts_like_none(
+        store, manager, monkeypatch, reports, shape):
+    """End to end through ``_close_well``: the observation is recorded with its
+    calibration and nothing else — no tell, no objective column — and the failure streak,
+    the park and the payload's count fields are the ``None`` arm's exactly."""
+    obs = (_extract(monkeypatch, _bad_data_report(reports)) if shape == "bad_data"
+           else _thickness_missing(monkeypatch, reports))
+    assert obs is not None and obs.counts_as_measured is False
+    calls, row, loop, payloads = await _fail_through_loop(store, manager, monkeypatch, obs)
+    head_calls, head_row, head_loop, head_payloads = await _fail_through_loop(
+        store, manager, monkeypatch, None)
+
+    assert [name for name, _ in calls] == ["record_doe_observation"]    # recorded only
+    assert head_calls == []                                             # HEAD: nothing
+    stored = json.loads(row["observation_json"])
+    assert stored["calibration"] == dict(obs.calibration)
+    assert head_row["observation_json"] is None
+    assert {c: row[c] for c in OBJECTIVE_COLUMNS} == {
+        c: head_row[c] for c in OBJECTIVE_COLUMNS}
+    assert loop._consecutive_failures == head_loop._consecutive_failures == 1
+    assert loop.park_reason == head_loop.park_reason is not None
+    assert loop.state == head_loop.state
+    assert loop._optimizer.history == head_loop._optimizer.history == []   # nothing told
+    accepted = ("regime", "reason", "kind", "why")
+    assert [{k: v for k, v in p.items() if k not in accepted} for p in payloads] == [
+        {k: v for k, v in p.items() if k not in accepted} for p in head_payloads]
+    assert payloads[0]["why"] == "observation does not count as measured"
+    assert payloads[0]["regime"] == obs.regime

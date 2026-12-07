@@ -128,7 +128,13 @@ class EISResult:
         #   col 0 = f, col 1 = |Z|, col 2 = phase, col 3 = Z', col 4 = -Z''
         # A 3-column array is treated as [f, Z', -Z''] for backward compat.
         _data = rawdata[0] if isinstance(rawdata, list) and len(rawdata) == 1 else rawdata
-        if (
+        if isinstance(rawdata, (list, tuple)) and len(rawdata) == 0:
+            # Zero data packages: ``parse_result_lines`` returns ``[]``. Read it here
+            # as an empty spectrum, as the SDK's ``get_values_by_column`` does, so the
+            # answer cannot depend on whether ``palmsens.mscript`` is importable — the
+            # ImportError fallback below cannot index an empty 1-D array.
+            f, zreal, zimg = np.empty(0), np.empty(0), np.empty(0)
+        elif (
             isinstance(_data, (list, tuple))
             and len(_data) == 5
             and all(isinstance(c, np.ndarray) for c in _data)

@@ -801,6 +801,55 @@ def test_spec_load_grid_shuffle_round_trips_through_a_toml_file(tmp_path):
     assert "grid_shuffle" not in spec_to_dict(_spec())
 
 
+# ── Resume digest names the cure override (anneal_override_spec.md §5, Lane C) ─
+#
+# The run plan sits outside the fingerprint, so `_run_plan_digest` is the only
+# thing that sees a re-tuned cure on resume. The override must reach it as data,
+# not only through `describe()`'s label text, which is free to be reworded.
+
+def _cure_plan(**kw):
+    from softae.core.run_plan import PhaseKind, PhaseScope, RunPhase, RunPlan
+
+    return RunPlan((RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+                    RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH,
+                             anneal_task="anneal_110C_2h", **kw)))
+
+
+@pytest.mark.parametrize("overrides, digest", [
+    ({}, "af89fc66725aaaeb"),
+    ({"hold_s": 3600.0}, "42610b69e9eb3019"),
+    ({"anneal_params": {"tolerance": 0.5}}, "05b6399e7b6724fb"),
+])
+def test_run_plan_digest_plan_without_cure_overrides_unchanged(overrides, digest):
+    """Literals computed by the source BEFORE the cure keys joined the payload:
+    a plan setting neither must hash as it always did, or every in-flight
+    checkpoint would warn "plan differs" on its next resume."""
+    from softae.core.autonomous_wiring import _run_plan_digest
+
+    assert _run_plan_digest(_cure_plan(**overrides)) == digest
+
+
+def _digests_without_the_label(monkeypatch, field, values):
+    from softae.core.autonomous_wiring import _run_plan_digest
+    from softae.core.run_plan import RunPlan
+
+    monkeypatch.setattr(RunPlan, "describe", lambda self: "label withheld")
+    return {_run_plan_digest(_cure_plan(**({field: v} if v is not None else {})))
+            for v in values}
+
+
+def test_run_plan_digest_cure_temp_override_changes_digest_without_the_label(
+        monkeypatch):
+    assert len(_digests_without_the_label(
+        monkeypatch, "cure_temp_C", (None, 95.0, 110.0))) == 3
+
+
+def test_run_plan_digest_ramp_override_changes_digest_without_the_label(
+        monkeypatch):
+    assert len(_digests_without_the_label(
+        monkeypatch, "ramp_C_per_min", (None, 2.0, 4.0))) == 3
+
+
 # ── End-to-end campaign ──────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -3474,12 +3523,26 @@ def test_sigma_extractor_regime_b_bound_returns_measured_observation():
     assert obs.counts_as_measured is True
 
 
-def test_sigma_extractor_no_thickness_classified_spectrum_returns_none():
-    """A σ campaign with no geometry is a wiring fault and must still park."""
-    from softae.core.autonomous_wiring import _sigma_from_eis_raw
+def test_sigma_extractor_no_thickness_classified_spectrum_returns_thickness_missing_unmeasured():
+    """A σ campaign with no geometry is a wiring fault and must still park: the classified
+    spectrum comes back as an observation that can never count as measured nor be told,
+    saying why, with the calibration it was analysed under (unmeasured_well_record_spec)."""
+    from softae.core.autonomous_wiring import (
+        THICKNESS_MISSING,
+        _sigma_from_eis_raw,
+        _spectrum_report_from_raw,
+    )
 
-    assert _sigma_from_eis_raw(_b_bound_raw(), channel=5,
-                               regime=_regime(True)) is None
+    report = _spectrum_report_from_raw(_b_bound_raw(), channel=5, regime=_regime(True))
+    assert report is not None and report.sigma.regime == "B"   # premise: classified
+    obs = _sigma_from_eis_raw(_b_bound_raw(), channel=5, regime=_regime(True))
+
+    assert obs.basis == THICKNESS_MISSING
+    assert (obs.kind, obs.reported, obs.lower) == (None, None, None)
+    assert obs.admitted is False and obs.classified is False
+    assert obs.counts_as_measured is False
+    assert obs.regime == "B"                               # the label stays as a record
+    assert obs.calibration is not None and obs.provenance is not None
 
 
 def test_sigma_extractor_route_a_bound_admitted_only_with_the_flag():
@@ -3607,9 +3670,11 @@ def test_eis_aggregate_objective_two_shape_u_bounds_kindless_counts_as_measured(
     assert out.basis == "replicates_not_combined"
 
 
-def test_eis_aggregate_objective_two_bad_data_u_bounds_unmeasured():
-    """The counterpart: bad-data U never counts as measured, so nothing reaches the
-    replicate merge and the trial is ``None`` — a park count, as the ruling wants."""
+def test_eis_aggregate_objective_two_bad_data_u_bounds_unmeasured_with_calibration():
+    """The counterpart: bad-data U never counts as measured, so the trial is a park
+    count, as the ruling wants — now recorded: each spectrum's observation comes back
+    (was ``None``), and two of them merge into one unclassified, kind-less observation
+    carrying the members' calibration (unmeasured_well_record_spec §2)."""
     from softae.core.autonomous_wiring import (
         _sigma_from_eis_raw,
         _spectrum_report_from_raw,
@@ -3620,14 +3685,132 @@ def test_eis_aggregate_objective_two_bad_data_u_bounds_unmeasured():
                                        thickness_um=150.0, regime=_regime(True))
     assert (report.sigma.regime, report.sigma.regime_reason) == ("U", "incoherent")
     assert report.sigma.is_bound              # the premise: an untold-shaped number
-    assert _sigma_from_eis_raw(_bad_data_u_bound_raw(), channel=5, thickness_um=150.0,
-                               regime=_regime(True)) is None
+    member = _sigma_from_eis_raw(_bad_data_u_bound_raw(), channel=5, thickness_um=150.0,
+                                 regime=_regime(True))
+    assert (member.regime, member.regime_reason) == ("U", "incoherent")
+    assert member.counts_as_measured is False and member.admitted is False
+    assert member.calibration is not None
 
     out = eis_impedance_objective(
         {measure_step_name(5): _bad_data_u_bound_raw(),
          measure_step_name(6): _bad_data_u_bound_raw()},
         PARAMS, thickness_for=lambda ch: 150.0, kind="sigma", regime=_regime(True))
-    assert out is None
+    assert (out.kind, out.reported, out.admitted, out.classified) == (
+        None, None, False, False)
+    assert out.counts_as_measured is False
+    assert out.basis == "replicates_not_combined"
+    assert out.calibration == member.calibration          # the two agree: one record
+
+
+def _aggregate_of(monkeypatch, outcomes: dict[int, object]) -> object:
+    """The aggregate over replicate members whose per-channel results are *outcomes*."""
+    from softae.core import autonomous_wiring as aw
+
+    monkeypatch.setattr(aw, "_scalar_from_eis_raw",
+                        lambda raw, *, channel, **_k: outcomes[channel])
+    steps = {f"m{ch}": object() for ch in outcomes}
+    return aw.eis_impedance_objective(
+        steps, PARAMS, kind="sigma",
+        step_tags={f"m{ch}": {"channel": str(ch)} for ch in outcomes})
+
+
+def _bad_data_member():
+    from softae.core.autonomous_wiring import _sigma_from_eis_raw
+
+    return _sigma_from_eis_raw(_bad_data_u_bound_raw(), channel=6, thickness_um=150.0,
+                               regime=_regime(True))
+
+
+def test_eis_aggregate_objective_one_bad_data_one_unanalysed_returns_the_failed_member(
+        monkeypatch):
+    """A lone failed member returns as it is, with its own calibration; a member with no
+    report beside it (``None``) has nothing to record and changes nothing."""
+    bad = _bad_data_member()
+    assert bad.counts_as_measured is False and bad.calibration is not None
+    assert _aggregate_of(monkeypatch, {5: None, 6: bad}) is bad
+    assert _aggregate_of(monkeypatch, {5: None, 6: None}) is None   # no report anywhere
+
+
+def test_eis_aggregate_objective_bound_and_bad_data_returns_bound_unchanged(monkeypatch):
+    """A measured-untold member outranks a failed one, exactly as it outranked ``None``."""
+    bound = eis_impedance_objective_for_channel(
+        {measure_step_name(5): _b_bound_raw()}, 5, thickness_for=lambda ch: 150.0,
+        kind="sigma", regime=_regime(True))
+    assert bound.counts_as_measured and bound.kind == "upper_bound"
+    head = _aggregate_of(monkeypatch, {5: bound, 6: None})
+    new = _aggregate_of(monkeypatch, {5: bound, 6: _bad_data_member()})
+    assert new is bound and head is bound
+    assert (new.kind, new.reported, new.lower, new.admitted) == (
+        bound.kind, bound.reported, bound.lower, bound.admitted)
+
+
+def test_eis_aggregate_objective_value_and_bad_data_same_float_and_record(
+        monkeypatch, tmp_path: Path):
+    """A failed member beside a value: the identical told float and the identical
+    ``observation_json`` bytes the value wrote beside ``None``."""
+    from softae.core.autonomous_wiring import _told_sigma
+
+    value = eis_impedance_objective_for_channel(
+        {measure_step_name(5): _a_value_raw()}, 5, thickness_for=lambda ch: 150.0,
+        kind="sigma", regime=_regime(False))
+    assert value.kind == "value" and value.admitted
+    head = _aggregate_of(monkeypatch, {5: value, 6: None})
+    new = _aggregate_of(monkeypatch, {5: value, 6: _bad_data_member()})
+    assert new is head is value
+    assert _told_sigma(new) == _told_sigma(head) and type(_told_sigma(new)) is float
+
+    with DataStore(tmp_path / "proj_value_bad") as store:
+        run_id = store.start_run("wf", "{}")
+        ids = [store.record_doe_parameter(run_id, i, 0, {"x": 1.0}) for i in (1, 2)]
+        store.record_doe_observation(ids[0], head)
+        store.record_doe_observation(ids[1], new)
+        stored = [r["observation_json"] for r in store.query_doe_parameters(run_id=run_id)]
+    assert stored[0] is not None and stored[0] == stored[1]
+
+
+def _shadow_events(monkeypatch, sigma_result, raw) -> tuple[object, list[dict]]:
+    """``_scalar_from_eis_raw`` under a volume campaign with the σ shadow forced."""
+    import structlog
+
+    from softae.core import autonomous_wiring as aw
+
+    with monkeypatch.context() as m, structlog.testing.capture_logs() as logs:
+        m.setattr(aw, "_sigma_from_eis_raw", lambda *a, **k: sigma_result)
+        out = aw._scalar_from_eis_raw(raw, channel=5, thickness_um=150.0,
+                                      kind="mean_abs_z", regime=_regime(True))
+    return out, [{k: v for k, v in e.items() if k != "timestamp"}
+                 for e in logs if e["event"] == "eis_objective_shadow"]
+
+
+def test_scalar_from_eis_raw_volume_mode_unmeasured_shadow_float_and_log_unchanged(
+        monkeypatch):
+    """Volume mode is out of scope: with the σ shadow a not-measured observation where it
+    was ``None``, the returned mean |Z| and the ``eis_objective_shadow`` log are both
+    HEAD's — including ``sigma_kind``, which the observation's own kind would move."""
+    import numpy as np
+
+    bad = _bad_data_member()
+    assert bad.kind == "upper_bound" and not bad.counts_as_measured   # would move the log
+    for raw in (_bad_data_u_bound_raw(), [np.array([[1.0, float("nan"), 0.5, 3.0, 4.0]])]):
+        head_out, head_logs = _shadow_events(monkeypatch, None, raw)
+        new_out, new_logs = _shadow_events(monkeypatch, bad, raw)
+        assert isinstance(head_out, float), head_out    # both raws yield a mean |Z|
+        assert type(new_out) is float and new_out == head_out
+        assert new_logs == head_logs
+
+
+def test_scalar_from_eis_raw_volume_mode_real_bad_data_float_unchanged():
+    """The same through the real σ path: the volume-mode float is the spectrum's mean |Z|,
+    whatever the shadow now returns."""
+    from softae.analysis.eis_data import EISResult
+    from softae.core.autonomous_wiring import _scalar_from_eis_raw
+
+    raw = _bad_data_u_bound_raw()
+    out = _scalar_from_eis_raw(raw, channel=5, thickness_um=150.0, kind="mean_abs_z",
+                               regime=_regime(True))
+    assert out == float(EISResult.from_raw(raw, channel=5).z_magnitude.mean())
+    assert _scalar_from_eis_raw(raw, channel=5, kind="mean_abs_z",       # no thickness
+                                regime=_regime(True)) == out
 
 
 @pytest.mark.asyncio
@@ -4291,9 +4474,10 @@ async def test_run_provenance_extra_records_simulated_rig(connected, tmp_path: P
 #: Every `doe_parameters` column the told path writes or the record could disturb.
 _OBJECTIVE_COLUMNS = ("objective_value", "objective_reported", "objective_kind",
                       "objective_lower", "outcome", "failure_reason")
-#: The loop's decision events: what was told, measured-untold, or counted as failed.
+#: The loop's decision events: what was told, measured-untold, or counted as failed,
+#: and the park — emitted as ``"park"`` then ``"safe_park"`` (there is no ``"parked"``).
 _DECISION_EVENTS = ("result", "result_untold", "trial_unmeasured", "bound_streak",
-                    "parked")
+                    "park", "safe_park")
 
 
 async def _composition_run(tmp_path: Path, monkeypatch, name: str, *, channels,
@@ -4386,6 +4570,105 @@ async def test_campaign_calibration_record_new_objective_columns_unchanged(
     assert [type(r["objective_value"]) for r in new_rows] == [
         type(r["objective_value"]) for r in head_rows]
     assert new_events == head_events
+    assert (new.n_trials, new.best_objective, new.best_params, new.final_state) == (
+        head.n_trials, head.best_objective, head.best_params, head.final_state)
+    assert new.history == head.history
+
+
+#: The ``trial_unmeasured`` fields an observation fills where ``None`` left them empty
+#: (unmeasured_well_record_spec §3) — the only accepted difference in the decisions.
+_UNMEASURED_PAYLOAD = ("regime", "reason", "kind", "why")
+
+
+async def _bad_data_run(tmp_path: Path, monkeypatch, name: str, *, head: bool):
+    """One mock composition campaign in which every well's spectrum reads as bad-data U
+    (``incoherent``: neither admitted nor classified). *head* restores HEAD's discard —
+    a not-measured observation became ``None`` — and nothing else differs."""
+    import dataclasses
+
+    from softae.analysis.eis import observation as ob
+    from softae.analysis.eis import regime_route as rr
+    from softae.core import autonomous_wiring as aw
+    from softae.tools.eis_validate_mock import MockRig, install_mock_picos
+    from tests.test_autonomous_composition import FILM_APEX_HZ
+    from tests.test_autonomous_composition import _spec as composition_spec
+
+    real = ob.sigma_observation
+
+    def bad_data(report):
+        return dataclasses.replace(real(report), regime="U", regime_reason="incoherent",
+                                   admitted=False, classified=False)
+
+    with monkeypatch.context() as m:
+        m.setattr(rr, "regime_settings", lambda config=None: rr.RegimeSettings(
+            enabled=True, regime_b=False))
+        m.setattr(ob, "sigma_observation", bad_data)
+        if head:
+            sigma = aw._sigma_from_eis_raw
+
+            def sigma_at_head(*a, **k):
+                out = sigma(*a, **k)
+                return None if out is not None and not out.counts_as_measured else out
+
+            m.setattr(aw, "_sigma_from_eis_raw", sigma_at_head)
+        mgr = create_mock_manager(config={})
+        install_mock_picos(mgr, MockRig(default_apex_hz=FILM_APEX_HZ))
+        await mgr.connect_all()
+        store = DataStore(tmp_path / name)
+        events: list[dict] = []
+        try:
+            result = await run_autonomous_campaign(
+                composition_spec(channels=(21,), budget=4), manager=mgr,
+                data_store=store, on_event=events.append)
+            rows = store.query_doe_parameters(run_id=result.run_id)
+        finally:
+            store.close()
+            await mgr.disconnect_all()
+    decisions = [{k: v for k, v in e.items() if k not in ("ts", "timestamp", "run_id")}
+                 for e in events if e["type"] in _DECISION_EVENTS]
+    return result, sorted(rows, key=lambda r: r["doe_id"]), decisions
+
+
+@pytest.mark.asyncio
+async def test_campaign_bad_data_wells_record_calibration_park_unchanged(
+        tmp_path: Path, monkeypatch):
+    """unmeasured_well_record_spec §5, end to end: a campaign of bad-data wells, with
+    HEAD's ``None`` and with this wave's observation. Every row now records the
+    observation with a ``calibration`` key; nothing is told; every objective column, the
+    failure streak, the park and the history are HEAD's. The only decision difference
+    is the ``trial_unmeasured`` payload the observation fills (§3)."""
+    head, head_rows, head_events = await _bad_data_run(
+        tmp_path, monkeypatch, "head", head=True)
+    new, new_rows, new_events = await _bad_data_run(
+        tmp_path, monkeypatch, "new", head=False)
+
+    unmeasured = [e for e in new_events if e["type"] == "trial_unmeasured"]
+    assert len(unmeasured) == 3, new_events               # premise: the streak ran out
+    assert [e["consecutive"] for e in unmeasured] == [1, 2, 3]
+    assert [e["type"] for e in new_events].count("park") == 1
+    assert not any(e["type"] in ("result", "result_untold") for e in new_events)
+    assert {e["why"] for e in unmeasured} == {"observation does not count as measured"}
+    assert {(e["regime"], e["reason"]) for e in unmeasured} == {("U", "incoherent")}
+    # Positive control: HEAD's arm took the `None` path, and recorded nothing.
+    assert {e["why"] for e in head_events if e["type"] == "trial_unmeasured"} == {
+        "no observation (the extractor returned None)"}
+    assert all(r["observation_json"] is None for r in head_rows)
+
+    for row in new_rows:
+        stored = json.loads(row["observation_json"])
+        assert "calibration" in stored, row["doe_id"]
+        assert stored["calibration"] is not None
+        assert (stored["regime"], stored["classified"], stored["admitted"]) == (
+            "U", False, False)
+    assert [{c: r[c] for c in _OBJECTIVE_COLUMNS} for r in new_rows] == [
+        {c: r[c] for c in _OBJECTIVE_COLUMNS} for r in head_rows]
+
+    def without_payload(events):
+        return [{k: v for k, v in e.items()
+                 if e["type"] != "trial_unmeasured" or k not in _UNMEASURED_PAYLOAD}
+                for e in events]
+
+    assert without_payload(new_events) == without_payload(head_events)
     assert (new.n_trials, new.best_objective, new.best_params, new.final_state) == (
         head.n_trials, head.best_objective, head.best_params, head.final_state)
     assert new.history == head.history

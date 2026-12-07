@@ -300,6 +300,17 @@ capacity, seed observations, an optional prior mean, a pre-run overflow scan, an
 duration plus stock-runway preflight. **Starting a campaign shows the Final-Check digest as a dialog
 before anything is spawned**; on a block, **Proceed** is disabled ([§12](#12-softae-campaign)).
 
+**On mock drivers the campaign runs in `<store>/mock`.** The tab launches `softae-campaign run` as a
+separate process, and on mock drivers it passes `--mock --project <store>/mock`, because the CLI
+refuses a simulated run into the production store ([§12](#12-softae-campaign)). The GUI's own
+occupancy map, consumables and reservoir panels and Analysis tab read the production store, so they
+do not show the simulated run's rows. The Final-Check digest you approve in the GUI is built
+against the production store; the child's own digest, approved by its `--yes`, reads `mock`. The
+launch spec and the log still go under the GUI's store (`launched/`, `logs/`). A simulated run takes
+no rig lock, so the attached view cannot follow it. When a refused launch is saved to
+`<store>/rejected/`, its terminal command on mock drivers keeps `--mock` and names `<store>/mock`;
+it never carries `--head-up`/`--head-down`, so add one.
+
 **Tab 11 — Catalogs.** Read-only browser over the chemical and solution catalogs with an **Edit**
 button opening the Catalog Manager ([§11](#11-deposition-twin-and-catalogs)).
 
@@ -425,7 +436,7 @@ Every tool that takes a project directory follows it:
 | `softae-shadow review` | `--project` | 1 | No store is read; the review covers the log only |
 | `python -m softae.tools.measurability_sweep` | `--project-dir` | 2 | `[data] project_dir` |
 | `softae-campaign check` | `--project` | 2 | No store is read; board occupancy is reported unchecked |
-| `softae-campaign run`, `resume` | `--project` | 2 | Not allowed: the option is required (exit 2) |
+| `softae-campaign run`, `resume` | `--project` | 2 | Not allowed: the option is required (exit 2). Under `--mock`, naming `[data] project_dir` itself is refused (exit 2); name its `mock` subfolder ([§12](#12-softae-campaign)) |
 | `py -m softae.core.final_check` | `--project` | 2 | No store is read; board occupancy is reported unchecked |
 
 Exit 2 is the code those three already give any bad argument; Final-Check keeps 3 for "do not
@@ -537,7 +548,7 @@ Check the driver signature before relying on a row.
 | `temp_controller` | `write_sp` | `T_SP`, `print_flag` |
 | `temp_controller` | `wait` | `within`, `equilibration_time`, `timeout` |
 | `temp_controller` | `ramp_linear` | `start`, `end`, `rate`, `step` |
-| `temp_controller` | `anneal` | `target_temp_C`, `hold_time_s`, `ramp_rate` (opt), `tolerance` (opt, 1.0) |
+| `temp_controller` | `anneal` | `target_temp_C`, `hold_time_s`, `ramp_rate_C_per_min` (opt, °C/min; the retired `ramp_rate` is refused), `tolerance` (opt, 1.0), `approach_timeout_s` / `descent_timeout_s` (opt) |
 | `pico1` / `pico2` | `sendscript_getdata` | `mscrpath`, `outdir`, `chan` |
 | `rh_controller` | `set_setpoint` | `sp` |
 | `camera` | `snap` | — |
@@ -912,6 +923,19 @@ pump controls) opens from Tab 5. Editing anywhere refreshes Tabs 11 and 12 live.
 
 A campaign is a closed loop: suggest → cast → measure → tell. Run it from Tab 10 or headlessly.
 
+**Campaign stages** (operator ruling 2026-12-07). New specs are named by stage, not "rung N":
+
+| Stage | What runs |
+|---|---|
+| `sim` | The software path on mock drivers |
+| `fakecast` | Real chamber and reads; dispensing mocked |
+| `fixedcast` | Real casting of a fixed design |
+| `loop1` | One optimiser-chosen round |
+| `auto` | Several rounds, unattended |
+
+Spec files are named `<stage>_<system>_<board>_<date>.toml` under `data/campaigns/`. The existing
+`rung3*.toml` files keep their names as records.
+
 ```bash
 softae-campaign check   my_campaign.toml                                       # validate; no hardware
 softae-campaign run     my_campaign.toml --project ./runs/aug --yes --head-up
@@ -924,7 +948,7 @@ softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 |---|---|---|
 | `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included. **Never overrides a block** |
 | `--resume` | run | Continue a saved checkpoint; off by default |
-| `--mock` | run, resume | Mock instruments for a full dry rehearsal |
+| `--mock` | run, resume | Mock instruments for a full dry rehearsal. **Refused (exit 2) when `--project` is the production store** (`[data] project_dir`, compared after resolving `~`, `.` and case), and when that path cannot be read; use `<project_dir>/mock` or any other directory. A simulated run writes rows tagged like real ones, so nothing in the production store would mark them as simulated |
 | `--project DIR` | check, run, resume | The project store. **Required** for `run`/`resume`, where it also decides where the resume checkpoint lives; optional for `check`. Empty is refused ([§5](#empty-values-and-the-project-directory)) |
 | `--head-up` / `--head-down` | run, resume | Mutually exclusive; prompted on the terminal if omitted |
 | `--verbose` / `-v` | all | DEBUG logging. Accepted before *or* after the verb |
@@ -946,9 +970,10 @@ DEBUG, `rh_duty_sent` included — useful on a misbehaving approach, noisy over 
 
 `check` prints name, parameters, budget, channels, the preflight projection, the EIS calibration
 advisory, any checkpoint summary, and the Final-Check digest below — the same page `run` shows, with
-no prompt, since `check` connects nothing and moves nothing. It does **not** print the resolved
-run-plan phase order, and it does **not** emit the cure-temperature warning — that is raised during
-`run`, after hardware connect, when the deposition recipe is built.
+no prompt, since `check` connects nothing and moves nothing. The digest's Sequence section lists the
+run-plan phases in order, each anneal with its effective cure ([Final Check](#final-check)). It does
+**not** emit the rest-equals-cure warning: that is raised during `run`, after hardware connect, when
+the deposition recipe is built.
 
 **Head state.** The loop drives the head with conditional commands (raise if down, lower if up), so
 a wrong belief costs one wrong flip. The flag records what is true *now*; an aborted run, a manual
@@ -986,6 +1011,20 @@ config's location is unknowable the lookup falls back to the current directory a
 `eis_calibration_configured_but_absent` at WARNING. The digest also warns when `[eis] regime_aware`
 is off ([§14](#regime-aware-sigma-and-bounds)).
 
+**The effective cure.** In the Sequence section, every anneal phase gets a second row giving the
+cure the compiled step will run, overridden or not:
+
+```
+cure 95 °C (run; task 110 °C) · hold 2h (task) · ramp 4 °C/min (task) · ceiling 5.75h
+```
+
+`(run; task N)` means the spec overrides that value and the catalog task's own was N; `(task)` means
+the value is the task's. A temperature-only override therefore still shows the hold and ramp it
+inherits. `ceiling` is the step's time limit. With no task catalog, or a task the catalog does not
+hold, the run's own values are shown, every other value reads `unknown`, and the row says why. The
+row is information only: it adds no warning or block. `provenance.json` records the same values
+([below](#declaring-stock-and-what-a-run-records)).
+
 Without `--project` there is no store, so the digest reports board occupancy as **unchecked** rather
 than clean. *Unknown* is never printed as *fine*. An empty `--project` is refused, not read as left
 out ([§5](#empty-values-and-the-project-directory)).
@@ -1008,6 +1047,14 @@ Its `extra` block also records `rig`: `simulated` is `true` when every instrumen
 is a shipped mock driver. `false` means **not confirmed simulated**: one real instrument, or any failure of the check,
 gives `false`. Nothing else in a run says it was simulated; the wells' calibration record does not
 ([§10](#10-datastore)).
+
+**The cure (schema version 3).** `provenance.json` is now `schema_version` 3. When the run plan has
+an anneal phase it carries an `anneal` list, one entry per anneal phase: `phase` (its position),
+`task`, `task_resolved` (whether the catalog held the task), `effective` (`target_temp_C`,
+`hold_time_s`, `ramp_rate_C_per_min` as the step runs them; `null` when unknown or unstated),
+`overridden` (the spec keys the run set, such as `["cure_temp_C"]`) and `timeout_s` (the step's time
+limit; `null` when the task is unknown). With no anneal phase the key is absent. This is the same
+calculation as the Final-Check cure row.
 
 ### Spec file
 
@@ -1105,7 +1152,7 @@ scope = "per_sample"
 [[run_plan.phases]]
 kind        = "anneal"
 scope       = "per_batch"
-anneal_task = "anneal_85C_8h"    # the task owns the cure: its temperature AND its hold
+anneal_task = "anneal_85C_8h"    # the task sets the cure unless the phase overrides it
   [run_plan.phases.conditions]
   name            = "anneal"
   temp_setpoint_C = 25.0         # the RESTORE target after the hold, not the cure temperature
@@ -1135,7 +1182,9 @@ scope = "per_batch"
 | `kind` | every phase | yes | `formulate` · `anneal` · `equilibrate` · `measure` |
 | `scope` | every phase | yes | `per_sample` (once per well) or `per_batch` (once for the round) |
 | `anneal_task` | anneal | no | Task name from `data/tasks.toml`; this sets the cure |
-| `hold_s` | anneal | no | Cure duration in seconds, overriding the task's `hold_time_s`. Refused if `anneal_params` also spells `hold_time_s` |
+| `hold_s` | anneal | no | Cure duration in seconds; omitted means the task's `hold_time_s` |
+| `cure_temp_C` | anneal | no | Cure temperature in °C; omitted means the task's `target_temp_C` |
+| `ramp_C_per_min` | anneal | no | Heating rate to the cure in °C/min; omitted means the task's `ramp_rate_C_per_min` |
 | `[…conditions]` | any phase | no | Chamber setpoints established at the phase boundary |
 | `[…settle]` | equilibrate | no | Settle loop timing; the three keys are required together |
 | `[…measurement]` | measure only | no | A `[measurement]`-shaped block for a denser read |
@@ -1157,7 +1206,7 @@ scope = "per_batch"
   step's own ceiling is raised by the longer of the two so it cannot fire first and be retried.
   An abort during the approach is not a timeout and proceeds as before.
 - **`conditions` on an ANNEAL phase is the rest state after the hold**, not the cure. The
-  conditions setpoint is written first, the anneal ramps to the task's target, and on the way out
+  conditions setpoint is written first, the anneal ramps to the cure temperature, and on the way out
   it restores what conditions left. **Equal values are the trap**: `temp_setpoint_C = 85.0` beside
   `anneal_85C_8h` leaves the chamber at 85 °C after the cure, and a MEASURE phase with no
   conditions of its own then reads a hot board. Give the phase after an anneal its own
@@ -1165,6 +1214,55 @@ scope = "per_batch"
 - **`settle` is all-or-nothing**; a partial block is refused rather than half-defaulted.
 - **`measurement` is legal only on a MEASURE phase**, and optional there. The production read after
   settling is authoritative because of its role; this block only makes it denser.
+
+**Overriding the cure for one run.** `hold_s`, `cure_temp_C` and `ramp_C_per_min` replace the named
+task's values for this spec only; the catalog is not changed. Each is refused when the file is
+loaded, so `softae-campaign check` catches it before anything is cast, if it is:
+
+- on a phase that is not an anneal;
+- not a finite positive number (`0`, `nan` and `inf` are refused; omit the key to use the task's value);
+- said twice (also set through `anneal_params`, which Python callers can still pass);
+- for `cure_temp_C`, outside the rig's setpoint limits: the narrower of `[safety]`
+  `temp_min_C`/`temp_max_C` and `[instruments.temp_controller]` `min_temp`/`max_temp`, or 5–200 °C
+  when neither is set. The limits are read from config; no instrument is opened.
+
+```toml
+[[run_plan.phases]]
+kind           = "anneal"
+scope          = "per_batch"
+anneal_task    = "anneal_110C_2h"   # catalog: 110 °C, 2 h, 4 °C/min
+cure_temp_C    = 95.0               # this run cures at 95 °C
+ramp_C_per_min = 2.0                # and heats at 2 °C/min; the 2 h hold is the task's
+  [run_plan.phases.conditions]
+  name            = "anneal"
+  temp_setpoint_C = 25.0            # still the REST temperature after the hold, not the cure
+```
+
+The `conditions` temperature on an anneal phase stays the rest temperature, whatever the overrides
+say. The phase label then reads `Anneal (anneal_110C_2h: 95°C @2°C/min) → rests at 25 °C`.
+
+**Known limits.**
+
+- The ramp time is not counted in the step's time limit or in the launch duration estimate. The
+  time limit's fixed allowances absorb ordinary ramps (4 °C/min is covered), but a slow ramp
+  combined with a large temperature change can exceed it.
+- On resume, a changed override gives a warning that the run plan differs, not a refusal.
+- An edit to a catalog task between launch and resume is not detected.
+
+### Changing the cure
+
+| To | Do this | Scope |
+|---|---|---|
+| Use another catalogued cure | Name a different `anneal_task` in the anneal phase | This spec |
+| Change temperature, hold or ramp for one run | Set `cure_temp_C`, `hold_s` or `ramp_C_per_min` on the phase ([above](#run_planphases)) | This spec |
+| Add a reusable cure | Add a `[tasks.<name>]` entry to `data/tasks.toml` (in Process Studio, Tab 13, or by hand) and name it | This machine: `data/` is not tracked |
+
+The shipped default catalog (`src/softae/catalog_defaults/tasks.toml`, seeded by
+`softae-catalog init`) holds one anneal task, `anneal_85C_8h`; any other cure you name must exist in
+your own `data/tasks.toml`. The **Insert anneal** box and its T and Hold fields under Tab 5's Run
+Sequence are a separate path: they set the cure for an HT run only and never touch a campaign spec.
+A Live BO (Tab 10) **Run conditions** panel for setting the cure is *(coming soon)*; until then, set
+it in the spec file.
 
 ### Objective and engine
 
@@ -1667,9 +1765,11 @@ them back.
 A bad-data-U spectrum is unmeasured even when today's route extracts a *value* from it: the value
 is never admitted or told, in either flag state, and appears only in the log line
 `objective_declined_bound` (or `objective_rejected_by_gates` when the gates failed). The well
-counts as a failed trial (`trial_unmeasured` event) and gets no observation record
-([which wells get one](#which-floor-decided-the-label)). An unrecognised-shape U is handled like
-B: it counts as measured, and its value is recorded and withheld.
+counts as a failed trial: nothing is told and no objective column is written, but its observation
+is recorded, calibration included ([which wells get one](#which-floor-decided-the-label)). Its
+`trial_unmeasured` event carries the spectrum's regime, reason and kind, with the `why` text
+"observation does not count as measured". An unrecognised-shape U is handled like B: it counts as
+measured, and its value is recorded and withheld.
 
 #### What reaches the optimiser
 
@@ -1791,8 +1891,15 @@ means a report was read and carried no floor decision.
 |---|---|
 | A told value; two or more replicate values are averaged into the told mean and recorded as one value with `basis = replicate_mean` | Written |
 | Measured, nothing told: a bound, a withheld value, a classified spectrum; replicates with no value are recorded as one, `basis = replicates_not_combined` | Written |
-| A reading that counts as unmeasured (bad-data U, unclassified, no thickness), or no report at all | Empty |
+| Analysed but not counted as measured (bad-data U, unclassified, or no thickness: `basis = thickness_missing`, never classified). A failed trial: nothing told, no objective column. Several such replicates are recorded as one, `basis = replicates_not_combined` | Written, with `"calibration"` |
+| No analysis at all: no result, unreadable data, or rejected by the `[quality]` gate | Empty |
 | Every well of a volume-mode (mean \|Z\|) campaign | Empty |
+
+A measurement that returned zero data points is read as an empty spectrum, not as unreadable data,
+whether or not the PalmSens SDK is importable: analysis reports no surviving points
+(`report_mode = no_surviving_points`), and in a σ campaign the well is a failed trial that gets a
+record with its calibration (third row above). With `[quality] enabled = true` the gate rejects it
+first as an `empty trace`, and the record stays empty (fourth row).
 
 No campaign has run since this
 record was added (all 863 stored `doe_parameters` rows have an empty `observation_json`), so this

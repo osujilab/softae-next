@@ -62,6 +62,20 @@ def _told(objective):
     return objective.reported
 
 
+def _recorded_unmeasured(objective, *, thickness_missing: bool) -> None:
+    """An analysed well that is not a measurement (``unmeasured_well_record_spec.md``):
+    an observation the loop records — calibration included — and counts toward the park
+    exactly as ``None``; nothing to tell. With no thickness it is never classified."""
+    from softae.core.autonomous_wiring import THICKNESS_MISSING
+
+    assert objective is not None and objective.counts_as_measured is False, objective
+    assert objective.kind is None or not objective.admitted
+    assert objective.calibration is not None
+    assert (objective.basis == THICKNESS_MISSING) is thickness_missing
+    if thickness_missing:
+        assert (objective.kind, objective.classified) == (None, False)
+
+
 #: The sweep the rig actually runs — ``[eis_presets.Quick]`` in ``softae_config.toml``
 #: (``npts = 27``, ``f_hi = 200_000``, ``f_lo_mHz = 6_475``), which is ``DEFAULT_PRESET``
 #: and what the equilibration runs use. ``eis_synthetic``'s own default grid is the
@@ -248,15 +262,45 @@ class TestTrialKindIsSettledOnce:
 class TestSigmaExtractor:
     def test_a_spectrum_with_no_per_sample_thickness_yields_no_objective(self):
         # Conductivity divides by thickness. Absent is never guessed (P7.2's posture),
-        # so the trial is reported unmeasured rather than scored on a nominal.
+        # so the trial is reported unmeasured rather than scored on a nominal — recorded
+        # since the unmeasured-well wave, never classified (this A spectrum was).
         f, Z = reference_spectrum()
-        assert _sigma_from_eis_raw(_raw(f, Z)) is None
+        _recorded_unmeasured(_sigma_from_eis_raw(_raw(f, Z)), thickness_missing=True)
 
     def test_a_spectrum_the_gates_reject_yields_no_objective(self):
         # A pure series RC contains no parallel conduction at any frequency; fitting
-        # it would manufacture an R1 that σ = K/R happily consumes.
+        # it would manufacture an R1 that σ = K/R happily consumes. (No thickness here
+        # either, so it is the thickness-missing record.)
         f, Z = pure_series_rc()
-        assert _sigma_from_eis_raw(_raw(f, Z)) is None
+        _recorded_unmeasured(_sigma_from_eis_raw(_raw(f, Z)), thickness_missing=True)
+
+    def test_sigma_from_eis_raw_analysis_raised_with_thickness_returns_none(
+            self, monkeypatch):
+        # No report, so no calibration to record: still None, thickness or not.
+        import softae.analysis.eis.engine as engine
+
+        def _boom(*a, **k):
+            raise RuntimeError("analysis exploded")
+
+        monkeypatch.setattr(engine, "analyze_spectrum", _boom)
+        f, Z = _measurable_spectrum()
+        assert _sigma_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0) is None
+
+    def test_scalar_from_eis_raw_quality_gate_rejects_sigma_campaign_returns_none(
+            self, monkeypatch):
+        # The P4.3 gate rejects before any report is built: nothing to record.
+        import softae.analysis.quality as quality
+
+        class _Rejected:
+            ok = False
+
+            def summary(self):
+                return "rejected for the test"
+
+        monkeypatch.setattr(quality, "gate_raw_measurement", lambda raw: _Rejected())
+        f, Z = _measurable_spectrum()
+        assert _scalar_from_eis_raw(_raw(f, Z), channel=5, thickness_um=150.0,
+                                    kind="sigma") is None
 
     def test_a_malformed_result_yields_none_rather_than_raising(self):
         assert _sigma_from_eis_raw([np.array([1.0, 2.0, 3.0])]) is None
@@ -286,7 +330,8 @@ class TestThicknessIsRequiredForSigma:
         # mean |Z|: handing a maximiser an impedance for one channel would score the
         # worst conductor in the trial as its best result.
         f, Z = _measurable_spectrum()
-        assert _scalar_from_eis_raw(_raw(f, Z), channel=5, kind="sigma") is None
+        _recorded_unmeasured(_scalar_from_eis_raw(_raw(f, Z), channel=5, kind="sigma"),
+                             thickness_missing=True)
 
     def test_the_same_channel_is_perfectly_measurable_under_a_volume_campaign(self):
         # The measurement is not deficient — mean |Z| needs no thickness. This is the
@@ -303,10 +348,11 @@ class TestThicknessIsRequiredForSigma:
     def test_a_trace_too_short_to_analyse_is_declined_where_mean_abs_z_averaged_it(self):
         # The legacy objective happily returned |Z| = 5 for a single-point "spectrum".
         # σ cannot gate or fit one, so it reports unmeasured rather than handing the
-        # optimizer a number derived from nothing.
+        # optimizer a number derived from nothing. The report it builds (no surviving
+        # points, unclassified) is recorded since the unmeasured-well wave.
         arr = np.array([[1.0, 2.0, 0.5, 3.0, 4.0]])
-        assert _scalar_from_eis_raw([arr], channel=1, thickness_um=150.0,
-                                    kind="sigma") is None
+        _recorded_unmeasured(_scalar_from_eis_raw([arr], channel=1, thickness_um=150.0,
+                                                  kind="sigma"), thickness_missing=False)
 
 
 class TestOneSigmaEverywhere:
@@ -458,8 +504,8 @@ class TestAggregateObjective:
         from softae.core.autonomous_wiring import eis_impedance_objective
 
         f, Z = reference_spectrum()
-        assert eis_impedance_objective(
-            {"measure_eis_ch5": _raw(f, Z)}, {}, kind="sigma") is None
+        _recorded_unmeasured(eis_impedance_objective(
+            {"measure_eis_ch5": _raw(f, Z)}, {}, kind="sigma"), thickness_missing=True)
 
     def test_one_trial_is_averaged_in_one_metric_even_when_thickness_is_patchy(self):
         # The hazard the settle-once rule exists for: were the metric decided per

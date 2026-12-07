@@ -970,7 +970,9 @@ def _run_plan_digest(run_plan: "RunPlan | None") -> str | None:
     now always names ``anneal_task`` (T11.21), but it still surfaces none of
     ``anneal_params`` beyond ``target_temp_C``/``hold_time_s``, and the label is
     display text free to be reworded — so the digest names the three fields
-    rather than trusting it.
+    rather than trusting it. A run's cure override (``cure_temp_C``,
+    ``ramp_C_per_min``) is named the same way, but only when set, so a plan
+    setting neither hashes byte-identically to one written before they existed.
 
     ``None`` for no plan, matching the field's prior meaning exactly (a real
     "that run had no plan", not "never asked" — see ``load_resume_plan``'s own
@@ -978,14 +980,15 @@ def _run_plan_digest(run_plan: "RunPlan | None") -> str | None:
     """
     if run_plan is None:
         return None
-    payload = {
-        "describe": run_plan.describe(),
-        "phases": [
-            {"hold_s": p.hold_s, "anneal_task": p.anneal_task,
-             "anneal_params": _jsonable(dict(p.anneal_params or {}))}
-            for p in run_plan.phases
-        ],
-    }
+    phases = []
+    for p in run_plan.phases:
+        phase = {"hold_s": p.hold_s, "anneal_task": p.anneal_task,
+                 "anneal_params": _jsonable(dict(p.anneal_params or {}))}
+        for key in ("cure_temp_C", "ramp_C_per_min"):
+            if getattr(p, key) is not None:
+                phase[key] = getattr(p, key)
+        phases.append(phase)
+    payload = {"describe": run_plan.describe(), "phases": phases}
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -3172,7 +3175,8 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
     """The trial metric for one EIS step result, or None if unusable.
 
     mean |Z| (a float) under a volume campaign; under a σ campaign, whatever
-    :func:`_sigma_from_eis_raw` returns — a ``SigmaObservation`` or None.
+    :func:`_sigma_from_eis_raw` returns — a ``SigmaObservation`` (measured or not) or
+    None.
     *regime* is the campaign's one ``RegimeSettings`` (R6), passed through, and
     *cell_capacitance* is this channel's C_cell on its board (slice 2), likewise.
 
@@ -3239,6 +3243,10 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
         # a maximiser an impedance for one channel would score the worst conductor in
         # the trial as its best result.
         return sigma
+    if sigma is not None and not sigma.counts_as_measured:
+        # Volume mode is untouched by the unmeasured-well record: the shadow logs what it
+        # did before that wave, when a not-measured observation arrived here as None.
+        sigma = None
     if sigma is not None or legacy is not None:
         logger.info("eis_objective_shadow", mean_abs_z=legacy,
                     sigma=_told_sigma(sigma),
@@ -3281,10 +3289,15 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
       resets the park streak (R1), trains as feasible (O4/R2), and is never told to
       the optimizer as a number (O5 deferred). The *old-route* bound is still never
       admitted: on blocking-electrode films it sits 0.5–3.5 decades below the truth.
-    * **``None``** — not measured: no report, no thickness (a σ campaign's
-      geometry is missing, which is a wiring fault and must still park), or a
-      spectrum that is neither admitted nor classified (bad-data U — a value from
-      one is never told — or not classified at all).
+    * **a ``SigmaObservation`` that does not count as measured** — a spectrum that
+      was analysed and is neither admitted nor classified (bad-data U — a value from
+      one is never told — or not classified at all), or one analysed with **no
+      thickness** (a σ campaign's geometry is missing, a wiring fault): the latter is
+      :func:`_thickness_missing`, never classified whatever the spectrum. The loop
+      records it — calibration included — and counts it toward the park exactly as
+      ``None`` (``unmeasured_well_record_spec.md``).
+    * **``None``** — no report: nothing to record (raw absent or unreadable, or the
+      analysis raised).
 
     *regime* is the campaign's one ``RegimeSettings`` (R6); ``None`` lets the
     engine read ``[eis] regime_aware`` itself, which is the direct-caller path.
@@ -3312,9 +3325,24 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
                         msg="σ is not a value; recorded as a measurement, never told")
     except Exception:
         logger.warning("sigma_objective_unavailable", exc_info=True)
-    if thickness_um is None or not obs.counts_as_measured:
-        return None
-    return obs
+    return _thickness_missing(obs) if thickness_um is None else obs
+
+
+#: :attr:`~softae.analysis.eis.observation.SigmaObservation.basis` of a σ-campaign
+#: spectrum analysed with no thickness: a wiring fault, recorded and never measured.
+THICKNESS_MISSING = "thickness_missing"
+
+
+def _thickness_missing(obs: Any) -> Any:
+    """*obs* as a σ campaign may record it with no thickness: never classified, never
+    admitted, no number — so it parks as ``None`` did — keeping the labels, the
+    calibration and the provenance the report was read with."""
+    from softae.analysis.eis.observation import unmeasured
+
+    return replace(unmeasured(obs.regime, obs.regime_reason,
+                              regime_aware=obs.regime_aware),
+                   classified=False, basis=THICKNESS_MISSING,
+                   provenance=obs.provenance, calibration=obs.calibration)
 
 
 def _spectrum_report_from_raw(raw: Any, *, channel: int = 0,
@@ -3506,7 +3534,11 @@ def eis_impedance_objective(
     as it is, and several are not combined — the trial gets a classified, kind-less
     observation carrying the members' calibration, so it resets the park streak and
     labels feasible without claiming a number for the trial row (``channel=0``).
-    Each spectrum's own bound is still on its ``fit_results`` row.
+    Each spectrum's own bound is still on its ``fit_results`` row. With neither, an
+    analysed member that does not count as measured (bad data, no thickness) is what
+    the trial returns, for the loop to record and count as a failure — never merged into
+    the measured members above (:func:`_failed_trial`); ``None`` only when no member had
+    a report at all.
     """
     measured: list[tuple[str, int, Any]] = []  # (step name, channel, raw result)
     if step_tags is not None:
@@ -3539,11 +3571,15 @@ def eis_impedance_objective(
     scalars: list[float] = []
     told_values: list[Any] = []               # each told member as returned, in order
     untold: list[Any] = []                    # measured channels with no value
+    failed: list[Any] = []                    # analysed channels not counted as measured
     for name, channel, raw in measured:
         value = _scalar_from_eis_raw(
             raw, channel=channel, thickness_um=thickness[name], kind=settled,
             regime=regime, cell_capacitance=_c_cell(cell_capacitance_for, channel))
         if value is None:
+            continue
+        if hasattr(value, "counts_as_measured") and not value.counts_as_measured:
+            failed.append(value)
             continue
         told = _told_sigma(value)
         if told is None:
@@ -3573,7 +3609,7 @@ def eis_impedance_objective(
 
         return replicate_mean(told_values, mean)  # the loop records it, tells `mean`
     if not untold:
-        return None
+        return _failed_trial(failed)
     if len(untold) == 1:
         return untold[0]
     from softae.analysis.eis.observation import merge_calibrations, unmeasured
@@ -3589,6 +3625,23 @@ def eis_impedance_objective(
     return replace(merged, basis="replicates_not_combined",
                    classified=merged.classified or anchor.classified,
                    calibration=merge_calibrations(untold))
+
+
+def _failed_trial(failed: list[Any]) -> Any:
+    """A trial with no told value and no measured member: what its analysed members say.
+
+    ``None`` when no member was analysed (nothing to record); one failed member as it is;
+    several as one kind-less observation carrying their calibration, built with no label
+    so it can never be classified — the trial counts toward the park as ``None`` did
+    (``unmeasured_well_record_spec.md`` §2).
+    """
+    if len(failed) <= 1:
+        return failed[0] if failed else None
+    from softae.analysis.eis.observation import merge_calibrations, unmeasured
+
+    return replace(unmeasured(regime_aware=failed[0].regime_aware),
+                   basis="replicates_not_combined",
+                   calibration=merge_calibrations(failed))
 
 
 def eis_impedance_objective_for_channel(
@@ -3618,8 +3671,9 @@ def eis_impedance_objective_for_channel(
     batched round are compared against each other by the optimizer, so they must all
     be scored in the same metric.
 
-    Under a σ campaign a measured well with no told value comes back as its
-    ``SigmaObservation`` (see :func:`_sigma_from_eis_raw`), never coerced.
+    Under a σ campaign a well with no told value — measured, or analysed and not
+    counted as measured — comes back as its ``SigmaObservation`` (see
+    :func:`_sigma_from_eis_raw`), never coerced.
     """
     if step_tags is None:
         raw = step_results.get(measure_step_name(channel))
