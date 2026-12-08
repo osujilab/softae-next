@@ -18,6 +18,7 @@ The DataStore manages:
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from collections import Counter
@@ -1310,6 +1311,8 @@ class DataStore:
         self._migrate_bound_provenance_columns()
         # Which calibration state the stored calibration hash and reason belong to.
         self._migrate_calibration_state_column()
+        # The ± the operator stated on a reference part's entered value, NULL if not.
+        self._migrate_nominal_uncertainty()
         # LAST, always: the ledger records the epochs every migration above has
         # just finished establishing, so it must not claim them before they hold.
         self._migrate_schema_version()
@@ -1551,6 +1554,7 @@ class DataStore:
         well_verdict: str | None = None,
         rate_per_hour: float | None = None,
         upper_bound_per_hour: float | None = None,
+        nominal_uncertainty_pct: float | None = None,
     ) -> int:
         """Persist one EIS measurement row.
 
@@ -1604,6 +1608,13 @@ class DataStore:
         is NULL out, including for the two floats, where ``0.0`` would be a
         perfectly settled sample.
 
+        *nominal_uncertainty_pct* is the ± half-width, in percent, of *nominal_value*
+        (part tolerance or meter accuracy). ``None`` is stored as NULL and means *not
+        stated*; zero is refused rather than stored, so unknown can never read as exact.
+
+        :raises ValueError: if *nominal_uncertainty_pct* is given without a
+            *nominal_value*, or is not finite, or is not in ``0 < u < 100``. **No row
+            is written.**
         :raises ValueError: if *role* is one of
             :data:`~softae.analysis.eis.calibration.TWO_TERMINAL_ROLES` and
             *electrode_mode* is not ``'two'``. Such a row is uncalibratable in
@@ -1650,6 +1661,20 @@ class DataStore:
                     f"electrode_mode={mode!r}: {why}"
                 )
 
+        # Checked here for the R24 guard's reason: both write paths (the router and
+        # `import`) converge on this INSERT, so one refusal covers them both.
+        if nominal_uncertainty_pct is not None:
+            u = float(nominal_uncertainty_pct)
+            if nominal_value is None:
+                raise ValueError(
+                    f"nominal_uncertainty_pct={u!r} given without a nominal_value; "
+                    "it is the uncertainty of that value")
+            if not (math.isfinite(u) and 0.0 < u < 100.0):
+                raise ValueError(
+                    f"nominal_uncertainty_pct={u!r} must be finite and in 0 < u < 100; "
+                    "pass None when not known")
+            nominal_uncertainty_pct = u
+
         # Make file path relative to project_dir for portability.
         rel_path: str | None = None
         if eis_result.raw_file_path:
@@ -1670,9 +1695,9 @@ class DataStore:
                 thermal_history, sweep_order, re_connection, re_contact_verified,
                 modality, payload_path, payload_format, sample_uuid,
                 certification, well_verdict, rate_per_hour,
-                upper_bound_per_hour)
+                upper_bound_per_hour, nominal_uncertainty_pct)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 run_id,
                 eis_result.channel,
@@ -1712,6 +1737,7 @@ class DataStore:
                 float(rate_per_hour) if rate_per_hour is not None else None,
                 float(upper_bound_per_hour)
                 if upper_bound_per_hour is not None else None,
+                nominal_uncertainty_pct,
             ),
         )
         self._conn.commit()
@@ -4480,6 +4506,22 @@ class DataStore:
         if CALIBRATION_STATE_COLUMN not in cols:
             self._conn.execute(
                 f"ALTER TABLE fit_results ADD COLUMN {CALIBRATION_STATE_COLUMN} TEXT")
+        self._conn.commit()
+
+    def _migrate_nominal_uncertainty(self) -> None:
+        """``measurements.nominal_uncertainty_pct`` — the ± on ``nominal_value``, NULL if unstated.
+
+        Nullable, no default, no backfill and no new :data:`SCHEMA_EPOCHS` row, for
+        :meth:`_migrate_measurement_invalid_reason`'s reason: a shape change, and no
+        stored number changes meaning. A sibling rather than a branch of
+        :meth:`_migrate_measurement_role`, whose ``changed`` flag builds
+        ``idx_measurements_role``. Written only by :meth:`record_measurement`.
+        """
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(measurements)").fetchall()}
+        if "nominal_uncertainty_pct" not in cols:
+            self._conn.execute(
+                "ALTER TABLE measurements ADD COLUMN nominal_uncertainty_pct REAL")
         self._conn.commit()
 
     def _migrate_schema_version(self) -> None:

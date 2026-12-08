@@ -145,6 +145,7 @@ def build_commissioning_workflow(
     electrode_mode: str = "unknown",
     re_connection: str = "unverified",
     name: str | None = None,
+    nominal_uncertainty_pct: float | None = None,
 ) -> Workflow:
     """One sweep per channel for a single commissioning artifact.
 
@@ -156,6 +157,9 @@ def build_commissioning_workflow(
 
     *re_connection* is what closed the RE loop (R19). The router reads it from the step
     tags; without one it records a commissioning row as ``unverified``.
+
+    *nominal_uncertainty_pct* is the ± on *nominal*, in percent. Tagged only when
+    given, so an unstated one reaches the row as NULL (unknown), never as zero.
     """
     if role not in COMMISSIONING_ROLES:
         raise ValueError(
@@ -193,6 +197,8 @@ def build_commissioning_workflow(
                     "re_connection": str(re_connection or "unverified"),
                     **({"nominal": repr(float(nominal))}
                        if nominal is not None else {}),
+                    **({"nominal_uncertainty_pct": repr(float(nominal_uncertainty_pct))}
+                       if nominal_uncertainty_pct is not None else {}),
                 },
             )
         )
@@ -208,6 +214,7 @@ def build_commissioning_workflow(
             "fixture_id": fixture_id,
             "channels": chans,
             "nominal": nominal,
+            "nominal_uncertainty_pct": nominal_uncertainty_pct,
             "electrode_mode": electrode_mode,
             "re_connection": str(re_connection or "unverified"),
             "setup_required": ARTIFACT_SETUP.get(role, ""),
@@ -306,6 +313,31 @@ def _warn_shorts_out_of_band(
         return
     for ch, mid, _R, why in offending:
         notify(f"short blank ch{ch} #{mid if mid is not None else '?'}: {why}")
+
+
+def resolve_nominal(
+    role: str,
+    acq: AcquiredSpectrum,
+    nominals: dict[str, float] | None,
+    overrides: dict[str, float] | None,
+) -> tuple[float | None, str]:
+    """This acquisition's marked value and where it came from.
+
+    Override, then its own recorded value, then the role's fallback — the order
+    :func:`derive_calibration` documents. Module level so a caller printing a figure
+    beside derive's output resolves the nominal with the one order derive used.
+    The label is ``"override"``, ``"recorded"``, ``"role_fallback"`` or ``"none"``.
+    """
+    overrides = overrides or {}
+    nominals = nominals or {}
+    if role in overrides:
+        return float(overrides[role]), "override"
+    if acq.nominal is not None and float(acq.nominal) == float(acq.nominal):
+        return float(acq.nominal), "recorded"
+    value = nominals.get(role)
+    if value is not None:
+        return float(value), "role_fallback"
+    return None, "none"
 
 
 def derive_calibration(
@@ -414,15 +446,6 @@ def derive_calibration(
         mid = getattr(acq, "measurement_id", None)
         return int(mid) if mid is not None else -1
 
-    def _nominal_for(role: str, acq: AcquiredSpectrum) -> float | None:
-        """This acquisition's marked value: override, then its own, then the role's."""
-        if role in overrides:
-            return float(overrides[role])
-        if acq.nominal is not None and float(acq.nominal) == float(acq.nominal):
-            return float(acq.nominal)
-        value = nominals.get(role)
-        return float(value) if value is not None else None
-
     R_short: dict[int, float] = {}
     L_lead: dict[int, float] = {}
     open_usable: dict[int, bool] = {}
@@ -493,7 +516,7 @@ def derive_calibration(
 
     load_error = float("nan")
     for acq in artifacts.get("blank_load", []):
-        nom = _nominal_for("blank_load", acq)
+        nom = resolve_nominal("blank_load", acq, nominals, overrides)[0]
         if nom:
             _R, err, _noise = derive_reference_r(
                 acq.freq_hz, acq.Z, nominal_ohm=float(nom))
@@ -515,7 +538,7 @@ def derive_calibration(
     phase_rows: list[tuple[float, float, str, int]] = []
     load_kind = "resistive"
     for acq in artifacts.get("reference_r", []):
-        nom = _nominal_for("reference_r", acq)
+        nom = resolve_nominal("reference_r", acq, nominals, overrides)[0]
         ref = derive_reference_r(
             acq.freq_hz, acq.Z, nominal_ohm=float(nom or 0.0) or 1.0)
         # Gated, and anchored where the gate left it. Both halves used to be wrong in
@@ -551,7 +574,7 @@ def derive_calibration(
     phase_refs_contributed = 0
     for acq in artifacts.get("reference_cap", []):
         ch = int(acq.channel)
-        nom = _nominal_for("reference_cap", acq)
+        nom = resolve_nominal("reference_cap", acq, nominals, overrides)[0]
         # The fixture's stray shunt sits in PARALLEL with the part, so the marked-value
         # check is only a statement about the part once it is subtracted. The open
         # blanks were processed above in this same pass, so this channel's stray is

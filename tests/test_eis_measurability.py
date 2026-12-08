@@ -62,7 +62,7 @@ def ch17():
 
 @pytest.fixture(scope="module")
 def mux16_table() -> PhaseAccuracyTable:
-    """The committed 16-point capacitive phase table — real bench data, in-repo."""
+    """The committed phase table, every row of both classes — real bench data, in-repo."""
     pa = tomllib.loads(MUX16.read_text(encoding="utf-8"))["phase_acc"]
     return PhaseAccuracyTable(
         z_ohm=tuple(pa["z_ohm"]), eps_deg=tuple(pa["eps_deg"]),
@@ -460,15 +460,41 @@ class TestRealOpenBlanks:
 
     def test_s2_on_the_other_real_blank_is_clamped_to_the_tables_last_point(
             self, ch17, mux16_table):
-        # ch17's minimum-tan δ point sits at 2.5×10⁸ Ω, above the table's largest entry
-        # of 1.4456×10⁸ Ω but inside valid_decades of it — so epsilon_deg returns a
-        # finite number that is the *endpoint*, not an interpolation. This is the case a
-        # NaN check alone cannot see, on real data rather than a constructed table.
+        # ch17's minimum-tan δ point sits at 2.5×10⁸ Ω. Until 2026-12-08 that was above
+        # the committed table's largest entry (1.4456×10⁸, then 1.87×10⁸ Ω) but inside
+        # valid_decades of it — so epsilon_deg returns a finite number that is the
+        # *endpoint*, not an interpolation. This is the case a NaN check alone cannot see.
+        # The 2026-12-08 re-derive added a 3.17×10⁸ Ω row, so ch17 now interpolates in
+        # the committed table (next test); the clamp is kept on real data by cutting the
+        # committed table's rows at and above ch17's point — real rows, real spectrum.
+        z_at_min = M.tand_margin(ch17[0], ch17[1], mux16_table).z_at_min
+        keep = [i for i, z in enumerate(mux16_table.z_ohm) if z < z_at_min]
+        table = PhaseAccuracyTable(
+            z_ohm=tuple(mux16_table.z_ohm[i] for i in keep),
+            eps_deg=tuple(mux16_table.eps_deg[i] for i in keep),
+            load=mux16_table.load, valid_decades=mux16_table.valid_decades)
+
+        margin = M.tand_margin(ch17[0], ch17[1], table)
+        assert margin.characterised
+        assert M.eps_is_clamped(table, margin.z_at_min)
+        assert margin.z_at_min > max(table.z_ohm)
+        assert margin.eps_deg == pytest.approx(table.eps_deg[-1])
+
+    def test_s2_on_the_other_real_blank_interpolates_inside_the_committed_table(
+            self, ch17, mux16_table):
+        # Since 2026-12-08 the committed table reaches 3.17×10⁸ Ω, past ch17's 2.5×10⁸ Ω
+        # point, so its ε is interpolated between the bracketing rows, not clamped.
+        # Recomputed from the table, as for ch25 above.
         margin = M.tand_margin(ch17[0], ch17[1], mux16_table)
         assert margin.characterised
-        assert M.eps_is_clamped(mux16_table, margin.z_at_min)
-        assert margin.z_at_min > max(mux16_table.z_ohm)
-        assert margin.eps_deg == pytest.approx(mux16_table.eps_deg[-1])
+        assert not M.eps_is_clamped(mux16_table, margin.z_at_min)
+        assert margin.z_at_min == pytest.approx(2.514e8, rel=0.01)
+
+        (lo_z, lo_eps), (hi_z, hi_eps), eps_expected = _bracketed_eps(
+            mux16_table.z_ohm, mux16_table.eps_deg, margin.z_at_min)
+        assert lo_z < margin.z_at_min < hi_z
+        assert margin.eps_deg == pytest.approx(eps_expected, rel=1e-9)
+        assert min(lo_eps, hi_eps) < margin.eps_deg < max(lo_eps, hi_eps)
 
     def test_s2_selects_its_minimum_over_the_unmasked_band(self, ch25, mux16_table):
         # tand_margin applies no quadrant mask of its own: the point it picks is the

@@ -53,8 +53,11 @@ CELL = CellConstant(L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015,
 K = CELL.K_per_cm
 
 #: The film impedances of the worked example (spec §3): the 100 kΩ bracket, the
-#: 216 kΩ / 10 MΩ bracket, and the 10 MΩ row alone inside its one-decade extension.
-PROBE_Z_OHM = (1.0e5, 1.0e6, 1.0e7, 4.0e7)
+#: 216 kΩ / 10 MΩ bracket, then — since the 2026-12-08 re-derive added 22/47/94/300 MΩ
+#: rows — the 10 / 22 MΩ and 22 / 47 MΩ brackets (1e7 and 4e7 were the 10 MΩ row alone
+#: inside its one-decade extension until then). 1e9 keeps that extension regime covered:
+#: the top (300 MΩ) row alone, inside its decade.
+PROBE_Z_OHM = (1.0e5, 1.0e6, 1.0e7, 4.0e7, 1.0e9)
 #: Every headroom a bound can carry, ``(0, tand_headroom_mult = 3)``.
 BOUND_HEADROOMS = tuple(np.linspace(0.05, 2.95, 30))
 
@@ -68,6 +71,35 @@ def _committed() -> CalibrationSet:
 def _resistor_rows(cal: CalibrationSet) -> list[tuple[float, float, str, int]]:
     return [r for r in cal.phase_acc.rows()
             if r[2] == "resistive" and math.isfinite(r[1]) and r[0] > 0]
+
+
+#: The film of the ruling-O3 engine tests: past the resistor ladder, inside the window.
+PAST_LADDER_FILM_OHM = 1.3e8
+
+
+def _ladder_top(env) -> float:
+    return max(r.z_ohm for r in env.phase_rows if r.load_kind == "resistive")
+
+
+def _ladder_short_of(env, z_ohm: float = PAST_LADDER_FILM_OHM):
+    """*env* with every resistor row whose one-decade band reaches *z_ohm* removed.
+
+    **Why a cut ladder, not the committed one** (2026-12-08): that re-derive took the
+    resistor ladder to 3.17e8 Ω, which is also ``z_max`` — the span of every phase row —
+    and the magnitude window drops every point above ``z_max`` even with gates observing
+    only. So no survivor median on the committed asset lies past the ladder, and the
+    engine's past-ladder exit is unreachable on it (pinned by
+    :func:`test_engine_committed_asset_ladder_reaches_window_top_states_a_ceiling`). Cut
+    below *z_ohm*, the committed envelope is the shape the asset itself had until then —
+    ladder topped by the 10 MΩ row, capacitor rows, window and headline untouched — so
+    the exit stays exercised through the real ``analyze_spectrum``.
+    """
+    decades = env.phase_noise_valid_decades
+    rows = tuple(r for r in env.phase_rows
+                 if r.load_kind != "resistive" or r.z_ohm * 10.0 ** decades < z_ohm)
+    cut = replace(env, phase_rows=rows)
+    assert cut.floor_at(z_ohm).in_band is False, "premise: z_ohm is past the cut ladder"
+    return cut
 
 
 def _spectrum_at(z_med_ohm: float, tand: float, n: int = 41) -> tuple:
@@ -218,18 +250,20 @@ def test_sigma_loss_ceiling_past_ladder_unavailable_names_impedance():
 def test_engine_past_ladder_film_reports_no_loss_ceiling():
     """The same, through the engine, inside the committed magnitude window.
 
-    Reachable in production: every survivor sits under ``z_max`` (1.87e8 Ω on this
-    asset), and the resistor band ends a decade above the top resistor row. A sweep
-    whose points all lie between those two has a median ``|Z|`` with no floor.
+    Reachable whenever the ladder stops more than a decade short of the window: every
+    survivor sits under ``z_max`` (3.17e8 Ω on this asset), and the resistor band ends a
+    decade above the top resistor row. A sweep whose points all lie between those two
+    has a median ``|Z|`` with no floor. Since 2026-12-08 the committed ladder reaches
+    ``z_max`` itself, so the window is the committed one and the ladder is cut short
+    (:func:`_ladder_short_of`) — the shape the asset had until then.
 
     This sweep's arc does not close (measured 2026-12-03: refusal (a) fires), so the
     row is the arc-open path with an ``unavailable`` loss ceiling beside a computed
     ``K·max(Re Y)`` — the production shape of "an unavailable loss ceiling must not
     displace a stated one".
     """
-    cal = _committed()
-    env = cal.envelope()
-    edge = max(r[0] for r in _resistor_rows(cal)) * 10.0 ** env.phase_noise_valid_decades
+    env = _ladder_short_of(_committed().envelope())
+    edge = _ladder_top(env) * 10.0 ** env.phase_noise_valid_decades
     assert edge < env.z_max_ohm, "premise: a window above the floor's band exists"
     z_lo, z_hi = edge * 1.05, env.z_max_ohm * 0.95
     freq = np.geomspace(100.0, 100.0 * z_hi / z_lo, 21)
@@ -263,17 +297,17 @@ def _closed_arc_past_ladder(R_ohm: float) -> tuple:
 def test_engine_past_ladder_closed_arc_report_carries_reason_and_text_says_it():
     """Ruling O3 at the operator's eye level, through the real ``analyze_spectrum``.
 
-    A 1.3e8 Ω film on the committed asset: the reason names the impedance and the
-    ladder's top, rides on the report, renders in words — never ``≲ nan`` — and reaches
+    A 1.3e8 Ω film past the ladder (cut short of it since 2026-12-08, see
+    :func:`_ladder_short_of`): the reason names the impedance and the ladder's top,
+    rides on the report, renders in words — never ``≲ nan`` — and reaches
     ``quality.issues`` as ``ceiling_unstated``.
     """
     from softae.analysis.eis.engine import CEILING_UNSTATED
 
-    cal = _committed()
-    env = cal.envelope()
-    top = max(r[0] for r in _resistor_rows(cal))
+    env = _ladder_short_of(_committed().envelope())
+    top = _ladder_top(env)
     edge = top * 10.0 ** env.phase_noise_valid_decades
-    freq, Z = _closed_arc_past_ladder(1.3e8)
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
 
     report = analyze_spectrum(
         as_eis_result(freq, Z), cell=CELL, envelope=env,
@@ -331,9 +365,10 @@ def test_analyze_spectrum_sweep_bound_headroom_is_deciding_decision(monkeypatch)
 
 def test_analyze_spectrum_past_ladder_bound_headroom_names_lookup_without_floor():
     """Ruling O3's bound: the decision says where the floor was looked up and that none
-    applied; the reason stays on the sigma report beside the basis it explains."""
-    freq, Z = _closed_arc_past_ladder(1.3e8)
-    report = _engine(freq, Z, _committed().envelope())
+    applied; the reason stays on the sigma report beside the basis it explains. On the
+    ladder cut short of the film (:func:`_ladder_short_of`), since 2026-12-08."""
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
+    report = _engine(freq, Z, _ladder_short_of(_committed().envelope()))
     s, h = report.sigma, report.headroom
 
     assert report.headroom_source == "sweep"
@@ -346,18 +381,41 @@ def test_analyze_spectrum_past_ladder_bound_headroom_names_lookup_without_floor(
 def test_engine_inside_ladder_closed_arc_states_a_ceiling_no_reason():
     """POSITIVE CONTROL for the test above: the same arc a decade lower sits inside the
     ladder, so a loss ceiling IS stated — the past-ladder outcome is the impedance's
-    doing, not the shape's."""
+    doing, not the shape's. On the cut ladder the tests above use, and on the committed
+    one, so the control holds for the envelope it controls."""
     freq, Z = _closed_arc_past_ladder(1.3e7)
+    committed = _committed().envelope()
 
-    report = analyze_spectrum(
-        as_eis_result(freq, Z), cell=CELL, envelope=_committed().envelope(),
-        settings=EISSettings(engine="gated", gates=GateSettings(enabled=False)),
-        correction=FixtureCorrection(), regime=RegimeSettings(enabled=False))
-    s = report.sigma
+    for env in (_ladder_short_of(committed), committed):
+        s = _engine(freq, Z, env).sigma
 
-    assert s.mode != "bound_unqualified" or s.upper_bound_basis != "unavailable"
-    assert s.upper_bound_reason == ""
-    assert "no ceiling stated" not in s.as_text()
+        assert s.mode != "bound_unqualified" or s.upper_bound_basis != "unavailable"
+        assert s.upper_bound_reason == ""
+        assert "no ceiling stated" not in s.as_text()
+
+
+def test_engine_committed_asset_ladder_reaches_window_top_states_a_ceiling():
+    """What the committed asset itself now says, 2026-12-08: no past-ladder window.
+
+    That re-derive's top resistor row (3.17e8 Ω) IS ``z_max``, so the band a decade above
+    it lies wholly above the magnitude window, and the 1.3e8 Ω film the tests above put
+    past a cut ladder is bracketed here and gets a stated loss ceiling. If a re-derive
+    re-opens a gap, this goes red — and the cut-ladder tests can return to the asset.
+    """
+    cal = _committed()
+    env = cal.envelope()
+    top = max(r[0] for r in _resistor_rows(cal))
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
+
+    report = _engine(freq, Z, env)
+    s, h = report.sigma, report.headroom
+    z_med = float(np.median(np.abs(Z[np.asarray(report.mask, dtype=bool)])))
+
+    assert top == env.z_max_ohm
+    assert top * 10.0 ** env.phase_noise_valid_decades > env.z_max_ohm
+    assert env.floor_at(z_med).in_band is True
+    assert s.is_bound and s.upper_bound_basis == "loss_at_numerator"
+    assert s.upper_bound_reason == "" and h.floor_row_ids == env.floor_at(z_med).rows_used
 
 
 def _bound_log_reasons(monkeypatch, envelope, freq, Z) -> list[str]:

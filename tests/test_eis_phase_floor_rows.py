@@ -24,7 +24,8 @@ bit-identical to the single anchor's.
 2026-09-20 re-derive (T11.41 §4), kept as a **frozen fixture**: the rules above are pinned
 against it, not against whatever the asset says today. The asset itself was re-derived
 again on 2026-12-01 (25 rows: three more 100 kΩ resistor rows, the 10 MΩ row re-measured
-at 3.800°, headline now the 4.536° capacitive row); only
+at 3.800°, headline now the 4.536° capacitive row), and on 2026-12-08 (29 rows: four
+resistor rows of 22/47/94/300 MΩ parts, the ladder now topped at 3.17×10⁸ Ω, 19.604°); only
 ``TestTheCommittedAssetOnceItIsReDerived`` reads the live file.
 """
 
@@ -101,6 +102,10 @@ ASSET_FILM_BRACKET_EPS_DEG = (
 )
 #: The 10 MΩ resistor row 3897 in the 2026-12-01 asset (was 6.120° at 1.0118e7 Ω).
 ASSET_10M_EPS_DEG = 3.7997622552210637
+#: Resistor rows the 2026-12-08 re-derive added above it: 4670 (22 MΩ part, 2.196e7 Ω)
+#: now brackets 10^7 Ω with 3897, and 4684 (3.170e8 Ω) is the ladder's top.
+ASSET_22M_EPS_DEG = 2.982551469522991
+ASSET_TOP_Z_OHM, ASSET_TOP_EPS_DEG = 316990645.7663885, 19.603704007113674
 
 CELL = CellConstant(L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015,
                     thickness_method="predicted")
@@ -435,6 +440,13 @@ COMMITTED_SOURCE_FACTS: dict[int, tuple[str, float]] = {
     4599: ("reference_r", 1.0e5),       # ch27
     3896: ("reference_r", 2.2e5),
     3897: ("reference_r", 1.0e7),
+    # Added for the 2026-12-08 re-derive, NOT read from the store: transcribed from the
+    # afl-session claim note `a-rederive-1208-pins` ("22, 47, 94, 300 MOhm; measurements
+    # 4670, 4673, 4685, 4684"). Role and nominal await a read-only store check.
+    4670: ("reference_r", 2.2e7),
+    4673: ("reference_r", 4.7e7),
+    4685: ("reference_r", 9.4e7),
+    4684: ("reference_r", 3.0e8),
     3491: ("reference_cap", 1.0e-10),   # ch25
     3492: ("reference_cap", 1.0e-10),   # ch25, a re-sweep of 3491's part
     3493: ("reference_cap", 1.0e-9),    # ch25; ruled invalid 2026-12-02 (two-level spectrum)
@@ -470,16 +482,32 @@ class TestTheCommittedAssetOnceItIsReDerived:
             max(max(group) for group in ASSET_FILM_BRACKET_EPS_DEG)))
         assert env.tand_floor_at(FILM_Z_OHM) == pytest.approx(film_tand, rel=1e-12)
         # The same impedance under the single-anchor rule is out of band: the anchor is
-        # the headline row's |Z| (the 10 MOhm resistor at 9.754e6 Ohm since ruling O5,
-        # one valid decade), 2.36 decades away. Computed from the anchor, not pinned.
+        # the headline row's |Z| (the largest-epsilon resistor since ruling O5: 4684 at
+        # 3.17e8 Ohm since 2026-12-08, before that the 10 MOhm row at 9.754e6 Ohm; one
+        # valid decade), 3.87 decades away. Computed from the anchor, not pinned.
         assert abs(math.log10(FILM_Z_OHM / env.phase_noise_at_ohm)) > (
             env.phase_noise_valid_decades)
         assert env.phase_noise_valid_at(FILM_Z_OHM) is False
-        # ... and at 10^7 Ohm the floor is the 10 MOhm resistor row's own epsilon, alone:
-        # the top resistive row, extended one decade, never a capacitor row.
+        # ... at 10^7 Ohm the floor is the larger of the bracketing resistor pair, 10 MOhm
+        # 3897 and (since 2026-12-08) 22 MOhm 4670: 3897's 3.800 deg.
+        assert ASSET_10M_EPS_DEG > ASSET_22M_EPS_DEG
         assert env.tand_floor_at(1.0e7) == pytest.approx(
             math.tan(math.radians(ASSET_10M_EPS_DEG)), rel=1e-12)
-        assert env.floor_at(1.0e7).rows_used == (3897,)
+        assert env.floor_at(1.0e7).rows_used == (3897, 4670)
+        # Never a capacitor row: at 3.5e7 Ohm a bracket over both classes would take
+        # 3492's 4.536 deg (3.015e7 Ohm); the resistor pair 4670 / 4673 (47 MOhm) gives
+        # 4670's 2.983 deg. (Until 2026-12-08 the 10^7 probe above showed this.)
+        cap_eps = max(e for z, e, kind, _m in self._committed().phase_acc.rows()
+                      if kind == "capacitive" and 3.0e7 < z < 3.5e7)
+        assert cap_eps > ASSET_22M_EPS_DEG
+        mid = env.floor_at(3.5e7)
+        assert (mid.rows_used, mid.eps_deg) == ((4670, 4673), ASSET_22M_EPS_DEG)
+        # ... and past the ladder the top resistive row stands alone, extended exactly
+        # one decade (1.0e7 was that case until 2026-12-08; the top is now 4684).
+        top = env.floor_at(1.0e9)
+        assert (top.in_band, top.rows_used) == (True, (4684,))
+        assert top.eps_deg == ASSET_TOP_EPS_DEG and top.z_anchor_ohm == ASSET_TOP_Z_OHM
+        assert env.floor_at(ASSET_TOP_Z_OHM * 10.0 ** 1.01).in_band is False
 
     def test_the_committed_rows_carry_the_provenance_the_derive_knew(self):
         """Every row names a real acquisition of the role its own load class comes from.

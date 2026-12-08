@@ -14,6 +14,7 @@ import pytest
 from softae.tools import (
     commission,
     commission_common,
+    commission_marking,
     commission_records,
     commission_rows,
     commission_run,
@@ -30,7 +31,7 @@ def test_layout_one_logger_shared_by_hub_and_siblings():
     # `commission.logger.warning` is patched in test_tool_commission and must reach the
     # rows module's callers; a sibling making its own logger would silently miss it.
     shared = commission_common.logger
-    for module in (commission, commission_rows, commission_records):
+    for module in (commission, commission_rows, commission_records, commission_marking):
         assert module.logger is shared, module.__name__
     # `run` logs nothing itself today; if it ever does, it must be this logger too.
     assert getattr(commission_run, "logger", shared) is shared

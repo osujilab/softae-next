@@ -18,7 +18,8 @@ What is pinned, and why it can be pinned exactly:
   therefore npts / f_min / f_max / the saved file's numeric table — is
   deterministic per channel.
 * Every step-tag key the routing reads (role, fixture_id, electrode_mode,
-  nominal, thermal_history, re_connection, re_contact_verified) is exercised,
+  nominal, nominal_uncertainty_pct, thermal_history, re_connection,
+  re_contact_verified) is exercised,
   on one commissioning-tagged step, alongside one untagged sample step that
   pins the E6 defaulting semantics.
 * Timestamps and mock temp/RH process values are genuinely nondeterministic,
@@ -137,6 +138,7 @@ async def test_golden_eis_routing_rows_and_files(connected_manager, data_store):
             # blank is refused.
             "electrode_mode": "two",
             "nominal": "100.0",
+            "nominal_uncertainty_pct": "2.5",
             "thermal_history": "as_received",
             "re_connection": "tied_to_ce",
             "re_contact_verified": True,
@@ -169,6 +171,8 @@ async def test_golden_eis_routing_rows_and_files(connected_manager, data_store):
             "role": "sample",
             "fixture_id": None,
             "nominal_value": None,
+            # NULL, not 0.0: no ± was stated, and zero would claim an exact value.
+            "nominal_uncertainty_pct": None,
             "electrode_mode": "unknown",
             "thermal_history": "",
             "sweep_order": 1,
@@ -215,6 +219,7 @@ async def test_golden_eis_routing_rows_and_files(connected_manager, data_store):
             "role": "blank_open",
             "fixture_id": "mux16",
             "nominal_value": 100.0,
+            "nominal_uncertainty_pct": 2.5,
             "electrode_mode": "two",
             "thermal_history": "as_received",
             "sweep_order": 2,

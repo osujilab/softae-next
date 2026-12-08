@@ -36,6 +36,8 @@ from softae.tools.commission_common import (
     _project_given_but_empty,
     _r19_warning,
     _read_spectrum,
+    _reference_value_text,
+    _refuse_nominal_uncertainty,
 )
 from softae.workflows.commissioning import ARTIFACT_SETUP, build_commissioning_workflow
 
@@ -153,6 +155,8 @@ def _parse_run_inputs(args) -> tuple[list[int], str, Any] | None:
               file=sys.stderr)
         print("  that catches an unusable reference part — it needs both numbers.",
               file=sys.stderr)
+        return None
+    if _refuse_nominal_uncertainty(args):
         return None
 
     resolved = _resolve_preset(args.preset)
@@ -338,6 +342,8 @@ def _prepare_run(args) -> tuple[list[int], str, Any, str] | int:
         args.re_connection, args.electrode_mode, prompted=prompted_for_jumper)
     print(f"  electrode mode: {args.electrode_mode}-electrode")
     print(f"  RE connection:  {re_connection} ({re_source})")
+    if line := _reference_value_text(args.role, args.nominal, args.nominal_uncertainty_pct):
+        print(f"  {line}")
     return channels, preset, sweep, re_connection
 
 
@@ -433,6 +439,7 @@ def _run_claimed(args, channels: list[int], preset: str, re_connection: str,
 
     wf = build_commissioning_workflow(
         args.role, channels, fixture_id=args.fixture, nominal=args.nominal,
+        nominal_uncertainty_pct=args.nominal_uncertainty_pct,
         electrode_mode=args.electrode_mode, re_connection=re_connection)
 
     # The run-level preset is the campaign path's record of its sweep too; nothing on

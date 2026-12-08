@@ -3,7 +3,8 @@
 ``docs/SubAgent docs/floor_provenance_persist_spec.md``. T11.43's floor columns were
 tested only through a stand-in carrying a ``headroom`` no production report had, so every
 production row stored NULL (``SUBAGENT_RULES`` §3.2, first face). Every test here builds
-its report with ``analyze_spectrum`` on the committed ``mux16`` envelope and reads the
+its report with ``analyze_spectrum`` on the committed ``mux16`` envelope (the past-ladder
+one on that envelope with its resistor ladder cut short, since 2026-12-08) and reads the
 row back, so the engine half and the store half cannot drift apart again.
 """
 
@@ -24,6 +25,7 @@ from softae.analysis.eis.regime_route import RegimeSettings
 from softae.analysis.eis.settings import EISSettings, GateSettings
 from softae.core.data_store import DataStore
 from tests.eis_synthetic import as_eis_result
+from tests.test_eis_bound_floor_at_impedance import PAST_LADDER_FILM_OHM, _ladder_short_of
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CELL = CellConstant(L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015,
@@ -102,8 +104,12 @@ def test_record_fit_real_report_fills_floor_columns_end_to_end(store, env):
 def test_record_fit_provenance_past_ladder_bound_stores_reason_and_lookup(store, env):
     """Ruling O3's ceiling-less bound: the reason and the impedance reach the row, and
     the floor columns say no floor applied — with ``floor_source`` set, so the NULL
-    ``tand_floor`` reads "none applied here", not "not recorded"."""
-    report = _analyse(*_rc(1.3e8, 30.0, -1.0, 2.0), env)
+    ``tand_floor`` reads "none applied here", not "not recorded".
+
+    On the committed envelope with its ladder cut short of the film: since 2026-12-08
+    the committed ladder reaches ``z_max``, so no survivor lies past it
+    (``_ladder_short_of`` says why)."""
+    report = _analyse(*_rc(PAST_LADDER_FILM_OHM, 30.0, -1.0, 2.0), _ladder_short_of(env))
     s = report.sigma
     assert s.mode == "bound_unqualified" and s.upper_bound_basis == "unavailable", "premise"
 

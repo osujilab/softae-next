@@ -376,6 +376,11 @@ class EISResultRouter:
                 nominal = float(tags["nominal"]) if "nominal" in tags else None
             except (TypeError, ValueError):
                 nominal = None
+            try:
+                nominal_uncertainty_pct = (float(tags["nominal_uncertainty_pct"])
+                                           if "nominal_uncertainty_pct" in tags else None)
+            except (TypeError, ValueError):
+                nominal_uncertainty_pct = None
             electrode_x = step.params.get("electrode_x_mm")
             electrode_y = step.params.get("electrode_y_mm")
 
@@ -423,6 +428,7 @@ class EISResultRouter:
                 fixture_id=tags.get("fixture_id"),
                 electrode_mode=str(tags.get("electrode_mode", "unknown")),
                 nominal_value=nominal,
+                nominal_uncertainty_pct=nominal_uncertainty_pct,
                 thermal_history=str(tags.get("thermal_history", "")),
                 sweep_order=sweep_order,
                 re_connection=str(tags.get("re_connection", default_re)),

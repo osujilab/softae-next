@@ -10,6 +10,7 @@ not be seen through the other.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,53 @@ def _given_but_empty(option: str, text: str | None, absent_means: str, *,
     print(f"{option} {text!r}: given but empty; name {name}, or leave {option} "
           f"out ({absent_means}).", file=sys.stderr)
     return True
+
+
+def _add_nominal_uncertainty_flag(parser: Any) -> None:
+    """``--nominal-uncertainty-pct``, identical on ``run`` and ``import``."""
+    parser.add_argument(
+        "--nominal-uncertainty-pct", dest="nominal_uncertainty_pct", type=float,
+        default=None, metavar="PCT",
+        help="± on the --nominal value, in percent (part tolerance or meter accuracy). "
+             "Omit if not known: recorded as unknown, never zero.")
+
+
+def _refuse_nominal_uncertainty(args) -> bool:
+    """True, after one stderr line, if ``--nominal-uncertainty-pct`` cannot be recorded.
+
+    ``run`` and ``import`` share it, and call it before any store, prompt or instrument
+    opens. Zero is refused with the rest of the out-of-range values: unknown is spelled
+    by leaving the flag out, never as 0 (SUBAGENT_RULES §3.1a).
+    """
+    from softae.analysis.eis.calibration import ARTIFACT_NOMINAL_UNITS
+
+    u = getattr(args, "nominal_uncertainty_pct", None)
+    if u is None:
+        return False
+    if args.role not in ARTIFACT_NOMINAL_UNITS:
+        why = f": {args.role!r} takes no reference value; nothing to attach it to."
+    elif args.nominal is None:
+        why = f" {u:g}: needs --nominal; it is the uncertainty of that value."
+    elif not (math.isfinite(u) and 0.0 < u < 100.0):
+        why = (f" {u:g}: must be a finite percentage above 0 and below 100; leave it "
+               f"out if not known.")
+    else:
+        return False
+    print(f"--nominal-uncertainty-pct{why}", file=sys.stderr)
+    return True
+
+
+def _reference_value_text(role: str, nominal: float | None, u: float | None) -> str | None:
+    """``reference value: …`` as ``run`` and ``import`` print it; None for a role
+    without a reference value. An absent ``u`` reads as unknown, never as ±0."""
+    from softae.analysis.eis.calibration import ARTIFACT_NOMINAL_UNITS
+
+    unit = ARTIFACT_NOMINAL_UNITS.get(role)
+    if unit is None or nominal is None:
+        return None
+    if u is None:
+        return f"reference value: {nominal:g} {unit}, uncertainty unknown (not entered)"
+    return f"reference value: {nominal:g} {unit} ±{u:g} % (entered)"
 
 
 def _project_given_but_empty(args) -> bool:

@@ -33,6 +33,7 @@ because tests patch their collaborators (``save_calibration``, ``resolve_calibra
 ``commission_rows``      what the store holds for a fixture, as ``status``/``derive`` read it
 ``commission_run``       ``run``: the only path that drives hardware
 ``commission_records``   ``history``, ``invalidate``, ``declare-re-connection``, ``import``
+``commission_marking``   ``derive``'s marking check: measured vs entered reference value
 =======================  ==============================================================
 
 Siblings import ``commission_common`` only, never this module (it is ``__main__`` under
@@ -70,6 +71,7 @@ from softae.tools.commission_common import (
     EXIT_DECLINED,  # noqa: F401  -- re-export
     EXIT_FAILED,
     EXIT_OK,
+    _add_nominal_uncertainty_flag,
     _given_but_empty,
     _open_store,
     _parse_channels,  # noqa: F401  -- re-export; tests import it from the hub
@@ -78,6 +80,7 @@ from softae.tools.commission_common import (
     _read_spectrum,  # noqa: F401  -- re-export
     logger,  # noqa: F401  -- re-export; the one logger every sibling shares
 )
+from softae.tools.commission_marking import _print_marking_check
 from softae.tools.commission_records import (
     _cmd_declare_re_connection,
     _cmd_history,
@@ -265,6 +268,7 @@ def _cmd_derive(args) -> int:
                 print(f"  ⚠ {line}")
             print("    Derived unchanged (warn only). A newer short on the channel "
                   "replaces it; or mark the row with softae-commission invalidate.")
+        _print_marking_check(store, artifacts, cal, nominals, overrides)
         print()
         print(cal.describe())
         print()
@@ -330,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="project directory (default: [data] project_dir)")
     run.add_argument("--nominal", type=float,
                      help="the part's marked value (ohms / farads)")
+    _add_nominal_uncertainty_flag(run)
     run.add_argument("--electrode-mode", choices=("two", "three"),
                      dest="electrode_mode", default=None,
                      help="how the cell is sensed; two-terminal references REQUIRE "
@@ -363,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help=f"fixture id (default: {default_fixture})")
     imp.add_argument("--nominal", type=float,
                      help="the part's marked value (ohms / farads)")
+    _add_nominal_uncertainty_flag(imp)
     imp.add_argument("--re-connection", dest="re_connection",
                      choices=list(RE_STATES), default="unverified",
                      help="what closed the control loop (R19). 'tied_to_ce' for any "

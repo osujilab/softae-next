@@ -21,6 +21,8 @@ from softae.tools.commission_common import (
     _open_store,
     _parse_or_refuse,
     _r19_warning,
+    _reference_value_text,
+    _refuse_nominal_uncertainty,
     logger,
 )
 
@@ -243,6 +245,8 @@ def _cmd_import(args) -> int:
         print(f"'{args.role}' needs --nominal (its marked value, in {unit}).",
               file=sys.stderr)
         return EXIT_FAILED
+    if _refuse_nominal_uncertainty(args):
+        return EXIT_FAILED
 
     ok, why = electrode_mode_ok(args.role, args.electrode_mode)
     if not ok:
@@ -291,15 +295,19 @@ def _cmd_import(args) -> int:
 
             mid = store.record_measurement(
                 run_id, eis, role=args.role, fixture_id=args.fixture,
-                nominal_value=args.nominal, electrode_mode=args.electrode_mode,
-                re_connection=args.re_connection,
+                nominal_value=args.nominal,
+                nominal_uncertainty_pct=args.nominal_uncertainty_pct,
+                electrode_mode=args.electrode_mode, re_connection=args.re_connection,
             )
             finalize("done")
             stored = store._conn.execute(
                 "SELECT eis_file_path FROM measurements WHERE measurement_id = ?",
                 (mid,)).fetchone()[0]
+            ref = _reference_value_text(
+                args.role, args.nominal, args.nominal_uncertainty_pct)
             print(f"Imported {src.name} as {args.role} on ch{channel} "
-                  f"({args.electrode_mode}-electrode), measurement #{mid}")
+                  f"({args.electrode_mode}-electrode), measurement #{mid}"
+                  f"{f'; {ref}' if ref else ''}")
             print(f"  stored: {stored}")
             print(f"  then:  softae-commission derive --fixture {args.fixture}")
         finally:
