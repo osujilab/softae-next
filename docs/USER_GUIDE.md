@@ -83,7 +83,7 @@ Everything configurable lives in `softae_config.toml` at the repository root. Th
 | `[liquid_handling]`, `[liquid_handling.line.<id>]` | Volume correction | `enabled`, `beta`, `eta_ref_mpas`, `cracking_kpa_per_valve`, `compliance_uL_per_kpa`, `alpha_base`, `viscosity_mpas` |
 | `[quality]` | Measurement grading | `enabled`, `max_residual_pct`, `max_abs_z`, `min_r_squared` |
 | `[purge]` | Anti-clog purge | `actuate`, cadence, particulate pump |
-| `[eis]` | Analysis engine + campaign objective | `engine`, `objective` |
+| `[eis]` | Analysis engine + campaign objective | `engine`, `objective`, `phase_floor_statistic` |
 | `[eis.gates]` | Admission-gate thresholds | `enabled`, `min_fit_pts`, `kk_resid_pct`, `kk_c`, `rho_degenerate` |
 | `[eis.instrument]` | Measured instrument envelope | `phase_noise_deg`, `z_max_ohm`, `max_amplitude_mV` |
 | `[eis.cell]` | Geometry + electrode config | `L_gap_cm`, `dead_height_um`, `electrode_configuration`, `k_config_verified`, `blocking` |
@@ -93,6 +93,9 @@ Everything configurable lives in `softae_config.toml` at the repository root. Th
 
 `[quality] enabled`, `[purge] actuate` and `[eis.gates] enabled` all ship **false**: each removes
 or reshapes data and waits on thresholds reviewed against this rig's runs.
+`[eis] phase_floor_statistic` ships `"raw"` ([§13](#the-phase-floor-raw-and-stray-corrected)); it
+is the one key whose unrecognised value stops the program at start instead of falling back to a
+default.
 
 ### Instruments
 
@@ -1356,8 +1359,8 @@ produces the best calibration the artifacts so far support. `derive` (and `statu
 | Subcommand | Flags |
 |---|---|
 | `status` | `--fixture`, `--project` |
-| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--electrode-mode {two,three}`, `--re-connection {…}` (default: the jumper answer), `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
-| `import` | role positional, `--file` (req), `--electrode-mode` (req), `--channel`, `--nominal`, `--re-connection {unverified,tied_to_ce,bridged_by_sample,open_by_geometry,connected}`, `--fixture`, `--project` |
+| `run` | role positional, `--channels`, `--fixture`, `--project`, `--nominal`, `--nominal-uncertainty-pct PCT`, `--electrode-mode {two,three}`, `--re-connection {…}` (default: the jumper answer), `--preset NAME` (default `Extended`; unknown names refused), `--yes`/`-y`, `--mock` |
+| `import` | role positional, `--file` (req), `--electrode-mode` (req), `--channel`, `--nominal`, `--nominal-uncertainty-pct PCT`, `--re-connection {unverified,tied_to_ce,bridged_by_sample,open_by_geometry,connected}`, `--fixture`, `--project` |
 | `derive` | `--channels`, `--representative N`, `--declare-electrode-mode`, `--declare-ids`, `--nominal-load`, `--nominal-cap`, `--nominal-r`, `--fixture`, `--project` |
 | `history` | `--fixture`, `--project` |
 | `invalidate` | `--ids "4583,3487-3488"` (req), `--reason TEXT` or `--undo` (one required), `--project` |
@@ -1398,7 +1401,7 @@ refused for a busy rig.
 | `run` exit | Meaning |
 |---|---|
 | 0 | Done; the run is recorded |
-| 1 | Refused or failed: a refused `--channels` list, a missing `--nominal`, an unknown preset, an unrecordable electrode mode, instruments that would not open, or an interrupted sweep (its partial spectra are recorded) |
+| 1 | Refused or failed: a refused `--channels` list, a missing `--nominal`, a refused `--nominal-uncertainty-pct`, an unknown preset, an unrecordable electrode mode, instruments that would not open, or an interrupted sweep (its partial spectra are recorded) |
 | 2 | Declined at a prompt, rig not armed, or a rejected command line; nothing measured |
 | 4 | Another process holds the rig; nothing written or measured |
 
@@ -1428,7 +1431,10 @@ measured.
 
 The phase floor at a spectrum's |Z| is the larger phase figure of the nearest `reference_r` rows
 below and above it. Reference reads of one nominal value (within 3 % in |Z|) act as one row carrying
-the largest phase figure among them; a running GUI picks this rule up on restart.
+the largest phase figure among them; a running GUI picks this rule up on restart. Each row carries
+two phase figures, the raw one and one with the board's stray removed, and
+`[eis] phase_floor_statistic` chooses which one analysis reads; it ships `"raw"`
+([below](#the-phase-floor-raw-and-stray-corrected)).
 
 A short blank reading outside **6–9 Ω** (the seated-jumper band measured on mux16) is warned about,
 never refused: `run blank_short` names each short it just recorded that falls outside the band, or
@@ -1476,10 +1482,86 @@ softae-commission import blank_short --file ch1_short.csv \
 
 `import` saves its own copy of the file under the project's `eis/` folder, named by the run id, and the row records that copy, so moving or deleting the source afterwards loses nothing and a second import of the same role and channel does not overwrite the first.
 
+**`import` copies; it does not re-tag.** It starts a new `import_<role>` run and records a **new
+row with its own number**. The read you imported stays as it was: a manual-tab read remains a
+`sample` row. The number `import` prints (and the one `derive` and the marking check name) is
+therefore not the number of the read you chose: on 2026-12-08, reference row 4684 is the copy of
+manual read 4680. Quote the import's number when reporting a reference read.
+
 **`--nominal`** is always in **base SI units** with no suffix: `470e-12` for 470 pF, `1e-9` for
 1 nF, `1e6` for 1 MΩ. Supply it for any marked part; it is recorded with the measurement and is not
-recoverable later. `derive` reports the measured-to-marked ratio, so a mis-keyed exponent is
-visible where a bad part would be. Same rule for `--nominal-cap` / `--nominal-load` / `--nominal-r`.
+recoverable later. A mis-keyed exponent shows up in the marking check below, as a bad part would.
+Same rule for `--nominal-cap` / `--nominal-load` / `--nominal-r`.
+
+**`--nominal-uncertainty-pct PCT`** (on `run` and `import`) records how far the entered value may
+be off, as a ± in percent: the part's marked tolerance, or the meter's accuracy when you entered a
+meter reading as `--nominal`. It is stored on the row beside the value. Leave it out when you do not
+know it: the row then records *unknown*, never zero. It changes no derived number; only the marking
+check reads it. It is refused (exit 1, one line, before any store, prompt or instrument opens) when
+the role takes no reference value (`blank_short`, `blank_open`), or when the value is not a finite
+number above 0 and below 100 (`0`, negatives, `100` and up, `nan`, `inf`). It also needs
+`--nominal`, but a reference role with no `--nominal` is already refused for that. `run` prints
+`reference value: 4.7e+07 ohms ±1 % (entered)` under the RE connection line, or `…, uncertainty
+unknown (not entered)`; `import` adds the same text to its success line. The GUI's Calibration
+launcher has no field for it, so a launcher run records unknown.
+
+**The marking check.** After a successful derive, and before the calibration summary, `derive`
+prints one line per `blank_load`, `reference_r` and `reference_cap` read: what the part measured
+against what was entered. It is a **report**: it runs before the asset is saved, changes no number
+in it, and a failure in it prints one line and never stops the derive. Illustrative lines:
+
+```
+Marking check (measured vs entered reference value; informational — derives nothing):
+  reference_r #1234 ch3: 4.69e+07 ohms parallel (21 of 53 points, 1.35-310 Hz, scatter 1.0 %, about 43 current steps assuming 10 mV) vs 4.7e+07 entered, -0.21 % — inside the entered ±1 %; series median 1.2e+07 ohms (stray-shunted)
+  reference_r #1235 ch3: 3.37e+08 ohms parallel (18 of 53 points, 1.35-50 Hz, scatter 0.4 %, about 6 current steps assuming 10 mV) vs 3e+08 entered, +12.33 % — not judged to ±1 %: the reading rests on about 6 current steps, about 17 % each; series median 4.1e+06 ohms (stray-shunted)
+```
+
+*What "measured" is.* For a resistor (`reference_r`, `blank_load`) it is the **parallel
+resistance**, `1 / median(Re(1/Z))` over the points within 45° of resistive: the part with the
+board's stray capacitance taken off. It is **not** the median of Re Z that derive uses for its own
+numbers. Above about 100 kΩ the board's 10–25 pF stray shunts the part and pulls that median far
+low, so every high-value resistor would read OUTSIDE for a reason unrelated to its marking. When the
+two differ by more than 2 % the line adds `; series median … (stray-shunted)`. For a capacitor it is
+the stray-corrected capacitance when the channel has an open blank, and the raw one otherwise (the
+line says which).
+
+*Outcomes.* A line ends in one of three ways: **inside** the entered ±, **OUTSIDE** it (the part,
+its contact or the entry is off by more than you said it could be), or **not judged**:
+
+| Line ends | Why |
+|---|---|
+| `inside the entered ±U %` | \|measured − entered\| ≤ U |
+| `OUTSIDE the entered ±U %; the reference value does not explain it` | Off by more than U |
+| `reference uncertainty unknown (…)` | No ± to judge against: not entered, value overridden by `--nominal-r` / `--nominal-load` / `--nominal-cap`, or a role fallback value borrowed from another row |
+| `not judged: the points disagree (scatter S, limit 10 %); check contact and re-read` | Scatter guard: the points' scatter is over 10 %, so their median can land anywhere (a no-contact 47 MΩ read landed 1.9 % from its marking) |
+| `not judged to ±U %: the reading rests on about N current steps, about P % each` | The reading cannot resolve U (current step, below) |
+| `no parallel value (n of N points near-resistive) — not judged; …` | Fewer than 3 points within 45° of resistive |
+| `no entered value — nothing to compare` | No `--nominal` and no fallback |
+| `not judged — refused by derive (electrode mode '…')` | derive did not use the row |
+
+*The current step.* At 10 mV the potentiostat reports current in whole steps of about **4.94 pA**
+(measured on this rig, ch3, 2026-12-08). Every resistance it can report at 10 mV is therefore about
+**2023 MΩ divided by a whole number**, and a high-value part rests on few steps:
+
+| Part | Steps at 10 mV | One step is about |
+|---|---|---|
+| 22 MΩ | 92 | 1.1 % |
+| 47 MΩ | 43 | 2.3 % |
+| 94 MΩ | 22 | 4.6 % |
+| 300 MΩ | 6–7 (reads landed on 337 and 289 MΩ) | 15–17 % |
+| 1 GΩ | 2 | unreadable: open circuit and 1 GΩ both read about ±2 GΩ, one step |
+
+Below 50 steps the line says how many. With a ± entered, the reading's resolution is one full step
+when every point sits on the same step (scatter under a quarter step), or one step over √(points
+used) when the points spread across steps; if that is coarser than the ±, the line is **not
+judged** rather than inside or OUTSIDE. A 300 MΩ part entered at ±1 % is never judged at 10 mV. The
+check reads the row's recorded excitation; a row without one (imported rows carry none) is assumed
+to be at 10 mV, and the line says `assuming 10 mV`.
+
+**High-value reads.** Every read of a high-value part is two-electrode with RE tied to CE, manual
+reads you mean to import included (`--electrode-mode two --re-connection tied_to_ce` on the
+import). Do not commission a 1 GΩ part: it is unreadable at 10 mV. Stay at 10 mV for now: the one
+50 mV read on 2026-12-08 failed, cause not yet found.
 
 **Deriving from a partial channel set.**
 
@@ -1506,7 +1588,130 @@ measured channel-to-channel spread. Skip both flags and a channel with no consta
 
 Staleness is by **hardware identity, not clock**: a `hardware_hash` over the board, channel-routing
 and instrument-envelope config. A mismatch means the constants are dropped, not applied. There is
-no expiry.
+no expiry. `[eis.instrument] z_max_ohm` is part of that fingerprint: it is set to
+316990645.7663885 Ω (3.17e8, the |Z| of the 300 MΩ reference row) and moves only together with a
+derive, since editing it alone makes the calibration stale.
+
+### The phase floor: raw and stray-corrected
+
+*Added 2026-12-08.*
+
+A reference resistor on this fixture is not a pure resistance: the board's **stray capacitance**
+(the unintended capacitance of the traces and leads, 12–80 pF across the current reference reads)
+sits in parallel with it. The raw phase figure keeps points up to where that stray turns the phase
+by about 45°, so it counts the part's own, known phase as instrument error: on the current file, where
+the correction applies (100 kΩ and up) the raw figure is 2.6–10× the corrected one. `derive` therefore stores two figures for every phase row, side by side in the
+calibration file: the raw one (`eps_deg`, unchanged in meaning, so older readers see the same
+numbers) and a stray-corrected one (`eps_corrected_deg`, with `correction_status`, `c_parallel_F`,
+`current_steps` and `n_points` beside it).
+
+**How the corrected figure is made.**
+
+- *Resistor rows.* For each read, the part's resistance and a parallel stray capacitance are fitted
+  from the impedance **magnitude** alone, so the fit cannot absorb the instrument's own phase error.
+  The phase that resistor-plus-stray model predicts is subtracted from each measured phase, and the
+  same point selection and median as the raw figure are applied to what remains. The fitted
+  capacitance is varied by its own scatter and the largest result kept, so the figure errs high.
+  The corrected figure never exceeds the raw one.
+- *Capacitor rows* get a series correction only: the channel's short-blank resistance and lead
+  inductance from the same derive are removed, nothing else. Each capacitor bin also records its
+  current-step count (whole steps of about 4.94 pA, [above](#13-softae-commission)) and its number
+  of points. Capacitor rows still never set the floor; they only cross-check it. Removing the
+  stray's own loss from capacitor rows has been examined as a preview only and is never stored or
+  used.
+- *Film spectra* are never stray-corrected. The stray is documented here as a property of the
+  fixture; it is not subtracted from any film's spectrum.
+
+| `correction_status` | Meaning |
+|---|---|
+| `corrected` | Resistor row: the stray was fitted and removed |
+| `not_applied:window<3` | Fewer than 3 points where the stray shows (every part of 10 kΩ and below, and one 100 kΩ read); the raw figure is kept |
+| `not_applied:worse_than_raw` | The model made the row worse, so it does not fit this read; the raw figure is kept |
+| `not_applied:G<=0`, `not_applied:no_raw` | No resistance could be read, or the raw row is empty; the raw figure is kept |
+| `series_corrected` | Capacitor bin: the short blank's series pair was removed |
+| `not_applied:no_short` | Capacitor bin on a channel with no short blank in the derive; the raw figure is kept |
+
+**Choosing which figure analysis uses.** `[eis] phase_floor_statistic` in `softae_config.toml`:
+
+| Value | Analysis reads |
+|---|---|
+| `"raw"` (**shipped**; also the default when the line is absent) | The raw figures. Behaviour is exactly as before the corrected column existed |
+| `"stray_corrected"` | The corrected figures, for the floor that decides value versus bound, the ceiling and the headline. In the capacitor cross-check, a capacitor bin under **100 current steps or 5 points** is **unresolved** and takes no part (at 100 steps one step is already 0.57° of phase, coarser than the 0.06° budget). Where no resolved capacitor bin covers a \|Z\|, the cross-check reads unresolved rather than agree or flagged |
+
+- **No re-derive needed.** The key is not part of the hardware fingerprint, so switching it does
+  not make the calibration stale. A running GUI does not reliably see an edit to the file: restart
+  it after editing the key.
+- **Older calibration files.** One derived before 2026-12-08 has no corrected column;
+  `"stray_corrected"` then uses the raw figures, logs `phase_floor_statistic_unavailable`, and
+  records raw as the statistic used.
+- **Any other value is refused** when the config loads, with one line and exit code 2, at GUI start
+  and in `softae-commission`, `softae-campaign`, `softae-board`, `softae-eis-validate`,
+  `softae-equilibration`, `softae-shadow` and `py -m softae.core.final_check`. For a value `x`:
+
+  ```
+  softae: configuration refused: [eis] phase_floor_statistic = 'x' is not one of 'raw' or 'stray_corrected' (in …\softae_config.toml). Correct it, or delete the line for the default 'raw'.
+  ```
+- **Not yet reached by the setting:** the campaign measurability preflight reads the raw figures
+  under either value, and stored fit rows do not record which value was in force.
+
+**The shipped setting is `raw`, and no decision to switch has been made.** A replay of the stored
+spectra under both settings, counting how many σ values would move between value and bound, is the
+recommended check before any switch.
+
+**Resistor rows on the mux16 asset re-derived 2026-12-08:**
+
+| Row | \|Z\| | Raw ε | Corrected ε | Fitted stray | Current steps |
+|---|---|---|---|---|---|
+| 4291, 4292, 3898 | 110 Ω, 996 Ω, 9.92 kΩ | 0.269°, 0.174°, 0.211° | unchanged (`window<3`) | — | ≥ 2e5 |
+| 4293 | 99.4 kΩ | 0.564° | 0.165° | 50.3 pF | 2.0e4 |
+| 4593 | 99.5 kΩ | 0.677° | 0.102° | 27.7 pF | 2.0e4 |
+| 4599 | 99.6 kΩ | 0.167° | unchanged (`window<3`) | — | 2.0e4 |
+| 4595 | 99.6 kΩ | 0.388° | 0.081° | 24.6 pF | 2.0e4 |
+| 3896 | 217 kΩ | 0.602° | 0.234° | 74.7 pF | 9.3e3 |
+| 3897 | 9.75 MΩ | 3.800° | 0.452° | 80.2 pF | 207 |
+| 4670 | 22.0 MΩ | 2.983° | 0.515° | 12.0 pF | 91 |
+| 4673 | 47.0 MΩ | 2.490° | 0.627° | 12.5 pF | 43 |
+| 4685 | 91.2 MΩ | 10.481° | 1.050° | 12.6 pF | 22 |
+| 4684 | 317 MΩ | 19.604° | 5.048° | 13.7 pF | 6 (12 points) |
+
+The 317 MΩ row is kept although one current step there is worth about 9.4° of phase: a floor must
+not be understated, so a coarse row stays and is marked by its step count. The floor these rows give
+at each film |Z| is in [§14](#reading-a-sigma-upper-bound).
+
+**What `derive` prints.** Two blocks follow the marking check, before the calibration is saved.
+Both are informational: they change no stored number, flag or verdict, and print under either
+setting. The first lists every phase row, raw against corrected, then names the capacitor bins under
+the 100-step or 5-point threshold (excerpt):
+
+```
+Phase floor rows, raw -> stray-corrected (spec §3; informational — eps_deg stays raw):
+  class         |Z| ohm  raw deg corr deg    C pF     steps  pts  status                 read
+  resistive   1.096e+02    0.269    0.269     n/a  1.85e+07   27  not_applied:window<3   #4291
+  capacitive  3.540e+06    0.475    0.475     n/a       572    9  series_corrected       #4634
+  resistive   9.754e+06    3.800    0.452   80.21       207   21  corrected              #3897
+  resistive   3.170e+08   19.604    5.048   13.67      6.03   12  corrected              #4684
+```
+
+The second compares each capacitor read on its own with the resistor floor, at half-decade probe
+impedances from 1e4 to 3e8 Ω, under both settings, then gives the pooled result and, on the
+`as used` line, what analysis sees under the configured setting (excerpt, one probe):
+
+```
+    read          cap raw  cap ser   raw: gap state bin                          stray_corrected: gap state bin
+  probe 1e+06 ohm — resistive floor: raw 3.800, stray_corrected 0.452 deg
+    #3492 ch25      1.710    1.710    -2.089 agree      @2.1e+06 953st/5pt        +1.258 flagged    @2.1e+06 953st/5pt
+    #4634 ch27      0.475    0.475    -3.325 agree      @3.5e+06 572st/9pt        +0.023 agree      @3.5e+06 572st/9pt
+    POOLED          1.710    1.710    -2.089 agree      @2.1e+06 953st/5pt        +1.258 flagged    @2.1e+06 953st/5pt
+    as used (raw): provisional=False, gap -2.089, cap 1.710; state ok
+```
+
+The gap is the capacitor figure minus the resistor floor; `flagged` means it exceeds 0.06°. Here the
+December ch27 read agrees with the corrected floor to 0.02°, while the August ch25 reads (taken on a
+setup with more lead capacitance) would flag it. From 3e7 Ω up, a read covered only by bins under
+the threshold prints `unresolved` in the stray-corrected column, and from 1e8 Ω up so does the
+pooled result. The report exists so you can see what each capacitor read contributes before
+deciding anything; it retires, invalidates or reweights no read, and retiring one is the operator's
+decision.
 
 ### Bare-board baseline (`softae-board`)
 
@@ -1692,19 +1897,29 @@ old number.
 
 **ε is the floor that decided the label.** It is looked up at the film's median |Z| on the
 resistor ladder (the bracketing rule in [§13](#13-softae-commission)), the same number the
-value-versus-bound decision divided by. On the committed mux16 asset (2026-12-02):
+value-versus-bound decision divided by. On the mux16 asset re-derived 2026-12-08, by setting of
+`[eis] phase_floor_statistic` ([§13](#the-phase-floor-raw-and-stray-corrected); the shipped
+setting is `raw`):
 
-| Median \|Z\| | ε | Deciding resistor row(s) |
-|---|---|---|
-| below 9.9 kΩ | 0.21–0.27° | 110 Ω, 1 kΩ, 9.9 kΩ |
-| 9.9 kΩ – 217 kΩ | 0.68° | the 100 kΩ replicate group (row 4593) |
-| 217 kΩ – 97.5 MΩ | 3.80° | the 10 MΩ resistor (row 3897, 9.75 MΩ), to one decade above it |
-| above 97.5 MΩ | none | — |
+| Median \|Z\| | Bracketing resistor rows | ε, `raw` | ε, `stray_corrected` |
+|---|---|---|---|
+| below 9.9 kΩ | 110 Ω, 1 kΩ, 9.9 kΩ | 0.21–0.27° | 0.21–0.27° (no correction at these values) |
+| 9.9 – 100 kΩ | 9.9 kΩ and the 100 kΩ replicate group | 0.68° (row 4593) | 0.21° (row 3898) |
+| 100 – 217 kΩ | the 100 kΩ group and 217 kΩ | 0.68° (row 4593) | 0.23° (row 3896) |
+| 217 kΩ – 9.75 MΩ | 217 kΩ and the 10 MΩ resistor (row 3897) | 3.80° (row 3897) | 0.45° (row 3897) |
+| 9.75 – 22.0 MΩ | 10 MΩ and 22 MΩ (row 4670) | 3.80° (row 3897) | 0.52° (row 4670) |
+| 22.0 – 47.0 MΩ | 22 MΩ and 47 MΩ (row 4673) | 2.98° (row 4670) | 0.63° (row 4673) |
+| 47.0 – 91.2 MΩ | 47 MΩ and the 94 MΩ pair (row 4685, read at 91.2 MΩ) | 10.48° (row 4685) | 1.05° (row 4685) |
+| 91.2 – 317 MΩ | 94 MΩ and 300 MΩ (row 4684, read at 317 MΩ) | 19.60° (row 4684) | 5.05° (row 4684) |
+| above 317 MΩ | — | past the asset's 317 MΩ magnitude limit, which no film median passes | same |
 
-A re-derive moves these; `derive` and the asset's `[phase_acc]` rows are the source.
+The larger figure of the two bracketing groups decides, so the deciding row can change with the
+setting. A re-derive moves these; `derive` and the asset's `[phase_acc]` rows are the source.
 
 **Past the ladder there is no loss ceiling.** More than one decade above the top reference
-resistor (on mux16, 97.5 MΩ up to the 187 MΩ magnitude limit) no floor applies, so the row is a
+resistor no floor applies. On the 2026-12-08 asset the top resistor row (317 MΩ) is also the
+magnitude limit, so no film reaches this case; until then the ladder stopped at the 10 MΩ row
+(floor valid to 97.5 MΩ) below a 187 MΩ limit, and the example below is from that asset. Here the row is a
 provisional `bound_unqualified` with `upper_bound_basis = "unavailable"`, never the magnitude
 ceiling `K/Z_max`. The `phase_noise_extrapolated` issue names the median |Z|. If the arc did not
 close, the row still carries the admittance ceiling `K·max(Re Y)` (basis `admittance_ceiling`),
@@ -1720,9 +1935,11 @@ reading plus one floor reaching 90°) renders the same way with its own reason.
 
 **The headline is a resistor row.** The calibration's single phase-noise figure (the envelope's
 `phase_noise_deg` at `phase_noise_at_ohm`, and the impedance `phase_noise_extrapolated` names when
-no row brackets a spectrum) is the largest-ε **resistor** row: on mux16, row 3897, 3.80° at
-9.75 MΩ. It was the largest ε of any row, which after the 2026-12-02 re-derive was capacitor row
-4634 (8.23° at 187 MΩ). Neither the label nor the ceiling reads the headline.
+no row brackets a spectrum) is the largest-ε **resistor** row: on mux16 since the 2026-12-08
+re-derive, row 4684, 19.60° at 317 MΩ (5.05° under `stray_corrected`; before that re-derive, row
+3897, 3.80° at 9.75 MΩ). It was the largest ε
+of any row, which after the 2026-12-02 re-derive was capacitor row 4634 (8.23° at 187 MΩ). Neither
+the label nor the ceiling reads the headline.
 
 ### Regime-aware sigma and bounds
 
@@ -1827,14 +2044,16 @@ replayed (for example with `regime_b_replay`, below).
 *Added 2026-12-03, landed in `2a56b53`. The calibration identity, the GUI save paths and the
 regime-B headroom rule were added 2026-12-04, landed in `2047c59`.* Whether a σ is a value or a bound depends on the
 **phase floor**: the smallest loss angle the instrument can resolve at the film's impedance, read
-from the reference resistors ([above](#reading-a-sigma-upper-bound)). Each fit row now records
+from the reference resistors ([above](#reading-a-sigma-upper-bound)), raw or with the board's stray
+removed as `[eis] phase_floor_statistic` selects ([§13](#the-phase-floor-raw-and-stray-corrected)).
+Each fit row now records
 which floor decided its label and, for a bound, the ceiling it states or why it states none.
 
 | Column | Holds |
 |---|---|
 | `floor_source` | Which decision set the label; one of the five values in the table below |
 | `floor_z_lookup_ohm` | The impedance \|Z\| the floor was looked up at (the film's median \|Z\|) |
-| `tand_floor`, `phase_noise_at_ohm`, `floor_row_ids`, `floor_class_provisional` | The floor itself (as tan δ), the deciding resistor's own \|Z\|, the deciding rows' measurement ids, and whether the capacitor rows disagree with it there. These four columns existed before and were always empty; they are now filled |
+| `tand_floor`, `phase_noise_at_ohm`, `floor_row_ids`, `floor_class_provisional` | The floor itself (as tan δ), the deciding resistor's own \|Z\|, the deciding rows' measurement ids, and whether the capacitor rows disagree with it there. These four columns existed before and were always empty; they are now filled. Under `stray_corrected`, an unresolved capacitor cross-check is stored as not disagreeing (`floor_class_provisional` false); the unresolved state itself is not yet stored |
 | `ceiling_basis` | For a bound: how its ceiling was formed (`loss_at_numerator`, `admittance_ceiling`, `magnitude_ceiling`, `regime_a_passive`, `regime_b_no_arc`), or `unavailable` when it states none. Empty text when the row is not a bound |
 | `ceiling_f_hz`, `ceiling_eps_deg` | The frequency the ceiling was evaluated at, and the floor ε (degrees) that went into it |
 | `ceiling_reason` | Why a bound states no ceiling; empty text otherwise |

@@ -348,11 +348,12 @@ def replay_settings(enforced: bool = False) -> Any:
     ``[eis.fixture]`` pass through untouched.
     """
     from softae.analysis.eis.settings import EISSettings, eis_settings
+    from softae.config import loader
 
     try:
-        from softae.config import loader
-
         live = eis_settings(config=loader.load().get("eis", {}) or {})
+    except loader.ConfigError:
+        raise              # refused, not unreadable: never replayed under defaults
     except Exception:      # noqa: BLE001 - an unreadable config must not stop a replay
         live = EISSettings()
     return replace(live, engine="gated",

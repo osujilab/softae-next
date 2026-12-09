@@ -124,8 +124,9 @@ DEFAULT_C_CELL_F = 1.0e-9
 #: regime; that analysis was right about the sample and irrelevant to the real limit,
 #: which is the instrument front end.
 #:
-#: The deployed MethodSCRIPT runs **15 mV**, comfortably below this, so the shipped
-#: acquisition is not at risk — this value exists to catch a future change to it.
+#: The instrument runs **10 mV** — the presets set ``mv_ac = 10`` and
+#: ``mscr_library`` writes it into the script — comfortably below this, so the shipped
+#: acquisition is not at risk; this value exists to catch a future change to it.
 DEFAULT_MAX_AMPLITUDE_MV = 25.0
 
 #: How far a *capacitive* row may exceed the local *resistive* floor before the verdict
@@ -155,6 +156,23 @@ PHASE_CLASS_CONSISTENCY_BUDGET_DEG = 0.06
 #: ``docs/SubAgent docs/replicate_rows_spec.md`` §2.2.
 PHASE_ROW_REPLICATE_REL_TOL = 0.03
 
+#: The phase-floor statistics an asset can carry, selected by the unhashed
+#: ``[eis] phase_floor_statistic``. ``raw`` is the derive's statistic as measured;
+#: ``stray_corrected`` removes the fixture's parallel stray from resistor rows and the
+#: short-blank series pair from capacitor rows
+#: (``docs/SubAgent docs/stray_corrected_phase_floor_spec.md`` §3).
+PHASE_FLOOR_STATISTIC_RAW = "raw"
+PHASE_FLOOR_STATISTIC_CORRECTED = "stray_corrected"
+PHASE_FLOOR_STATISTICS = (PHASE_FLOOR_STATISTIC_RAW, PHASE_FLOOR_STATISTIC_CORRECTED)
+
+#: Below either count a capacitive row cannot resolve a disagreement near the 0.06°
+#: budget, so under ``stray_corrected`` only it is left out of
+#: :meth:`InstrumentEnvelope.class_consistency` (rulings 3a and R8). At 100 current steps
+#: one quadrature step is 0.57°; 5 is the smallest median that survives the two bad
+#: points of the worst observed bin. Spec §3.2.
+CAPACITIVE_RESOLVED_MIN_STEPS = 100.0
+CAPACITIVE_RESOLVED_MIN_POINTS = 5
+
 #: Measurement roles judged against the commissioned **sample** ``|Z|`` window.
 #:
 #: An allow-list rather than a list of exemptions, because an undeclared or unrecognised
@@ -168,9 +186,10 @@ SAMPLE_ROLES = frozenset({"sample", "drift_repeat"})
 def magnitude_window_applies(role: str | None) -> bool:
     """Whether the commissioned sample ``|Z|`` window may judge a *role*'s spectrum.
 
-    **A blank is not a sample.** The commissioned window on this fixture is
-    795.6 Ω–1.4456×10⁸ Ω, derived from **reference resistors**; a short blank sits near
-    7.7 Ω, four decades below its floor, so the window genuinely does not certify it —
+    **A blank is not a sample.** The commissioned window on this fixture is the span of
+    the derived phase rows (``z_min_ohm``/``z_max_ohm`` in the asset; it moves with every
+    derive), set by **reference parts**; a short blank sits near 7.7 Ω, below its floor,
+    so the window genuinely does not certify it —
     and judging a commissioning artifact by a window its own siblings produced is
     circular whatever the numbers say.
 
@@ -206,6 +225,19 @@ class PhaseFloorRow:
     #: Acquisition this row was derived from; ``-1`` where none was recorded. Provenance
     #: only, so it gates nothing and a ``-1`` never suppresses a floor.
     source_measurement_id: int = -1
+    #: The raw statistic, whichever one :attr:`eps_deg` carries. Provenance; ``NaN``
+    #: where none was recorded.
+    eps_raw_deg: float = float("nan")
+    #: Current-quantisation steps behind the row; ``NaN`` where the asset predates it.
+    current_steps: float = float("nan")
+    #: Gated points behind the row; ``-1`` where the asset predates it.
+    n_points: int = -1
+
+    @property
+    def resolved(self) -> bool:
+        """Enough steps and points to resolve the class budget. Unrecorded is False."""
+        return (self.current_steps >= CAPACITIVE_RESOLVED_MIN_STEPS
+                and self.n_points >= CAPACITIVE_RESOLVED_MIN_POINTS)
 
 
 def replicate_groups(
@@ -249,6 +281,47 @@ class PhaseFloorAt(NamedTuple):
     #: not named. Empty on the legacy single-anchor path, where there are no rows.
     rows_used: tuple[int, ...] = ()
     z_anchor_ohm: float = float("nan")
+    #: Which statistic the deciding rows carried — ``raw`` unless a corrected column was
+    #: selected *and* present. Never names a correction that did not run.
+    statistic: str = PHASE_FLOOR_STATISTIC_RAW
+
+
+def _class_rows(rows: tuple[PhaseFloorRow, ...],
+                load_kind: str) -> list[PhaseFloorRow]:
+    """The usable rows of one load class, ascending by ``|Z|``."""
+    want = str(load_kind).strip().lower()
+    return sorted(
+        (r for r in rows
+         if str(r.load_kind).strip().lower() == want
+         and r.z_ohm > 0 and r.eps_deg == r.eps_deg),
+        key=lambda r: r.z_ohm,
+    )
+
+
+def _bracket(candidates: list[PhaseFloorRow], z: float, valid_decades: float,
+             statistic: str) -> PhaseFloorAt:
+    """Regimes 2 and 3 of :meth:`InstrumentEnvelope.floor_at` over *candidates*."""
+    if not candidates:
+        return PhaseFloorAt(statistic=statistic)
+    groups = replicate_groups(candidates)
+    below = [g for g in groups if g[0].z_ohm <= z]
+    above = [g for g in groups if g[-1].z_ohm >= z]
+    if below and above:
+        lo, hi = below[-1], above[0]
+        winners = tuple(_group_winner(g) for g in ((lo,) if lo is hi else (lo, hi)))
+        win = max(winners, key=lambda r: r.eps_deg)
+        return PhaseFloorAt(
+            float(win.eps_deg), True,
+            tuple(int(r.source_measurement_id) for r in winners),
+            float(win.z_ohm), statistic)
+
+    edge = groups[-1] if below else groups[0]
+    outer = edge[-1] if below else edge[0]
+    if abs(math.log10(z / outer.z_ohm)) > float(valid_decades):
+        return PhaseFloorAt(statistic=statistic)
+    win = _group_winner(edge)
+    return PhaseFloorAt(float(win.eps_deg), True,
+                        (int(win.source_measurement_id),), float(win.z_ohm), statistic)
 
 
 @dataclass(frozen=True)
@@ -282,6 +355,10 @@ class InstrumentEnvelope:
     #: single-anchor result rather than with a refusal; it must never read as "no row
     #: qualifies here" (``SUBAGENT_RULES`` §3.1(a)).
     phase_rows: tuple[PhaseFloorRow, ...] = ()
+    #: Which statistic :attr:`phase_rows` and the headline carry — set only by
+    #: :meth:`~softae.analysis.eis.calibration.CalibrationSet.envelope`, and ``raw``
+    #: whenever the corrected column was asked for but absent.
+    phase_floor_statistic: str = PHASE_FLOOR_STATISTIC_RAW
 
     def amplitude_is_safe(self, amplitude_mV: float | None) -> bool | None:
         """Whether an excitation amplitude sits below the measured saturation limit.
@@ -367,47 +444,20 @@ class InstrumentEnvelope:
            which is what puts :func:`~softae.analysis.eis.report.decide_report_mode`
            onto ``bound_unqualified``.
         """
+        stat = self.phase_floor_statistic
         rows = tuple(self.phase_rows)
         if not rows:
             return PhaseFloorAt(self.phase_noise_deg,
                                 self.phase_noise_valid_at(z_ohm),
-                                (), self.phase_noise_at_ohm)
+                                (), self.phase_noise_at_ohm, stat)
         try:
             z = abs(float(z_ohm))
         except (TypeError, ValueError):
-            return PhaseFloorAt()
+            return PhaseFloorAt(statistic=stat)
         if not (z > 0):
-            return PhaseFloorAt()
-
-        want = str(load_kind).strip().lower()
-        candidates = sorted(
-            (r for r in rows
-             if str(r.load_kind).strip().lower() == want
-             and r.z_ohm > 0 and r.eps_deg == r.eps_deg),
-            key=lambda r: r.z_ohm,
-        )
-        if not candidates:
-            return PhaseFloorAt()
-
-        groups = replicate_groups(candidates)
-        below = [g for g in groups if g[0].z_ohm <= z]
-        above = [g for g in groups if g[-1].z_ohm >= z]
-        if below and above:
-            lo, hi = below[-1], above[0]
-            winners = tuple(_group_winner(g) for g in ((lo,) if lo is hi else (lo, hi)))
-            win = max(winners, key=lambda r: r.eps_deg)
-            return PhaseFloorAt(
-                float(win.eps_deg), True,
-                tuple(int(r.source_measurement_id) for r in winners),
-                float(win.z_ohm))
-
-        edge = groups[-1] if below else groups[0]
-        outer = edge[-1] if below else edge[0]
-        if abs(math.log10(z / outer.z_ohm)) > float(self.phase_noise_valid_decades):
-            return PhaseFloorAt()
-        win = _group_winner(edge)
-        return PhaseFloorAt(float(win.eps_deg), True,
-                            (int(win.source_measurement_id),), float(win.z_ohm))
+            return PhaseFloorAt(statistic=stat)
+        return _bracket(_class_rows(rows, load_kind), z,
+                        self.phase_noise_valid_decades, stat)
 
     def tand_floor_at(self, z_ohm: float, *,
                       load_kind: str = "resistive") -> float:
@@ -428,17 +478,52 @@ class InstrumentEnvelope:
         of instrument or auxiliary fixture it is has been ruled unclear, so it is
         **recorded rather than acted on**. This never returns a floor and never refuses.
 
-        A ``NaN`` gap means *no comparison was possible* — no rows at all, or no
-        capacitive coverage here — which must not be spelled like a gap of zero.
+        A ``NaN`` gap means *no comparison was possible* — no rows at all, no coverage
+        of either class here, or (under ``stray_corrected`` only) no *resolved*
+        capacitive row here — which must not be spelled like a gap of zero.
+        :meth:`class_consistency_state` says which.
         """
+        return self._class_comparison(z_ohm, budget_deg)[1:]
+
+    def class_consistency_state(
+        self, z_ohm: float, *,
+        budget_deg: float = PHASE_CLASS_CONSISTENCY_BUDGET_DEG,
+    ) -> str:
+        """``"ok"``, ``"provisional"``, ``"unresolved"`` or ``"no_coverage"``.
+
+        The distinction :meth:`class_consistency`'s NaN gap cannot carry.
+        ``unresolved`` — capacitive rows cover this ``|Z|`` but none has
+        :data:`CAPACITIVE_RESOLVED_MIN_STEPS` steps and
+        :data:`CAPACITIVE_RESOLVED_MIN_POINTS` points — occurs only under
+        ``stray_corrected`` (ruling R8); under ``raw`` today's verdicts stand unchanged.
+        """
+        return self._class_comparison(z_ohm, budget_deg)[0]
+
+    def _class_comparison(
+        self, z_ohm: float, budget_deg: float,
+    ) -> tuple[str, bool, float, float, tuple[int, ...]]:
+        """``(state, provisional, gap_deg, cap_eps_deg, cap_rows)``, one code path."""
+        nan = float("nan")
         if not self.phase_rows:
-            return False, float("nan"), float("nan"), ()
+            return "no_coverage", False, nan, nan, ()
         res = self.floor_at(z_ohm, load_kind="resistive")
         cap = self.floor_at(z_ohm, load_kind="capacitive")
         if not (res.eps_deg == res.eps_deg and cap.eps_deg == cap.eps_deg):
-            return False, float("nan"), float(cap.eps_deg), cap.rows_used
+            return "no_coverage", False, nan, float(cap.eps_deg), cap.rows_used
+        if self.phase_floor_statistic == PHASE_FLOOR_STATISTIC_CORRECTED:
+            resolved = _bracket(
+                [r for r in _class_rows(self.phase_rows, "capacitive") if r.resolved],
+                abs(float(z_ohm)), self.phase_noise_valid_decades,
+                self.phase_floor_statistic)
+            if resolved.eps_deg != resolved.eps_deg:
+                # The coverage that could not resolve is still named, as the
+                # no-resistive-coverage branch above names it.
+                return "unresolved", False, nan, float(cap.eps_deg), cap.rows_used
+            cap = resolved
         gap = float(cap.eps_deg) - float(res.eps_deg)
-        return bool(gap > float(budget_deg)), gap, float(cap.eps_deg), cap.rows_used
+        provisional = bool(gap > float(budget_deg))
+        return ("provisional" if provisional else "ok", provisional, gap,
+                float(cap.eps_deg), cap.rows_used)
 
     def sigma_min(self, K_per_cm: float, freq_hz: float,
                   c_cell_F: float | None = None) -> float:

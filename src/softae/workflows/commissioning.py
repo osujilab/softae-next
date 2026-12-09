@@ -33,6 +33,7 @@ inter-stripe geometry, not the fixture.
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from collections.abc import Callable, Iterator, Sequence
@@ -48,6 +49,7 @@ from softae.analysis.eis.calibration import (
     short_is_plausible,
     short_resistance_in_band,
 )
+from softae.analysis.eis.reference_parallel import DEFAULT_EXCITATION_V
 from softae.core.deposition_steps import eis_measure_step
 from softae.workflows.workflow_model import Workflow, WorkflowStep
 
@@ -109,6 +111,9 @@ class AcquiredSpectrum:
     electrode_mode: str | None = None
     #: Row this came from, for R17 provenance.
     measurement_id: int | None = None
+    #: The ac excitation this read ran at (V), from its ``eis_params_json`` ``mv_ac``;
+    #: None where not recorded, and the derive then assumes 10 mV (spec S1).
+    excitation_V: float | None = None
 
     def __iter__(self) -> Iterator[Any]:
         return iter((self.channel, self.freq_hz, self.Z))
@@ -124,6 +129,38 @@ def _acquisitions(items: Any) -> list[AcquiredSpectrum]:
             ch, f, Z = item
             out.append(AcquiredSpectrum(int(ch), f, Z))
     return out
+
+
+def _positive_finite(value: Any) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def excitation_from_params(params_json: Any) -> float | None:
+    """A row's ac excitation in volts from its ``eis_params_json`` ``mv_ac``; None when
+    absent, unparseable, or not a finite positive number. The one parser: the row
+    loader fills :attr:`AcquiredSpectrum.excitation_V` with it, and the marking check
+    and the derive both read that field."""
+    try:
+        mv = json.loads(params_json or "{}").get("mv_ac")
+    except (TypeError, ValueError, AttributeError):
+        return None
+    v = _positive_finite(mv)
+    return None if v is None else v / 1000.0
+
+
+def recorded_excitation_V(acq: Any) -> float | None:
+    """*acq*'s recorded excitation (V), or None — then 10 mV is assumed (S1)."""
+    return _positive_finite(getattr(acq, "excitation_V", None))
+
+
+def _excitation_V(acq: AcquiredSpectrum) -> float:
+    """The read's recorded excitation, else 10 mV (S1) — what its step counts assume."""
+    v = recorded_excitation_V(acq)
+    return DEFAULT_EXCITATION_V if v is None else v
 
 
 def commissioning_step_name(role: str, channel: int) -> str:
@@ -400,6 +437,7 @@ def derive_calibration(
         derive_short,
         electrode_mode_ok,
     )
+    from softae.analysis.eis.stray_floor import capacitor_rows, resistor_stray_corrected
 
     # R24: a two-terminal reference sensed in three-electrode mode is uncalibratable,
     # so it is dropped *here*, before any constant is derived from it. Refusing at the
@@ -535,7 +573,13 @@ def derive_calibration(
     # overwrote, so six resistor rows and sixteen capacitor rows shipped under one label
     # — and `floor_at` cannot bracket within a class it cannot see. The scalar `load`
     # keeps its old meaning below so that key does not move.
-    phase_rows: list[tuple[float, float, str, int]] = []
+    #
+    # Each row is (|Z|, raw eps, class, source) followed by the stray-corrected columns
+    # (eps_corrected, status, C_parallel, current_steps, n_points), computed BESIDE the
+    # raw row from the same read and never instead of it (stray_corrected_phase_floor
+    # spec §3, ruling R2): the raw four are exactly what they were, and so are the sort,
+    # the anchors and the window.
+    phase_rows: list[tuple] = []
     load_kind = "resistive"
     for acq in artifacts.get("reference_r", []):
         nom = resolve_nominal("reference_r", acq, nominals, overrides)[0]
@@ -566,8 +610,13 @@ def derive_calibration(
         # gap approaches valid_decades, where the table starts claiming coverage it
         # does not have and refusing coverage it does.
         if ref.z_at_eps_ohm == ref.z_at_eps_ohm and ref.eps_deg == ref.eps_deg:
+            # §3.1: the fixture's parallel stray fitted per read (R5), never per channel.
+            corr = resistor_stray_corrected(acq.freq_hz, acq.Z,
+                                            excitation_V=_excitation_V(acq))
             phase_rows.append((ref.z_at_eps_ohm, ref.eps_deg, "resistive",
-                               _row_source(acq)))
+                               _row_source(acq), float(corr.eps_corrected_deg),
+                               corr.correction_status, float(corr.c_parallel_F),
+                               float(corr.current_steps), int(corr.n_points)))
         measured.add(int(acq.channel))
 
     rejected_phase_refs: list[tuple[int, str]] = []
@@ -623,8 +672,15 @@ def derive_calibration(
                                "reported; only its phase contribution is dropped")
         elif z_dec:
             src = _row_source(acq)
+            # §3.2 beside the raw bins: the channel's OWN short from this pass (R_short
+            # is read before channel inheritance below), else not_applied:no_short.
+            bins = capacitor_rows(acq.freq_hz, acq.Z, R_short.get(ch), L_lead.get(ch),
+                                  excitation_V=_excitation_V(acq))
             phase_rows.extend(
-                (z, e, "capacitive", src) for z, e in zip(z_dec, e_dec))
+                (z, e, "capacitive", src, float(b.eps_series_corrected_deg),
+                 b.correction_status, float("nan"), float(b.current_steps),
+                 int(b.n_points))
+                for z, e, b in zip(z_dec, e_dec, bins, strict=True))
             load_kind = "capacitive"
             phase_refs_contributed += 1
         measured.add(ch)
@@ -652,12 +708,13 @@ def derive_calibration(
     phase = PhaseAccuracyTable()
     if phase_rows:
         phase_rows.sort(key=lambda row: row[0])
+        (z_col, eps_col, kind_col, src_col, corr_col, status_col, c_col, steps_col,
+         points_col) = zip(*phase_rows, strict=True)
         phase = PhaseAccuracyTable(
-            z_ohm=tuple(row[0] for row in phase_rows),
-            eps_deg=tuple(row[1] for row in phase_rows),
-            load=load_kind,
-            load_kind=tuple(row[2] for row in phase_rows),
-            source_measurement_id=tuple(row[3] for row in phase_rows),
+            z_ohm=z_col, eps_deg=eps_col, load=load_kind, load_kind=kind_col,
+            source_measurement_id=src_col, eps_corrected_deg=corr_col,
+            correction_status=status_col, c_parallel_F=c_col, current_steps=steps_col,
+            n_points=points_col,
         )
 
     # The window is the *surviving* points, because those are the only ones that were

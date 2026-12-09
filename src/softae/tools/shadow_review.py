@@ -76,7 +76,7 @@ from softae.analysis.eis.recommend import (
 )
 from softae.analysis.eis.recommend_report import as_toml_block
 from softae.core import project_arg
-from softae.tools import use_utf8_console
+from softae.tools import refuse_bad_config, use_utf8_console
 from softae.tools.shadow_db import arc_summary, db_summary, railed_summary
 from softae.tools.shadow_render import render, render_status
 
@@ -533,6 +533,8 @@ def _cmd_rehearse(args) -> int:
 def main(argv: "list[str] | None" = None) -> int:
     use_utf8_console()
     args = build_parser().parse_args(argv)
+    # Before dispatch: `rehearse` reads the store before it first loads the config.
+    refuse_bad_config()
     project_arg.given_or_exit(
         getattr(args, "project", None), exit_code=EXIT_FAILED,
         absent_means=(_REVIEW_ABSENT if args.cmd == "review"

@@ -38,6 +38,36 @@ def add_verbosity_flag(parser: argparse.ArgumentParser) -> None:
                              "the RH controller logs a duty cycle on every update.")
 
 
+#: Exit code for a config file the loader refused: argparse's usage code, because it
+#: is a bad input to fix, not a run that failed.
+EXIT_CONFIG_REFUSED = 2
+
+
+def refuse_bad_config() -> None:
+    """Load the config, or print the loader's refusal as one line and exit non-zero.
+
+    Every CLI reaches it before dispatch (directly, or through
+    :func:`configure_logging`), so a refused value — ``ConfigError``, e.g. a mistyped
+    ``[eis] phase_floor_statistic`` — stops the process at start, before any call site
+    that would catch it and carry on with defaults.
+
+    Any other load failure (a missing or malformed file) is not reported here: it
+    surfaces at the caller's own first load exactly as it did before this check
+    existed, so adding the check changes no other path.
+    """
+    import sys
+
+    from softae.config import loader
+
+    try:
+        loader.load()
+    except loader.ConfigError as exc:
+        print(f"softae: configuration refused: {exc}", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG_REFUSED) from None
+    except Exception:  # noqa: BLE001 - not this check's to report; see docstring
+        pass
+
+
 def configure_logging(verbose: bool = False) -> int:
     """Filter the log stream once, and return the level applied.
 
@@ -63,6 +93,7 @@ def configure_logging(verbose: bool = False) -> int:
     """
     from softae.config import loader
 
+    refuse_bad_config()    # unconditionally: ``-v`` must not skip the refusal
     level = (logging.DEBUG if verbose
              else getattr(logging, loader.log_level(), logging.INFO))
     logging.basicConfig(level=level, format="%(message)s")
@@ -110,5 +141,5 @@ def run_finalizer(store: Any, run_id: str) -> Callable[[str], None]:
     return _finalize
 
 
-__all__ = ["add_verbosity_flag", "configure_logging", "run_finalizer",
-           "use_utf8_console"]
+__all__ = ["EXIT_CONFIG_REFUSED", "add_verbosity_flag", "configure_logging",
+           "refuse_bad_config", "run_finalizer", "use_utf8_console"]

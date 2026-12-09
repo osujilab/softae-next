@@ -101,8 +101,17 @@ def run_app(*, mock: bool | None = None) -> int:
 
     Returns the Qt exit code (0 = normal).
     """
+    # Startup only, before any window exists: a config value the loader refuses
+    # (e.g. a mistyped [eis] phase_floor_statistic) ends the launch with one line.
+    try:
+        _log_level = cfg.log_level()
+    except cfg.ConfigError as exc:
+        from softae.tools import EXIT_CONFIG_REFUSED
+
+        print(f"softae: configuration refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_REFUSED
     # Configure log level from softae_config.toml [logging] level (default INFO)
-    _level = getattr(logging, cfg.log_level(), logging.INFO)
+    _level = getattr(logging, _log_level, logging.INFO)
     logging.basicConfig(level=_level, format="%(message)s")
     structlog.configure(
         wrapper_class=structlog.make_filtering_bound_logger(_level),

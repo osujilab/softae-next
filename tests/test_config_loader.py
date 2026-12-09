@@ -16,10 +16,12 @@ def _reset_loader_cache():
     loader._config = None
     loader._config_path = None
     loader._config_hash = None
+    loader._last_good = None
     yield
     loader._config = None
     loader._config_path = None
     loader._config_hash = None
+    loader._last_good = None
 
 
 def _write_cfg(tmp_path: Path, data_root_value: str) -> Path:

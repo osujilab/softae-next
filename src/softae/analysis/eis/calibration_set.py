@@ -61,6 +61,16 @@ _CONSTANT_SOURCE_ROLE: dict[str, str] = {
 #: absent from the mapping entirely.
 _INHERITED_ROLES: frozenset[str] = frozenset({"blank_short"})
 
+#: The ``[phase_acc]`` lists the stray-corrected floor adds, with their element type.
+#: Absent keys load as empty tuples, so an older asset loads exactly as it always did.
+_CORRECTED_LISTS: dict[str, type] = {
+    "eps_corrected_deg": float,
+    "correction_status": str,
+    "c_parallel_F": float,
+    "current_steps": float,
+    "n_points": int,
+}
+
 
 @dataclass(frozen=True)
 class CalibrationSet:
@@ -264,7 +274,7 @@ class CalibrationSet:
             "C_stray_F": float(self.C_stray_F.get(ch, float("nan"))),
         }
 
-    def _headline_phase_row(self) -> int | None:
+    def _headline_phase_row(self, eps_deg: Any = None) -> int | None:
         """Which row of :attr:`phase_acc` becomes the envelope's headline ε and anchor.
 
         **The largest characterised ε among the resistor rows, and its own |Z| as the
@@ -299,9 +309,13 @@ class CalibrationSet:
         ``phase_noise_measured``, which would be "unknown" spelled as "checked and
         clean" — the envelope's own ``phase_noise_measured = True`` default is the
         original of exactly that mistake.
+
+        *eps_deg* is the column the selected statistic reads; the raw
+        :attr:`PhaseAccuracyTable.eps_deg` when omitted.
         """
         z = np.asarray(self.phase_acc.z_ohm, dtype=float)
-        eps = np.asarray(self.phase_acc.eps_deg, dtype=float)
+        eps = np.asarray(self.phase_acc.eps_deg if eps_deg is None else eps_deg,
+                         dtype=float)
         n = int(min(z.size, eps.size))
         if n == 0:
             return None
@@ -315,8 +329,16 @@ class CalibrationSet:
         rows = np.flatnonzero(usable)
         return int(rows[int(np.argmax(eps[:n][usable]))])
 
-    def envelope(self, base: Any = None, *, role: str = "sample") -> Any:
+    def envelope(self, base: Any = None, *, role: str = "sample",
+                 statistic: str | None = None) -> Any:
         """An :class:`InstrumentEnvelope` with whatever this set actually measured.
+
+        *statistic* is ``[eis] phase_floor_statistic``, read **here and only here** when
+        omitted; the config loader has already refused an unknown value in the file,
+        and an unknown explicit *statistic* raises. It decides which ε column the rows and the
+        headline carry. ``stray_corrected`` on an asset without the corrected columns
+        publishes ``raw``, logs ``phase_floor_statistic_unavailable`` and records
+        ``raw`` on the envelope — it never reports a correction that did not run.
 
         Unmeasured quantities keep the configured estimate *and its
         ``*_measured = False`` flag*, so a partial calibration never silently
@@ -330,29 +352,55 @@ class CalibrationSet:
         it cannot be forgotten by one of them.
         """
         from softae.analysis.eis.envelope import (
+            PHASE_FLOOR_STATISTIC_CORRECTED,
+            PHASE_FLOOR_STATISTIC_RAW,
             InstrumentEnvelope,
             PhaseFloorRow,
             instrument_envelope,
             magnitude_window_applies,
         )
+        from softae.analysis.eis.settings import (
+            check_phase_floor_statistic,
+            phase_floor_statistic,
+        )
 
         env = base if base is not None else instrument_envelope()
         updates: dict[str, Any] = {}
 
+        acc = self.phase_acc
+        has_corrected = acc.has_corrected
+        stat = (phase_floor_statistic() if statistic is None
+                else check_phase_floor_statistic(statistic))
+        if stat == PHASE_FLOOR_STATISTIC_CORRECTED and not has_corrected:
+            logger.warning(
+                "phase_floor_statistic_unavailable", requested=stat,
+                used=PHASE_FLOOR_STATISTIC_RAW, fixture=self.fixture_id,
+                msg="the asset carries no complete corrected column; the raw floor "
+                    "is published and recorded as raw")
+            stat = PHASE_FLOOR_STATISTIC_RAW
+        eps_sel = (acc.eps_corrected_deg if stat == PHASE_FLOOR_STATISTIC_CORRECTED
+                   else acc.eps_deg)
+
         # Empty unless every row carries its own class — the all-or-nothing rule in
         # ``PhaseAccuracyTable.has_load_kinds``. An asset predating the columns then
         # publishes no rows and the envelope answers from its single anchor, exactly
-        # as it does today.
-        rows = self.phase_acc.rows()
+        # as it does today. Steps and points ride along whenever the asset has them,
+        # under either statistic, as provenance.
+        rows = acc.rows()
         if rows:
+            n = len(rows)
+            steps = acc.current_steps if has_corrected else (float("nan"),) * n
+            points = acc.n_points if has_corrected else (-1,) * n
             updates["phase_rows"] = tuple(
-                PhaseFloorRow(float(z), float(e), str(kind), int(mid))
-                for z, e, kind, mid in rows
+                PhaseFloorRow(float(z), float(e), str(kind), int(mid),
+                              float(raw), float(s), int(p))
+                for (z, raw, kind, mid), e, s, p in zip(rows, eps_sel, steps, points)
             )
+            updates["phase_floor_statistic"] = stat
 
-        idx = self._headline_phase_row()
+        idx = self._headline_phase_row(eps_sel)
         if idx is not None:
-            updates["phase_noise_deg"] = float(self.phase_acc.eps_deg[idx])
+            updates["phase_noise_deg"] = float(eps_sel[idx])
             updates["phase_noise_at_ohm"] = float(self.phase_acc.z_ohm[idx])
             # The headline row's OWN class, not the table's last-branch-wins scalar.
             # On the live asset that scalar says the 6.120° anchor was measured on a
@@ -425,6 +473,7 @@ class CalibrationSet:
                 "valid_decades": self.phase_acc.valid_decades,
                 "load_kind": list(self.phase_acc.load_kind),
                 "source_measurement_id": list(self.phase_acc.source_measurement_id),
+                **{key: list(getattr(self.phase_acc, key)) for key in _CORRECTED_LISTS},
             },
             "z_min_ohm": self.z_min_ohm,
             "z_max_ohm": self.z_max_ohm,
@@ -461,6 +510,8 @@ class CalibrationSet:
             load_kind=tuple(str(k) for k in (pa.get("load_kind") or [])),
             source_measurement_id=tuple(
                 int(m) for m in (pa.get("source_measurement_id") or [])),
+            **{key: tuple(cast(v) for v in (pa.get(key) or []))
+               for key, cast in _CORRECTED_LISTS.items()},
         )
         opens: dict[int, bool] = {}
         for k, v in (data.get("open_usable") or {}).items():

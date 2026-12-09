@@ -13,7 +13,13 @@ import math
 import numpy as np
 import pytest
 
+from softae.analysis.eis.calibration_derive import OPEN_VERDICT_BAND_LO_HZ
+from softae.analysis.eis.envelope import instrument_envelope
+from softae.analysis.eis.settings import DEFAULT_BLANK_OVER_FRAC, eis_settings
 from softae.workflows.commissioning import AcquiredSpectrum, derive_calibration
+
+# Where the unusable open's |Z| meets the ceiling: ~40 % of the judged band lies below it.
+_UNUSABLE_CROSSING_HZ = 2.2e3
 
 
 def _freqs(n: int = 45) -> np.ndarray:
@@ -31,13 +37,29 @@ def _usable_open(channel: int) -> AcquiredSpectrum:
 
 
 def _unusable_open(channel: int) -> AcquiredSpectrum:
-    # 0.5 pF crosses the configured 1.4456e8 Ohm ceiling at ~2.2 kHz, so ~40 % of the
-    # judged band (f >= 100 Hz) is over range: refused under both the configured
-    # blank_over_frac (0.35) and the code default (0.25). derive_calibration reads the
-    # configured envelope and gates, which this helper therefore relies on.
+    # The capacitance is derived from the *configured* [eis.instrument] z_max_ohm, read
+    # the way derive_calibration reads it, so |Z| crosses the ceiling at ~2.2 kHz and
+    # ~40 % of the judged band (f >= 100 Hz) is over range whatever the ceiling is set
+    # to. A fixed capacitance was pinned to one ceiling (0.5 pF for 1.4456e8 Ohm) and
+    # turned usable when the ceiling was raised. The fixture guard test below checks
+    # the fraction against the refusal threshold, so a gate change fails by name.
     f = _freqs()
-    return AcquiredSpectrum(channel, f, 1.0 / (1j * 2 * np.pi * f * 0.5e-12),
+    C = 1.0 / (2 * np.pi * _UNUSABLE_CROSSING_HZ * instrument_envelope().z_max_ohm)
+    return AcquiredSpectrum(channel, f, 1.0 / (1j * 2 * np.pi * f * C),
                             electrode_mode="two")
+
+
+def test_unusable_open_fixture_over_range_beyond_refusal_fraction():
+    acq = _unusable_open(3)
+    band = acq.freq_hz >= OPEN_VERDICT_BAND_LO_HZ
+    over = float(np.mean(np.abs(acq.Z[band]) > instrument_envelope().z_max_ohm))
+    refusal = max(eis_settings().gates.blank_over_frac, DEFAULT_BLANK_OVER_FRAC)
+
+    assert over > refusal + 0.02, (
+        f"_unusable_open is only {over:.0%} over the configured ceiling in the judged "
+        f"band, not clearly above the refusal fraction {refusal:.0%}: the fixture no "
+        "longer builds an unusable open, so the newest-wins tests below are vacuous. "
+        "Move _UNUSABLE_CROSSING_HZ up.")
 
 
 class TestOpenBlankNewestWins:

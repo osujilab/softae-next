@@ -3,8 +3,8 @@
 # re-validated after any hardware change. Staleness is by hardware_hash,
 # not by date: fixture drift is minimal, so there is no expiry.
 fixture_id = "mux16"
-hardware_hash = "1f1e245c892072c0"
-created_at = "2026-12-08T15:19:45"
+hardware_hash = "374cf84eea4cca72"
+created_at = "2026-12-08T19:07:16"
 channels_measured = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
 channels_assumed = [1, 2, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 26, 28, 29, 30, 31]
 z_min_ohm = 109.60589540190168
@@ -317,6 +317,11 @@ load = "capacitive"
 valid_decades = 1.0
 load_kind = ["resistive", "resistive", "capacitive", "capacitive", "capacitive", "resistive", "capacitive", "capacitive", "capacitive", "resistive", "resistive", "resistive", "resistive", "resistive", "capacitive", "capacitive", "capacitive", "capacitive", "capacitive", "capacitive", "resistive", "resistive", "capacitive", "capacitive", "capacitive", "resistive", "resistive", "capacitive", "resistive"]
 source_measurement_id = [4291, 4292, 3491, 3492, 4634, 3898, 4634, 3491, 3492, 4293, 4593, 4599, 4595, 3896, 4634, 3491, 3492, 3492, 3491, 4634, 3897, 4670, 3492, 3491, 4634, 4673, 4685, 4634, 4684]
+eps_corrected_deg = [0.2691305583753748, 0.1736871026099929, 3.771674125709395, 3.7717234542765357, 2.463837826944688, 0.21056721494726474, 1.9291087929626276, 2.1866779314898164, 2.197958123819706, 0.1647460062768027, 0.10187952988807969, 0.16739175842457368, 0.08147660225128812, 0.2335574928504616, 0.44492460982814963, 1.0251944561111799, 0.9064873137703602, 1.710199139376687, 1.119220676131563, 0.47461393083579984, 0.451903987166383, 0.5153356681950232, 4.535604852506634, 1.3443535645250433, 0.6603008690847003, 0.6265158775040388, 1.0500068482942828, 8.226019669167329, 5.047991006907928]
+correction_status = ["not_applied:window<3", "not_applied:window<3", "series_corrected", "series_corrected", "series_corrected", "not_applied:window<3", "series_corrected", "series_corrected", "series_corrected", "corrected", "corrected", "not_applied:window<3", "corrected", "corrected", "series_corrected", "series_corrected", "series_corrected", "series_corrected", "series_corrected", "series_corrected", "corrected", "corrected", "series_corrected", "series_corrected", "series_corrected", "corrected", "corrected", "series_corrected", "corrected"]
+c_parallel_F = [nan, nan, nan, nan, nan, nan, nan, nan, nan, 5.029791518389666e-11, 2.7678877012392112e-11, nan, 2.4562814942643422e-11, 7.470008283623986e-11, nan, nan, nan, nan, nan, nan, 8.021346596839061e-11, 1.2009686084434746e-11, nan, nan, nan, 1.2529582070305937e-11, 1.2595715132297676e-11, nan, 1.3667589231647e-11]
+current_steps = [18466502.685823377, 2030600.6061220393, 278318.16849011387, 276391.24002864206, 250677.789077278, 204119.62413581662, 64088.02003643563, 63534.5491259165, 63308.070087888205, 20347.35187799517, 20341.16144645392, 20317.450879949705, 20315.777098487502, 9338.728879035636, 6516.55670053346, 6301.246215383347, 6261.81417964341, 952.7365198805691, 837.0207498559696, 571.844234557229, 207.15092353199518, 91.20953168971354, 67.1347809169008, 56.17572021911921, 47.99895978123104, 43.06425090760379, 21.787984219331033, 11.160246904694265, 6.034762662648378]
+n_points = [27, 35, 3, 3, 2, 45, 10, 8, 8, 40, 44, 39, 48, 40, 10, 9, 9, 5, 6, 9, 21, 26, 7, 6, 5, 20, 16, 4, 12]
 
 [sources]
 blank_short = 4632

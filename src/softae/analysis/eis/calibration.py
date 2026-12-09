@@ -53,6 +53,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -465,10 +466,57 @@ class PhaseAccuracyTable:
     #:
     #: Provenance only — it gates nothing, so a ``-1`` never suppresses a floor.
     source_measurement_id: tuple[int, ...] = ()
+    #: The stray-corrected statistic per row, beside :attr:`eps_deg`, which stays the
+    #: **raw** one so an older reader sees what it always saw. Resistor rows: parallel
+    #: stray removed; capacitor rows: short-blank series pair removed
+    #: (``stray_corrected_phase_floor_spec.md`` §3). This and the four lists below are
+    #: all-or-nothing (:attr:`has_corrected`); empty means the asset predates them.
+    eps_corrected_deg: tuple[float, ...] = ()
+    #: ``corrected`` / ``series_corrected`` / ``not_applied:<reason>`` — "not applied"
+    #: is never spelled like "corrected and unchanged".
+    correction_status: tuple[str, ...] = ()
+    #: The parallel stray fitted on a resistor row (F); NaN on a capacitor row.
+    c_parallel_F: tuple[float, ...] = ()
+    #: Current-quantisation steps behind the row (a capacitor row: its bin's median).
+    current_steps: tuple[float, ...] = ()
+    #: Gated points behind the row.
+    n_points: tuple[int, ...] = ()
 
     @property
     def is_empty(self) -> bool:
         return not self.z_ohm or not self.eps_deg
+
+    @cached_property
+    def has_corrected(self) -> bool:
+        """Whether every row carries the corrected statistic *and* its provenance.
+
+        All-or-nothing like :attr:`has_load_kinds`, which it also requires: a corrected
+        ε without its row's class cannot be bracketed. A ragged list, a blank status or
+        a NaN corrected ε where the raw one is finite reads as False and says so — a
+        hole must not be filled by quietly dropping the row from a floor.
+
+        Cached per table (it is frozen), so the warning is logged once per loaded asset
+        rather than once per ``envelope()`` call, which is once per spectrum.
+        """
+        cols = {"eps_corrected_deg": self.eps_corrected_deg,
+                "correction_status": self.correction_status,
+                "c_parallel_F": self.c_parallel_F,
+                "current_steps": self.current_steps,
+                "n_points": self.n_points}
+        if not any(cols.values()):
+            return False
+        n = len(self.z_ohm)
+        ragged = n == 0 or any(len(col) != n for col in cols.values())
+        holes = not ragged and any(
+            raw == raw and not (corr == corr)
+            for raw, corr in zip(self.eps_deg, self.eps_corrected_deg))
+        blank = not ragged and not all(str(s).strip() for s in self.correction_status)
+        if ragged or holes or blank:
+            logger.warning("phase_table_corrected_ragged", n_rows=n, holes=holes,
+                           blank_status=blank,
+                           **{f"n_{k}": len(v) for k, v in cols.items()})
+            return False
+        return self.has_load_kinds
 
     @property
     def has_load_kinds(self) -> bool:

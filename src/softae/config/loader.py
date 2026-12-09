@@ -29,6 +29,38 @@ _DEFAULT_FILENAME = "softae_config.toml"
 _config: dict[str, Any] | None = None
 _config_path: Path | None = None
 _config_hash: str | None = None
+#: ``(path, config, hash)`` of the last load this process accepted: what a refused
+#: *re*-read of that same file falls back to (:func:`load`).
+_last_good: tuple[Path, dict[str, Any], str] | None = None
+
+
+class ConfigError(ValueError):
+    """A value in the config file, refused at load.
+
+    The channel a malformed file already uses: ``tomllib.TOMLDecodeError`` is also a
+    ``ValueError`` raised out of :func:`load`, so every entry point reacts to this one
+    exactly as it reacts to a syntax error — its first load raises and it stops.
+    Nothing is cached, so no later ``load()`` answers with the refused value.
+    """
+
+
+def _refuse_unknown_values(config: dict[str, Any], path: Path) -> None:
+    """:class:`ConfigError` for a value the code would otherwise have to guess at.
+
+    ``[eis] phase_floor_statistic`` (stray_corrected_phase_floor_spec §5.2): its one job
+    is to say which phase-floor statistic is trusted, so a typo stops the process rather
+    than choosing one. The allowed set lives with the selector, not here.
+    """
+    eis = config.get("eis")
+    if not isinstance(eis, dict) or "phase_floor_statistic" not in eis:
+        return
+    from softae.analysis.eis.settings import check_phase_floor_statistic
+
+    try:
+        check_phase_floor_statistic(eis["phase_floor_statistic"])
+    except ValueError as exc:
+        raise ConfigError(f"{exc} (in {path}). Correct it, or delete the line for the "
+                          f"default 'raw'.") from None
 
 
 def _find_config_file(explicit_path: str | Path | None = None) -> Path:
@@ -75,8 +107,16 @@ def load(path: str | Path | None = None, *, reload: bool = False) -> dict[str, A
     -------
     dict
         The parsed configuration dictionary.
+
+    Raises
+    ------
+    ConfigError
+        A value is refused (:func:`_refuse_unknown_values`). Nothing is cached — except
+        when a running process *re*-reads the file it already loaded (the ``save_*``
+        helpers below do, after writing): it keeps the config it started with, and the
+        caller still gets the refusal.
     """
-    global _config, _config_path, _config_hash
+    global _config, _config_path, _config_hash, _last_good
     if _config is not None and not reload:
         return _config
 
@@ -86,8 +126,20 @@ def load(path: str | Path | None = None, *, reload: bool = False) -> dict[str, A
     raw = resolved.read_bytes()
     _config_path = resolved
     _config_hash = hashlib.sha256(raw).hexdigest()
-    _config = tomllib.loads(raw.decode("utf-8"))
-
+    parsed = tomllib.loads(raw.decode("utf-8"))
+    try:
+        _refuse_unknown_values(parsed, resolved)
+    except ConfigError as exc:
+        kept = reload and _last_good is not None and _last_good[0] == resolved
+        if kept:
+            _config_path, _config, _config_hash = _last_good
+        else:
+            _config = None
+        logger.error("config_refused", path=str(resolved), error=str(exc),
+                     kept_running_config=kept)
+        raise
+    _config = parsed
+    _last_good = (resolved, parsed, _config_hash)
     return _config
 
 

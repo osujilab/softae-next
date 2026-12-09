@@ -28,10 +28,18 @@ spectrum outright. ``softae_config.toml`` carries the measurement: on 515 stored
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
+
+from softae.analysis.eis.envelope import (
+    PHASE_FLOOR_STATISTIC_RAW,
+    PHASE_FLOOR_STATISTICS,
+)
+from softae.config import loader
+from softae.config.loader import ConfigError
 
 logger = structlog.get_logger(__name__)
 
@@ -233,6 +241,9 @@ class EISSettings:
     objective: str = "auto"
     gates: GateSettings = GateSettings()
     fixture: FixtureSettings = FixtureSettings()
+    #: ``[eis] phase_floor_statistic``, validated here so a typo is refused wherever
+    #: ``[eis]`` is parsed. Selection itself happens in ``CalibrationSet.envelope()``.
+    phase_floor_statistic: str = PHASE_FLOOR_STATISTIC_RAW
 
     @property
     def is_gated(self) -> bool:
@@ -250,20 +261,73 @@ class EISSettings:
                 f"{self.gates.describe()} {self.fixture.describe()}")
 
 
+def _eis_section() -> Mapping[str, Any]:
+    """``[eis]`` from the loaded config; empty when the config cannot be read.
+
+    A value the loader *refused* is not "cannot be read": its ``ConfigError`` passes
+    through, so a refusal is never answered with the defaults of a missing file.
+    """
+    try:
+        return loader.load().get("eis", {}) or {}
+    except ConfigError:
+        raise
+    except Exception:
+        return {}
+
+
+def check_phase_floor_statistic(value: Any) -> str:
+    """*value* normalised, or ``ValueError`` naming the key, the value and the choices.
+
+    The strict check: the config loader refuses the file with it
+    (``softae.config.loader.ConfigError``), and ``CalibrationSet.envelope`` raises it on
+    an explicit ``statistic=`` argument, which is a caller's bug.
+    """
+    stat = str(value).strip().lower()
+    if stat not in PHASE_FLOOR_STATISTICS:
+        raise ValueError(
+            f"[eis] phase_floor_statistic = {value!r} is not one of "
+            f"{' or '.join(repr(s) for s in PHASE_FLOOR_STATISTICS)}")
+    return stat
+
+
+def phase_floor_statistic(config: Mapping[str, Any] | None = None) -> str:
+    """Read ``[eis] phase_floor_statistic`` — ``raw`` when absent.
+
+    An unknown value in the config **file** never reaches here: the loader refuses the
+    file at load (spec §5.2). A mapping handed in directly never passed the loader, so
+    an unknown value there falls back to ``raw`` with a warning, as ``engine`` and
+    ``objective`` do below: raw is then both what runs and what the envelope records,
+    so no correction is reported that did not run, and the rest of ``[eis]`` parses as
+    written. Raising instead would reach callers that catch everything and answer
+    with every default at once — engine, objective, fixture and σ together.
+
+    **Unhashed** on purpose: ``hardware_hash`` covers ``eis.instrument``, not top-level
+    ``[eis]``, so flipping it is a config edit, not a re-derive.
+    """
+    section = _eis_section() if config is None else config
+    if not isinstance(section, Mapping):
+        section = {}
+    value = section.get("phase_floor_statistic", PHASE_FLOOR_STATISTIC_RAW)
+    try:
+        return check_phase_floor_statistic(value)
+    except ValueError as exc:
+        logger.warning("phase_floor_statistic_unknown", value=repr(value),
+                       known=PHASE_FLOOR_STATISTICS, used=PHASE_FLOOR_STATISTIC_RAW,
+                       msg=f"{exc}; not from a loaded config file, so raw is used and "
+                           f"recorded")
+        return PHASE_FLOOR_STATISTIC_RAW
+
+
 def eis_settings(config: dict[str, Any] | None = None) -> EISSettings:
     """Read ``[eis]`` and ``[eis.gates]`` — the single parse point for both.
 
     An unknown engine name falls back to ``legacy`` with a warning rather than
     raising: a typo in a config file must not stop a campaign that would otherwise
-    have run exactly as it always has.
+    have run exactly as it always has. ``phase_floor_statistic`` is the exception: the
+    loader refuses it in the file — see :func:`phase_floor_statistic`.
     """
     if config is None:
-        try:
-            from softae.config import loader
-
-            config = loader.load().get("eis", {}) or {}
-        except Exception:
-            config = {}
+        config = _eis_section()
 
     gates_cfg = config.get("gates", {}) or {}
     fixture_cfg = config.get("fixture", {}) or {}
@@ -314,6 +378,7 @@ def eis_settings(config: dict[str, Any] | None = None) -> EISSettings:
     return EISSettings(
         engine=engine,
         objective=objective,
+        phase_floor_statistic=phase_floor_statistic(config),
         fixture=FixtureSettings(
             mode=fixture_mode,
             fixture_id=str(fixture_cfg.get("fixture_id", "default")).strip() or "default",

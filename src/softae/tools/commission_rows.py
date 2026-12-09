@@ -159,21 +159,21 @@ def _load_role_spectra(
     """
     import numpy as np
 
-    from softae.workflows.commissioning import AcquiredSpectrum
+    from softae.workflows.commissioning import AcquiredSpectrum, excitation_from_params
 
     out: dict[str, list] = {}
     nominals: dict[str, float] = {}
     seen_modes: dict[str, set[str]] = {}
     rows = store._conn.execute(
         "SELECT measurement_id, channel, role, eis_file_path, nominal_value, "
-        "electrode_mode "
+        "electrode_mode, eis_params_json "
         "FROM measurements "
         f"WHERE {_FIXTURE_ROWS} AND invalid_reason IS NULL "
         "ORDER BY measurement_id",
         (fixture_id,),
     ).fetchall()
 
-    for mid, channel, role, rel_path, nominal, mode in rows:
+    for mid, channel, role, rel_path, nominal, mode, params in rows:
         mode = str(mode or "unknown")
         if nominal is not None:
             # Last one wins — but only as the fallback for acquisitions that recorded
@@ -192,6 +192,9 @@ def _load_role_spectra(
             nominal=float(nominal) if nominal is not None else None,
             electrode_mode=mode,
             measurement_id=int(mid),
+            # The read's own excitation, so its step counts — in the derive's columns
+            # and in the marking check alike — are taken at what it ran at.
+            excitation_V=excitation_from_params(params),
         ))
 
     modes = {role: (next(iter(seen)) if len(seen) == 1 else "mixed")

@@ -619,7 +619,7 @@ def main(argv: "Sequence[str] | None" = None) -> int:
     from softae.core import project_arg
     from softae.core.campaign_spec_io import load_campaign_spec
     from softae.core.task_catalog import TaskCatalog
-    from softae.tools import use_utf8_console
+    from softae.tools import refuse_bad_config, use_utf8_console
 
     use_utf8_console()
     parser = argparse.ArgumentParser(prog="softae.core.final_check")
@@ -628,6 +628,9 @@ def main(argv: "Sequence[str] | None" = None) -> int:
     parser.add_argument("--yes", "-y", action="store_true")
     parser.add_argument("--width", type=int, default=80)
     args = parser.parse_args(argv)
+    # Before anything is read: every section below runs under `_try`, which would
+    # render a refused config as defaults rather than stop.
+    refuse_bad_config()
     # Exit 2, argparse's usage code: 3 keeps its one meaning, "do not proceed".
     project = project_arg.given_or_exit(
         args.project, exit_code=2, absent_means=project_arg.UNCHECKED_ABSENT)

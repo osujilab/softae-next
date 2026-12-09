@@ -525,7 +525,7 @@ def test_derive_marking_check_many_steps_line_unchanged(store, saved, capsys):
 
 def test_derive_marking_check_excitation_from_row_params(
         store, saved, capsys, marking_log):
-    from softae.tools.commission_marking import _excitation_V
+    from softae.workflows.commissioning import excitation_from_params as _excitation_V
 
     at_100 = store.add("reference_r", 3, _resistor(1e9), nominal=1e9,
                        params={"mv_ac": 100})

@@ -31,7 +31,6 @@ Imports only :mod:`softae.tools.commission_common`, never the hub.
 
 from __future__ import annotations
 
-import json
 import math
 from typing import Any
 
@@ -48,7 +47,8 @@ from softae.analysis.eis.reference_parallel import (
     step_resolution_pct,
 )
 from softae.tools.commission_common import logger
-from softae.workflows.commissioning import resolve_nominal
+from softae.tools.commission_floor_report import print_floor_report
+from softae.workflows.commissioning import recorded_excitation_V, resolve_nominal
 
 _ROLES = ("blank_load", "reference_r", "reference_cap")
 _OVERRIDE_FLAG = {"blank_load": "--nominal-load", "reference_r": "--nominal-r",
@@ -63,29 +63,19 @@ _STEP_NOTE_BELOW = 50
 #: while reads spread across steps scattered 1.0-2.9 % on 1.1-4.6 % steps.
 _PINNED_FRACTION_OF_STEP = 0.25
 
-#: ``measurement_id -> (nominal_uncertainty_pct, excitation_V)``; None where not recorded.
-Recorded = dict[int, tuple[float | None, float | None]]
-
-
-def _excitation_V(params_json: Any) -> float | None:
-    """The row's ac excitation in volts from its ``eis_params_json`` ``mv_ac``; None
-    when absent, unparseable, or not a finite positive number."""
-    try:
-        mv = float(json.loads(params_json or "{}").get("mv_ac"))
-    except (TypeError, ValueError, AttributeError):
-        return None
-    return mv / 1000.0 if math.isfinite(mv) and mv > 0 else None
+#: ``measurement_id -> nominal_uncertainty_pct``; None where not entered.
+Recorded = dict[int, float | None]
 
 
 def _recorded_uncertainty(store: Any, ids: list[int]) -> Recorded:
-    """Each row's entered ± and recorded excitation, in one query."""
+    """Each row's entered ±, in one query. Its excitation is not read here: the row
+    loader put it on the acquisition, where the derive reads it too."""
     if not ids:
         return {}
     rows = store._conn.execute(
-        "SELECT measurement_id, nominal_uncertainty_pct, eis_params_json FROM measurements "
+        "SELECT measurement_id, nominal_uncertainty_pct FROM measurements "
         f"WHERE measurement_id IN ({', '.join('?' * len(ids))})", ids).fetchall()
-    return {int(mid): (None if u is None else float(u), _excitation_V(params))
-            for mid, u, params in rows}
+    return {int(mid): None if u is None else float(u) for mid, u in rows}
 
 
 def _uncertainty(role: str, source: str, recorded: float | None) -> tuple[float | None, str]:
@@ -231,15 +221,14 @@ def _row(role: str, acq: Any, cal: Any, nominals: dict[str, float],
                     channel=ch, electrode_mode=mode, not_judged="electrode_mode_refused")
         return f"not judged — refused by derive (electrode mode '{mode}')"
     v, source = resolve_nominal(role, acq, nominals, overrides)
-    entered_u, excitation_V = recorded.get(mid, (None, None))
-    u, why = _uncertainty(role, source, entered_u)
+    u, why = _uncertainty(role, source, recorded.get(mid))
     fields: dict = {"measured": None}
     if v is None or not v > 0:
         text = "no entered value — nothing to compare"
     elif role == "reference_cap":
         text, fields = _capacitor(acq, v, u, why, cal.C_stray_F.get(ch))
     else:
-        text, fields = _resistor(acq, v, u, why, excitation_V)
+        text, fields = _resistor(acq, v, u, why, recorded_excitation_V(acq))
     logger.info("commissioning_marking_check", measurement_id=mid, role=role,
                 channel=ch, nominal=v, nominal_source=source,
                 nominal_uncertainty_pct=u,
@@ -275,7 +264,8 @@ def _marking_check(store: Any, artifacts: dict[str, list], cal: Any,
 def _print_marking_check(store: Any, artifacts: dict[str, list], cal: Any,
                          nominals: dict[str, float],
                          overrides: dict[str, float]) -> None:
-    """One line per reference acquisition; nothing at all when there are none.
+    """One line per reference acquisition; nothing at all when there are none. Then
+    the phase-floor report (:mod:`softae.tools.commission_floor_report`).
 
     Never raises an ``Exception``: it runs before the asset is saved and derives
     nothing, so a failure here costs one line, never the calibration.
@@ -287,3 +277,6 @@ def _print_marking_check(store: Any, artifacts: dict[str, list], cal: Any,
                        error=f"{type(exc).__name__}: {exc}")
         print(f"Marking check unavailable ({type(exc).__name__}: {exc}); the derive "
               f"itself is unaffected.")
+    # The stray-corrected floor report rides on derive's one informational hook, with
+    # its own guard, so neither block's failure can hide the other.
+    print_floor_report(cal, artifacts)
