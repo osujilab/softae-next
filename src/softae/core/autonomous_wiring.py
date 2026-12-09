@@ -2311,8 +2311,10 @@ def _report_sigma_mode(report: Any) -> str:
 
     ``""`` means *never asked* — a report that does not exist — and is
     deliberately the same absence :attr:`RoundFit.sigma_mode` documents, not a
-    fifth state alongside ``value`` / ``bound`` / ``bound_unqualified`` /
-    ``unavailable`` (``SUBAGENT_RULES.md`` §3.1(a)).
+    sixth state alongside ``value`` / ``bound`` / ``bound_unqualified`` /
+    ``unavailable`` / ``not_judged`` (``SUBAGENT_RULES.md`` §3.1(a)).
+    ``not_judged`` is the fifth: the spectrum is bad data by the classifier's ruled
+    family, so neither a value nor a bound is stated — relayed verbatim like the rest.
     """
     sigma = getattr(report, "sigma", None)
     mode = getattr(sigma, "mode", None)

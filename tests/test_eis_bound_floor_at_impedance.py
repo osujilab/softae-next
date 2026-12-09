@@ -41,10 +41,12 @@ from softae.analysis.eis.report import (
     ARC_OPEN_CEILING,
     SigmaCeiling,
     decide_report_mode,
+    headroom_numerator,
     sigma_loss_ceiling,
 )
 from softae.analysis.eis.settings import EISSettings, GateSettings
 from tests.eis_synthetic import as_eis_result
+from tests.support.eis_numerator_spectra import numerator_spectrum
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -102,21 +104,9 @@ def _ladder_short_of(env, z_ohm: float = PAST_LADDER_FILM_OHM):
     return cut
 
 
-def _spectrum_at(z_med_ohm: float, tand: float, n: int = 41) -> tuple:
-    """A constant-``tan δ`` sweep whose median ``|Z|`` is exactly *z_med_ohm*.
-
-    The same construction as ``tests/test_eis_phase_floor_rows.py``: ``tan δ`` is
-    invariant under a real rescaling, so the numerator the decision divides is *tand*.
-    """
-    freq = np.logspace(0.0, 5.0, n)
-    w = 2.0 * np.pi * freq
-    Z = 1.0 / (tand * w * 1e-10 + 1j * w * 1e-10)
-    return freq, Z * (z_med_ohm / float(np.median(np.abs(Z))))
-
-
-def _decide_and_ceil(env, z_med_ohm: float, headroom: float):
-    eps_deg = env.floor_at(z_med_ohm).eps_deg
-    freq, Z = _spectrum_at(z_med_ohm, headroom * math.tan(math.radians(eps_deg)))
+def _decide_and_ceil(env, z_ohm: float, headroom: float):
+    eps_deg = env.floor_at(z_ohm).eps_deg
+    freq, Z = numerator_spectrum(z_ohm, headroom * math.tan(math.radians(eps_deg)))
     decision = decide_report_mode(freq, Z, envelope=env, cell=CELL)
     ceiling = sigma_loss_ceiling(freq, Z, envelope=env, cell=CELL, decision=decision)
     return freq, Z, decision, ceiling
@@ -125,8 +115,8 @@ def _decide_and_ceil(env, z_med_ohm: float, headroom: float):
 # ── O1: the ceiling never sits under the reading ─────────────────────────────────
 
 
-@pytest.mark.parametrize("z_med", PROBE_Z_OHM)
-def test_sigma_loss_ceiling_any_bound_headroom_covers_measured_loss(z_med):
+@pytest.mark.parametrize("z_lookup", PROBE_Z_OHM)
+def test_sigma_loss_ceiling_any_bound_headroom_covers_measured_loss(z_lookup):
     """For every headroom a bound can carry, the ceiling is at or above the reading.
 
     Two forms of "the measured loss" are checked, and the ceiling clears both: the
@@ -136,17 +126,17 @@ def test_sigma_loss_ceiling_any_bound_headroom_covers_measured_loss(z_med):
     """
     env = _committed().envelope()
     for h in BOUND_HEADROOMS:
-        freq, Z, decision, ceiling = _decide_and_ceil(env, z_med, h)
+        freq, Z, decision, ceiling = _decide_and_ceil(env, z_lookup, h)
 
-        assert decision.mode in BOUND_MODES, (z_med, h)
+        assert decision.mode in BOUND_MODES, (z_lookup, h)
         assert decision.headroom == pytest.approx(h, rel=1e-9)
-        assert ceiling.basis == "loss_at_numerator", (z_med, h, ceiling.reason)
+        assert ceiling.basis == "loss_at_numerator", (z_lookup, h, ceiling.reason)
         i = int(np.flatnonzero(freq == ceiling.f_hz)[0])
         omega = 2.0 * math.pi * ceiling.f_hz
         reading = K * decision.headroom * decision.floor_tand * omega * ceiling.c_farad
         conductance = K * float((1.0 / Z[i]).real)
-        assert ceiling.value >= reading, (z_med, h)
-        assert ceiling.value >= conductance, (z_med, h)
+        assert ceiling.value >= reading, (z_lookup, h)
+        assert ceiling.value >= conductance, (z_lookup, h)
         assert ceiling.value == pytest.approx(
             K * math.tan(math.atan(decision.headroom * decision.floor_tand)
                          + ceiling.eps_rad) * omega * ceiling.c_farad, rel=1e-12)
@@ -155,19 +145,19 @@ def test_sigma_loss_ceiling_any_bound_headroom_covers_measured_loss(z_med):
 # ── O2 (Step A): one floor for label and ceiling ────────────────────────────────
 
 
-@pytest.mark.parametrize("z_med", PROBE_Z_OHM)
-def test_sigma_loss_ceiling_label_and_ceiling_record_one_floor(z_med):
+@pytest.mark.parametrize("z_lookup", PROBE_Z_OHM)
+def test_sigma_loss_ceiling_label_and_ceiling_record_one_floor(z_lookup):
     """The floor recorded on the decision and on the ceiling is the same floor."""
     env = _committed().envelope()
-    _f, _Z, decision, ceiling = _decide_and_ceil(env, z_med, 0.5)
-    at = env.floor_at(z_med)
+    _f, _Z, decision, ceiling = _decide_and_ceil(env, z_lookup, 0.5)
+    at = env.floor_at(z_lookup)
 
     assert decision.floor_eps_deg == at.eps_deg
     assert ceiling.eps_rad == math.radians(decision.floor_eps_deg)
     assert ceiling.eps_row_ids == decision.floor_row_ids == at.rows_used
     assert ceiling.eps_anchor_ohm == decision.floor_z_anchor_ohm == at.z_anchor_ohm
     assert ceiling.eps_z_ohm == decision.z_lookup_ohm
-    assert decision.z_lookup_ohm == pytest.approx(z_med, rel=1e-9)
+    assert decision.z_lookup_ohm == pytest.approx(z_lookup, rel=1e-9)
     # Every deciding row is a resistor: the ceiling inherits T11.41 through the label.
     kinds = {row.source_measurement_id: row.load_kind for row in env.phase_rows}
     assert {kinds[mid] for mid in ceiling.eps_row_ids} == {"resistive"}
@@ -190,8 +180,9 @@ def test_engine_ceiling_and_label_share_one_floor_on_committed_asset():
     """Through ``analyze_spectrum``: R = 1e6 Ω ∥ C = 1e-10 F on the committed envelope.
 
     ``upper_bound / (K·ω*·C(ω*))`` recovers ``tan(δ* + ε)``, and ε is the floor at the
-    survivors' median ``|Z|`` — the label's — not the headline. No fixture correction,
-    so the surviving points are the sweep's own and ``C(ω*)`` can be recomputed here.
+    survivors' headroom-numerator ``|Z|`` — the label's — not the headline (the median
+    ``|Z|`` until the admission wave, spec §4). No fixture correction, so the surviving
+    points are the sweep's own and ``C(ω*)`` can be recomputed here.
     """
     env = _committed().envelope()
     freq = np.logspace(0.0, 5.0, 41)
@@ -205,9 +196,10 @@ def test_engine_ceiling_and_label_share_one_floor_on_committed_asset():
 
     assert s.is_bound and s.upper_bound_basis == "loss_at_numerator"
     mask = np.asarray(report.mask, dtype=bool)
-    z_med = float(np.median(np.abs(Z[mask])))
-    eps_deg = env.floor_at(z_med).eps_deg
+    num = headroom_numerator(freq[mask], Z[mask])
+    eps_deg = env.floor_at(num.z_ohm).eps_deg
     assert s.upper_bound_eps_deg == pytest.approx(eps_deg, rel=1e-12)
+    assert num.f_hz == pytest.approx(s.numerator_f_hz, rel=1e-12)
     i = int(np.flatnonzero(np.isclose(freq, s.numerator_f_hz, rtol=1e-12))[0])
     omega = 2.0 * math.pi * freq[i]
     c_app = 1.0 / (omega * abs(Z[i].imag))
@@ -222,7 +214,7 @@ def test_engine_ceiling_and_label_share_one_floor_on_committed_asset():
 
 
 def test_sigma_loss_ceiling_past_ladder_unavailable_names_impedance():
-    """``z_med`` beyond the top resistor row's decade: unavailable, never K/Z_max.
+    """The lookup ``|Z|`` beyond the top resistor row's decade: unavailable, never K/Z_max.
 
     Production-shaped: the decision is ``decide_report_mode``'s own no-floor exit.
     CONTROL: ``K/Z_max`` is finite here, so the magnitude basis was available and
@@ -232,7 +224,7 @@ def test_sigma_loss_ceiling_past_ladder_unavailable_names_impedance():
     env = cal.envelope()
     top = max(r[0] for r in _resistor_rows(cal))
     z_med = top * 10.0 ** (env.phase_noise_valid_decades + 0.5)
-    freq, Z = _spectrum_at(z_med, 0.05)
+    freq, Z = numerator_spectrum(z_med, 0.05)
     assert math.isfinite(K / env.z_max_ohm)
 
     decision = decide_report_mode(freq, Z, envelope=env, cell=CELL)
@@ -294,10 +286,23 @@ def _closed_arc_past_ladder(R_ohm: float) -> tuple:
     return freq, 1.0 / (1.0 / R_ohm + 1j * 2.0 * np.pi * freq * C)
 
 
+#: The closed arc whose headroom NUMERATOR lies past the ladder cut at
+#: :data:`PAST_LADDER_FILM_OHM`. Since the admission wave (spec §4) the floor is looked up
+#: at the numerator's ``|Z|`` — the arc's high-f end, ``R/2.33`` here — so a 1.3e8 Ω arc
+#: (numerator 5.6e7 Ω) now sits inside that ladder's band and states a value. 3e8 Ω puts
+#: the numerator at 1.29e8 Ω, past the 9.75e7 Ω edge, and every point under ``z_max``.
+PAST_LADDER_ARC_OHM = 3.0e8
+
+
+def _survivor_numerator_z(report, freq, Z) -> float:
+    mask = np.asarray(report.mask, dtype=bool)
+    return headroom_numerator(freq[mask], Z[mask]).z_ohm
+
+
 def test_engine_past_ladder_closed_arc_report_carries_reason_and_text_says_it():
     """Ruling O3 at the operator's eye level, through the real ``analyze_spectrum``.
 
-    A 1.3e8 Ω film past the ladder (cut short of it since 2026-12-08, see
+    A film whose numerator lies past the ladder (cut short of it since 2026-12-08, see
     :func:`_ladder_short_of`): the reason names the impedance and the ladder's top,
     rides on the report, renders in words — never ``≲ nan`` — and reaches
     ``quality.issues`` as ``ceiling_unstated``.
@@ -307,21 +312,21 @@ def test_engine_past_ladder_closed_arc_report_carries_reason_and_text_says_it():
     env = _ladder_short_of(_committed().envelope())
     top = _ladder_top(env)
     edge = top * 10.0 ** env.phase_noise_valid_decades
-    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_ARC_OHM)
 
     report = analyze_spectrum(
         as_eis_result(freq, Z), cell=CELL, envelope=env,
         settings=EISSettings(engine="gated", gates=GateSettings(enabled=False)),
         correction=FixtureCorrection(), regime=RegimeSettings(enabled=False))
     s = report.sigma
-    z_med = float(np.median(np.abs(Z[np.asarray(report.mask, dtype=bool)])))
+    z_num = _survivor_numerator_z(report, freq, Z)
     text = s.as_text()
 
-    assert edge < z_med < env.z_max_ohm, "premise: past the ladder, inside the window"
+    assert edge < z_num < env.z_max_ohm, "premise: past the ladder, inside the window"
     assert report.fit.arc_closure.state != "open", "premise: refusal (a) did not fire"
     assert s.mode == "bound_unqualified" and s.upper_bound_basis == "unavailable"
     assert math.isnan(s.upper_bound)
-    assert f"|Z| {z_med:.3g} Ω: past the resistor ladder" in s.upper_bound_reason
+    assert f"|Z| {z_num:.3g} Ω: past the resistor ladder" in s.upper_bound_reason
     assert f"top row is {top:.3g} Ω" in s.upper_bound_reason
     assert "≲ nan" not in text and "nan" not in text.lower()
     assert text.startswith("σ: bound, no ceiling stated — " + s.upper_bound_reason)
@@ -367,7 +372,7 @@ def test_analyze_spectrum_past_ladder_bound_headroom_names_lookup_without_floor(
     """Ruling O3's bound: the decision says where the floor was looked up and that none
     applied; the reason stays on the sigma report beside the basis it explains. On the
     ladder cut short of the film (:func:`_ladder_short_of`), since 2026-12-08."""
-    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_ARC_OHM)
     report = _engine(freq, Z, _ladder_short_of(_committed().envelope()))
     s, h = report.sigma, report.headroom
 
@@ -379,7 +384,7 @@ def test_analyze_spectrum_past_ladder_bound_headroom_names_lookup_without_floor(
 
 
 def test_engine_inside_ladder_closed_arc_states_a_ceiling_no_reason():
-    """POSITIVE CONTROL for the test above: the same arc a decade lower sits inside the
+    """POSITIVE CONTROL for the test above: the same arc shape, lower, sits inside the
     ladder, so a loss ceiling IS stated — the past-ladder outcome is the impedance's
     doing, not the shape's. On the cut ladder the tests above use, and on the committed
     one, so the control holds for the envelope it controls."""
@@ -398,24 +403,25 @@ def test_engine_committed_asset_ladder_reaches_window_top_states_a_ceiling():
     """What the committed asset itself now says, 2026-12-08: no past-ladder window.
 
     That re-derive's top resistor row (3.17e8 Ω) IS ``z_max``, so the band a decade above
-    it lies wholly above the magnitude window, and the 1.3e8 Ω film the tests above put
-    past a cut ladder is bracketed here and gets a stated loss ceiling. If a re-derive
-    re-opens a gap, this goes red — and the cut-ladder tests can return to the asset.
+    it lies wholly above the magnitude window, and the arc the tests above put past a cut
+    ladder (:data:`PAST_LADDER_ARC_OHM`) is bracketed here and gets a stated loss
+    ceiling. If a re-derive re-opens a gap, this goes red — and the cut-ladder tests can
+    return to the asset.
     """
     cal = _committed()
     env = cal.envelope()
     top = max(r[0] for r in _resistor_rows(cal))
-    freq, Z = _closed_arc_past_ladder(PAST_LADDER_FILM_OHM)
+    freq, Z = _closed_arc_past_ladder(PAST_LADDER_ARC_OHM)
 
     report = _engine(freq, Z, env)
     s, h = report.sigma, report.headroom
-    z_med = float(np.median(np.abs(Z[np.asarray(report.mask, dtype=bool)])))
+    z_num = _survivor_numerator_z(report, freq, Z)
 
     assert top == env.z_max_ohm
     assert top * 10.0 ** env.phase_noise_valid_decades > env.z_max_ohm
-    assert env.floor_at(z_med).in_band is True
+    assert env.floor_at(z_num).in_band is True
     assert s.is_bound and s.upper_bound_basis == "loss_at_numerator"
-    assert s.upper_bound_reason == "" and h.floor_row_ids == env.floor_at(z_med).rows_used
+    assert s.upper_bound_reason == "" and h.floor_row_ids == env.floor_at(z_num).rows_used
 
 
 def _bound_log_reasons(monkeypatch, envelope, freq, Z) -> list[str]:
@@ -435,7 +441,7 @@ def test_decide_report_mode_no_floor_exit_log_reason_distinguishes_two_causes(mo
     env = cal.envelope()
     top = max(r[0] for r in _resistor_rows(cal))
     past = top * 10.0 ** (env.phase_noise_valid_decades + 0.5)
-    freq, Z = _spectrum_at(past, 0.05)
+    freq, Z = numerator_spectrum(past, 0.05)
 
     unmeasured = _bound_log_reasons(
         monkeypatch, replace(env, phase_noise_measured=False), freq, Z)
@@ -452,7 +458,7 @@ def test_sigma_loss_ceiling_unmeasured_envelope_eps_still_magnitude_ceiling():
     """The one route to ``magnitude_ceiling`` survives Step A: envelope ε unmeasured."""
     env = replace(_committed().envelope(), phase_noise_deg=float("nan"))
     assert math.isnan(env.eps_rad)
-    freq, Z = _spectrum_at(1.0e6, 0.05)
+    freq, Z = numerator_spectrum(1.0e6, 0.05)
 
     decision = decide_report_mode(freq, Z, envelope=env, cell=CELL)
     ceiling = sigma_loss_ceiling(freq, Z, envelope=env, cell=CELL, decision=decision)

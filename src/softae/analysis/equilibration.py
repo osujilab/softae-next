@@ -1351,8 +1351,8 @@ class RoundFit:
     #: (``SUBAGENT_RULES.md`` §3.1(a)).
     n_points_dropped: int | None = None
     #: ``SigmaReport.mode`` this round's σ came from — ``value`` / ``bound`` /
-    #: ``bound_unqualified`` / ``unavailable`` — and ``""`` on a feeder that
-    #: never asked, on ``basis``' stated precedent. A bound is a legitimate
+    #: ``bound_unqualified`` / ``unavailable`` / ``not_judged`` — and ``""`` on a
+    #: feeder that never asked, on ``basis``' stated precedent. A bound is a legitimate
     #: scientific result and *not* a number, so the σ beside it is ``None``
     #: either way; this field is the only thing that says which of the two
     #: ``None``\ s it was.
@@ -1361,7 +1361,10 @@ class RoundFit:
     #: today — T11.15 routes it through the legacy engine, which builds only
     #: ``unavailable`` or ``value`` — and kept for provenance and for the feeders
     #: that can still produce it (``eis-validate``'s gated-engine path, or a
-    #: campaign path that later re-admits bound mode).
+    #: campaign path that later re-admits bound mode). ``not_judged`` (bad-data
+    #: regime U: neither a value nor a bound) is gated-engine only and likewise
+    #: unreachable there: its report carries no film basis, so the film route
+    #: falls back to the legacy fit.
     sigma_mode: str = ""
     #: ``report.quality.verdict`` verbatim, and ``""`` on a feeder that never
     #: asked. Spelled apart from :attr:`sigma_mode` because the two answer

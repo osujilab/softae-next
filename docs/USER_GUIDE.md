@@ -599,6 +599,8 @@ if report.sigma.mode == "value":
     print(report.sigma.value)                     # S/cm
 elif report.sigma.mode in ("bound", "bound_unqualified"):
     print(report.sigma.upper_bound)               # σ ≤ this; NaN = no ceiling stated
+elif report.sigma.mode == "not_judged":
+    print(report.sigma.as_text())                 # bad-data spectrum: no value, no bound
 else:                                             # "unavailable"
     print("no thickness, rejected, or (regime A) only a lower bound")
 
@@ -608,7 +610,8 @@ obs = sigma_observation(report)   # obs.kind: "value" | "upper_bound" | "lower_b
 print(obs.kind, obs.reported, obs.lower, obs.regime, obs.admitted, obs.classified)
 ```
 
-Always check `report.sigma.mode` before reading `.value`. What the three kinds mean, and which
+Always check `report.sigma.mode` before reading `.value`: of the five modes only `value` fills it,
+and `not_judged` states neither a value nor a bound. What the three kinds mean, and which
 are admitted, is in [§14 *Regime-aware sigma*](#regime-aware-sigma-and-bounds); how to read a
 bound, in [§14 *Reading a sigma upper bound*](#reading-a-sigma-upper-bound).
 
@@ -762,7 +765,7 @@ auto_save_eis = true
 | `experiments` | Run lifecycle — name, start/end, status, config hash, notes |
 | `measurements` | Per-channel raw-data paths, `modality`, `payload_path`/`payload_format`, `sample_uuid` |
 | `conditions` | Environmental snapshots (formulation, processing, measurement, anneal) |
-| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg`; the stated σ claim (`sigma_kind` and its siblings); which phase floor decided the label (`floor_source`: `sweep`, `regime_a_plateau`, `regime_b`, `none`, `unlabelled`; NULL = not recorded) and, for a bound, its ceiling ([§14](#which-floor-decided-the-label)); which fixture calibration the analysis used (`calibration_state`, below) |
+| `fit_results` | Fit parameters, plus `arc_state`, `arc_f_peak_hz`, `arc_f_low_hz`, `arc_phase_low_deg`; the stated σ claim (`sigma_kind` and its siblings); which phase floor decided the label (`floor_source`: `sweep`, `regime_a_plateau`, `regime_b`, `none`, `unlabelled`; NULL = not recorded) and, for a bound, its ceiling ([§14](#which-floor-decided-the-label)); which fixture calibration the analysis used (`calibration_state`, below); the value-admission record (`judgement`, the record-only `conductance_check`, the floor's lookup basis and statistic, [§14](#which-floor-decided-the-label)) |
 | `formulations` | Dispense volumes, deposit area + thickness provenance, `sample_uuid` |
 | `electrode_occupancy` | Spent wells per `(board_id, electrode)`, `sample_uuid` |
 | `arrhenius_results` | Per-series E_a and σ₀ |
@@ -1658,7 +1661,9 @@ numbers) and a stray-corrected one (`eps_corrected_deg`, with `correction_status
   softae: configuration refused: [eis] phase_floor_statistic = 'x' is not one of 'raw' or 'stray_corrected' (in …\softae_config.toml). Correct it, or delete the line for the default 'raw'.
   ```
 - **Not yet reached by the setting:** the campaign measurability preflight reads the raw figures
-  under either value, and stored fit rows do not record which value was in force.
+  under either value. Fit rows record the statistic in force in `phase_floor_statistic`
+  ([§14](#which-floor-decided-the-label)); it is empty on rows written before 2026-12-09, on the
+  legacy engine, and where no report was saved with the fit.
 
 **The shipped setting stays `raw`.** A replay of the stored spectra under both settings
 (2026-12-08/09) showed that `stray_corrected` turns many σ bounds into values, and that some of
@@ -1901,13 +1906,14 @@ this change, `K·ε·ω·C`, did, on any spectrum read more than one floor deep:
 bounds in the engine's regression corpus, by 18–221×. Bounds stored before the change carry the
 old number.
 
-**ε is the floor that decided the label.** It is looked up at the film's median |Z| on the
-resistor ladder (the bracketing rule in [§13](#13-softae-commission)), the same number the
-value-versus-bound decision divided by. On the mux16 asset re-derived 2026-12-08, by setting of
-`[eis] phase_floor_statistic` ([§13](#the-phase-floor-raw-and-stray-corrected); the shipped
-setting is `raw`):
+**ε is the floor that decided the label.** It is looked up on the resistor ladder (the bracketing
+rule in [§13](#13-softae-commission)) at |Z| of the reading point `@f`, the headroom numerator whose
+loss tangent it divides; the film's median |Z| is used only when no point has a positive loss
+tangent. It is the same number the value-versus-bound decision divided by. On the mux16 asset
+re-derived 2026-12-08, by setting of `[eis] phase_floor_statistic`
+([§13](#the-phase-floor-raw-and-stray-corrected); the shipped setting is `raw`):
 
-| Median \|Z\| | Bracketing resistor rows | ε, `raw` | ε, `stray_corrected` |
+| \|Z\| at `@f` | Bracketing resistor rows | ε, `raw` | ε, `stray_corrected` |
 |---|---|---|---|
 | below 9.9 kΩ | 110 Ω, 1 kΩ, 9.9 kΩ | 0.21–0.27° | 0.21–0.27° (no correction at these values) |
 | 9.9 – 100 kΩ | 9.9 kΩ and the 100 kΩ replicate group | 0.68° (row 4593) | 0.21° (row 3898) |
@@ -1917,7 +1923,7 @@ setting is `raw`):
 | 22.0 – 47.0 MΩ | 22 MΩ and 47 MΩ (row 4673) | 2.98° (row 4670) | 0.63° (row 4673) |
 | 47.0 – 91.2 MΩ | 47 MΩ and the 94 MΩ pair (row 4685, read at 91.2 MΩ) | 10.48° (row 4685) | 1.05° (row 4685) |
 | 91.2 – 317 MΩ | 94 MΩ and 300 MΩ (row 4684, read at 317 MΩ) | 19.60° (row 4684) | 5.05° (row 4684) |
-| above 317 MΩ | — | past the asset's 317 MΩ magnitude limit, which no film median passes | same |
+| above 317 MΩ | — | past the asset's 317 MΩ magnitude limit, which no surviving point exceeds | same |
 
 The larger figure of the two bracketing groups decides, so the deciding row can change with the
 setting. A re-derive moves these; `derive` and the asset's `[phase_acc]` rows are the source.
@@ -1927,7 +1933,10 @@ resistor no floor applies. On the 2026-12-08 asset the top resistor row (317 MΩ
 magnitude limit, so no film reaches this case; until then the ladder stopped at the 10 MΩ row
 (floor valid to 97.5 MΩ) below a 187 MΩ limit, and the example below is from that asset. Here the row is a
 provisional `bound_unqualified` with `upper_bound_basis = "unavailable"`, never the magnitude
-ceiling `K/Z_max`. The `phase_noise_extrapolated` issue names the median |Z|. If the arc did not
+ceiling `K/Z_max`. The `phase_noise_extrapolated` issue names the impedance it looked the floor up
+at by the same rule, `|Z| at the numerator (f Hz)`, or `median |Z| (no positive tan δ)` on the
+fallback. That gate reads the points before fixture correction, so its reading point can differ
+from the label's. If the arc did not
 close, the row still carries the admittance ceiling `K·max(Re Y)` (basis `admittance_ceiling`),
 which has no floor in it and prints neither `@f` nor a floor. With neither ceiling, the line says
 so in words, with the reason, and the same reason is in the issues as `ceiling_unstated`:
@@ -1960,7 +1969,7 @@ Every gated spectrum is first classified by shape; the classification is always 
 | **A** | Bulk arc (or a compressed plateau), then the electrode's CPE spike | Flag on: the regime-A route below. Flag off: today's route |
 | **B** | HF feature, a capacitive valley, then a closed LF arc (rung 3b; board-2 PAA wells) | Today's route; its value is recorded and **withheld**. The film-arc route ([below](#regime-b-film-arc-route-eis-regime_b)) is built but **off** |
 | **C** | Genuinely open arc; the −60° gate applies here | Today's route. A value on the `sum` basis is withheld |
-| **U** | *Bad data* (`incoherent`, `too_many_nonphysical`, `too_few_points`, `a_too_many_nonphysical`, `phase_incoherent`; e.g. the empty well, jagged phase) or *unrecognised shape* (`non_monotone`, `floor_phase_ambiguous`, `no_cpe_drop`). An unknown reason counts as bad data | Today's route. Bad-data U is unmeasured; unrecognised-shape U counts as measured and its value is withheld |
+| **U** | *Bad data* (`incoherent`, `too_many_nonphysical`, `too_few_points`, `a_too_many_nonphysical`, `phase_incoherent`; e.g. the empty well, jagged phase) or *unrecognised shape* (`non_monotone`, `floor_phase_ambiguous`, `no_cpe_drop`). An unknown reason counts as bad data | Bad-data U is **not judged** ([below](#not-judged)): no value or bound, unmeasured. Unrecognised-shape U takes today's route, counts as measured, and its value is withheld |
 
 The regime-A route reports the film only, σ = K/R_b with every series element excluded, from a
 small fit checked against a model-free partner (R_foot − R_HF) within ×1.5. The result is one of
@@ -1985,14 +1994,33 @@ them back.
 | Measured, not told: any bound, a withheld value, or an A/B/C or unrecognised-shape-U spectrum with no admitted σ | Resets; the well is labelled feasible | 3 in a row → one `bound_streak` alert. **Never parks** |
 | Unmeasured: acquisition failure, unreadable report, bad-data U | Counts | 3 in a row → park |
 
-A bad-data-U spectrum is unmeasured even when today's route extracts a *value* from it: the value
-is never admitted or told, in either flag state, and appears only in the log line
-`objective_declined_bound` (or `objective_rejected_by_gates` when the gates failed). The well
-counts as a failed trial: nothing is told and no objective column is written, but its observation
-is recorded, calibration included ([which wells get one](#which-floor-decided-the-label)). Its
+A bad-data-U spectrum is unmeasured in either flag state: the gated engine states no value or bound
+for it ([below](#not-judged)), and the log line `objective_declined_bound` names
+`mode=not_judged` (or `objective_rejected_by_gates` is logged when the gates failed). The well counts as
+a failed trial: nothing is told and no objective column is written, but its observation is
+recorded, calibration included ([which wells get one](#which-floor-decided-the-label)). Its
 `trial_unmeasured` event carries the spectrum's regime, reason and kind, with the `why` text
 "observation does not count as measured". An unrecognised-shape U is handled like B: it counts as
 measured, and its value is recorded and withheld.
+
+#### Not judged
+
+*Added 2026-12-09 (operator ruling F3 of 2026-10-01).* A spectrum the classifier labels bad-data U
+(the bad-data reasons in the table above, or any reason it does not recognise) is not a
+measurement: the points are too few, too jagged or too non-physical to be screened as a film
+response. The gated engine therefore states **neither a value nor a bound**:
+
+- `sigma.mode = "not_judged"`, shown as `σ not judged — <reason> (regime U)`, for example
+  `σ not judged — incoherent (regime U)`. The issues gain `not_judged: <reason>`; the gate verdict
+  is unchanged. No headroom, ceiling or route is computed.
+- **The fit still runs** and stays on the report as evidence (`R_reported_ohm`, `fit_implied_sigma`).
+- It does not depend on `[eis] regime_aware`. If the classifier itself fails, the spectrum is
+  `unscreened` and analysed as before.
+- **Stored:** a fit row saved with the report (`softae-eis-validate`) has `report_mode = not_judged`
+  and an empty `sigma_S_per_cm`. Every save path records `judgement = not_judged` and its reason
+  ([below](#which-floor-decided-the-label)); on the paths that save the report as provenance only,
+  `sigma_S_per_cm` stays the fit's, as for a bound, so read `judgement`.
+- **In a campaign** the well is unmeasured, as above: nothing is told, it counts toward the park.
 
 #### What reaches the optimiser
 
@@ -2053,16 +2081,28 @@ regime-B headroom rule were added 2026-12-04, landed in `2047c59`.* Whether a σ
 from the reference resistors ([above](#reading-a-sigma-upper-bound)), raw or with the board's stray
 removed as `[eis] phase_floor_statistic` selects ([§13](#the-phase-floor-raw-and-stray-corrected)).
 Each fit row now records
-which floor decided its label and, for a bound, the ceiling it states or why it states none.
+which floor decided its label and, for a bound, the ceiling it states or why it states none. Since
+2026-12-09 it also records the value-admission columns (the last seven rows below, and
+`floor_z_lookup_basis`, `floor_class_state`, `phase_floor_statistic`).
 
 | Column | Holds |
 |---|---|
 | `floor_source` | Which decision set the label; one of the five values in the table below |
-| `floor_z_lookup_ohm` | The impedance \|Z\| the floor was looked up at (the film's median \|Z\|) |
-| `tand_floor`, `phase_noise_at_ohm`, `floor_row_ids`, `floor_class_provisional` | The floor itself (as tan δ), the deciding resistor's own \|Z\|, the deciding rows' measurement ids, and whether the capacitor rows disagree with it there. These four columns existed before and were always empty; they are now filled. Under `stray_corrected`, an unresolved capacitor cross-check is stored as not disagreeing (`floor_class_provisional` false); the unresolved state itself is not yet stored |
+| `floor_z_lookup_ohm` | The impedance \|Z\| the floor was looked up at: the reading point's (`@f`), or the median on the fallback; `floor_z_lookup_basis` says which |
+| `floor_z_lookup_basis` | `numerator` (\|Z\| of the headroom numerator) or `median_fallback` (no point had a positive loss tangent). NULL on rows written before 2026-12-09, whose lookup was at the film's median \|Z\| |
+| `tand_floor`, `phase_noise_at_ohm`, `floor_row_ids`, `floor_class_provisional` | The floor itself (as tan δ), the deciding resistor's own \|Z\|, the deciding rows' measurement ids, and whether the capacitor rows disagree with it there. These four columns existed before and were always empty; they are now filled. `floor_class_provisional` is NULL when `floor_class_state` is `unresolved` or `no_coverage`, because no comparison was made; rows written before 2026-12-09 store false there |
+| `floor_class_state` | The capacitor cross-check at that \|Z\|: `ok` (agrees), `provisional` (the capacitor rows disagree), `unresolved` (only under `stray_corrected`: capacitor rows cover it but none is resolved) or `no_coverage` (no resistor or no capacitor row covers it) |
+| `phase_floor_statistic` | The floor statistic the calibration supplied: `raw` or `stray_corrected` (`raw` when `stray_corrected` was asked for and the calibration has no corrected column). NULL on the legacy engine |
 | `ceiling_basis` | For a bound: how its ceiling was formed (`loss_at_numerator`, `admittance_ceiling`, `magnitude_ceiling`, `regime_a_passive`, `regime_b_no_arc`), or `unavailable` when it states none. Empty text when the row is not a bound |
 | `ceiling_f_hz`, `ceiling_eps_deg` | The frequency the ceiling was evaluated at, and the floor ε (degrees) that went into it |
 | `ceiling_reason` | Why a bound states no ceiling; empty text otherwise |
+| `judgement` | `judged`, `not_judged` (bad-data regime U, [above](#not-judged)) or `unscreened` (the classifier failed) |
+| `judgement_reason` | The classifier's reason beside `not_judged`; empty text otherwise |
+| `conductance_check` | **A recorded comparison only: it changes no stated value, bound or verdict.** For a stated value, the fit's chain conductance 1/(R0+R1) against the conductance at the lowest frequencies: `passed` (at most 2×), `would_refuse` (more than 2×), `unchecked` (see the reason). `not_applicable` when no value is stated (a bound, unavailable, not judged) or the regime-B route stated it |
+| `conductance_reason` | Why `unchecked`: `fewer_than_3_finite`, `nonpositive_conductance`, `capacitive_window` (the three points' median \|phase\| is 80° or more), `no_chain_resistance`, `route_a_unvalidated` (a regime-A route value: computed over its foot window and recorded, not judged), or `error:<name>` (the check failed; the analysis is unaffected). Empty text when no reason was needed |
+| `conductance_ratio` | Chain conductance divided by `conductance_g_lo_S` |
+| `conductance_g_lo_S` | Median Re Y (siemens, before the cell constant) of the three lowest-frequency points the label used |
+| `conductance_f_hz` | The frequency of that median point |
 
 `floor_source` is always one of a closed set; NULL (or the key absent) is outside it and means not
 recorded.
@@ -2072,7 +2112,7 @@ recorded.
 | `sweep` | The label was judged against the floor over all surviving points |
 | `regime_a_plateau` | A taken regime-A route decided it, using points at and above its foot |
 | `regime_b` | The regime-B route decided it; no phase floor is used there, so the floor fields are empty |
-| `none` | A report was read and carried no floor decision or no floor numbers (legacy engine, a rejected spectrum, or a Manual-tab fit, which has no cell geometry); every floor field is stored empty, the provisional flag included |
+| `none` | A report was read and carried no floor decision or no floor numbers (legacy engine, a rejected or not-judged spectrum, or a Manual-tab fit, which has no cell geometry); every floor field is stored empty, the provisional flag, lookup basis and class state included |
 | `unlabelled` | A decision was carried without saying which floor it came from; never presumed to be the sweep's |
 | NULL / key absent | Not recorded: no report, or a row written before this change |
 
@@ -2080,8 +2120,10 @@ recorded.
 written before this change or without a report; old rows are not backfilled. With `floor_source`
 set, an empty `tand_floor` beside a `floor_z_lookup_ohm` means the floor was looked up at that |Z|
 and none applied (past the resistor ladder). In `floor_row_ids`, `[]` is the legacy single anchor
-and NULL is "no floor looked up". The columns are added to an existing store automatically the
-first time the new code opens it.
+and NULL is "no floor looked up". The same holds for the admission columns: NULL is not recorded
+(a row written before 2026-12-09, no report, or the legacy engine), and an empty reason beside a
+recorded `judgement` or `conductance_check` means no reason was needed. The columns are added to an
+existing store automatically the first time the new code opens it.
 
 **Regime-B rows store no headroom.** When the regime-B route decided the label
 (`floor_source = regime_b`), no phase floor was used, so `phase_headroom` is stored empty rather
@@ -2093,7 +2135,7 @@ calibration in force: `calibration_state`, `calibration_hash` and `calibration_s
 
 **Which save paths record it.**
 
-| Where the fit is saved | Floor, ceiling and calibration | Engine name, gate verdict, gate log |
+| Where the fit is saved | Floor, ceiling, admission and calibration | Engine name, gate verdict, gate log |
 |---|---|---|
 | A workflow step that declares `circuit_model` (router auto-fit: equilibration rounds, the temperature sweep) | Yes | No |
 | Manual tab, auto-fit on | Yes (`floor_source = none`, no cell geometry) | No |
@@ -2107,8 +2149,9 @@ checked 2026-12-04). Per well it writes one `doe_parameters` row with the object
 `observation_json`, which holds, in order: `kind`, `reported`, `lower`, `regime`, `regime_reason`,
 `basis`, `admitted`, `classified`, `regime_aware`, `R_film_ohm`, `R_film_basis`; `"unrouted"` only
 when a route replaced the report ([above](#the-unrouted-record)); `"calibration"` (read as in
-[§10](#10-datastore)); and, last, `"bound_provenance"`, the floor record with the same ten fields.
-In `"bound_provenance"`, a missing key means the row predates the change; `null` means no single
+[§10](#10-datastore)); and, last, `"bound_provenance"`, the record with the same twenty fields as
+the floor, ceiling and admission columns above. In `"bound_provenance"`, a missing key means the
+row predates that field (the ten admission fields arrived 2026-12-09); `null` means no single
 report stands behind the record (replicates recorded as one well); a `floor_source` of `"none"`
 means a report was read and carried no floor decision.
 

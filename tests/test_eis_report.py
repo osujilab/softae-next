@@ -223,11 +223,12 @@ class TestSigmaLossCeiling:
 
         Rows: resistive 1e5 Ω @ 0.5°, 1e7 Ω @ 3.8°; capacitive 1.9e8 Ω @ 8.2°. The
         headline is 3.8° (the largest resistor row; 8.2° before ruling O5), while the
-        label at ``z_med`` ≈ 1e5 Ω divides by the 0.5° row. Both headline candidates
-        differ from the floor, so neither can stand in for it.
+        label at the numerator's ``|Z|`` = 8e4 Ω divides by the 0.5° row. Both headline
+        candidates differ from the floor, so neither can stand in for it.
         """
         from softae.analysis.eis.calibration import CalibrationSet, PhaseAccuracyTable
         from softae.analysis.eis.report import decide_report_mode
+        from tests.support.eis_numerator_spectra import numerator_spectrum
 
         rows = ((1.0e5, 0.5, "resistive", 1), (1.0e7, 3.8, "resistive", 2),
                 (1.9e8, 8.2, "capacitive", 3))
@@ -237,11 +238,9 @@ class TestSigmaLossCeiling:
                 z_ohm=tuple(r[0] for r in rows), eps_deg=tuple(r[1] for r in rows),
                 load_kind=tuple(r[2] for r in rows),
                 source_measurement_id=tuple(r[3] for r in rows))).envelope()
-        f = np.logspace(0, 5, 41)
-        w = 2.0 * np.pi * f
-        tand = 0.5 * math.tan(math.radians(0.5))             # headroom 0.5: a bound
-        Z = 1.0 / (tand * w * 1e-10 + 1j * w * 1e-10)
-        Z = Z * (1.0e5 / float(np.median(np.abs(Z))))
+        # ε is looked up at the numerator's |Z| (admission wave §4), so the probe goes
+        # there. 8e4, not 1e5: a hair above the 1e5 row would bracket it with the 3.8° row.
+        f, Z = numerator_spectrum(8.0e4, 0.5 * math.tan(math.radians(0.5)))  # headroom 0.5
 
         decision = decide_report_mode(f, Z, envelope=env, cell=_CELL)
         ceiling = sigma_loss_ceiling(f, Z, envelope=env, cell=_CELL, decision=decision)

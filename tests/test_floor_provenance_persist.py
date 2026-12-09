@@ -22,10 +22,11 @@ from softae.analysis.eis.fixture import FixtureCorrection
 from softae.analysis.eis.geometry import CellConstant
 from softae.analysis.eis.observation import sigma_observation
 from softae.analysis.eis.regime_route import RegimeSettings
+from softae.analysis.eis.report import headroom_numerator
 from softae.analysis.eis.settings import EISSettings, GateSettings
 from softae.core.data_store import DataStore
 from tests.eis_synthetic import as_eis_result
-from tests.test_eis_bound_floor_at_impedance import PAST_LADDER_FILM_OHM, _ladder_short_of
+from tests.test_eis_bound_floor_at_impedance import PAST_LADDER_ARC_OHM, _ladder_short_of
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CELL = CellConstant(L_gap_cm=0.2, L_stripe_cm=0.2, thickness_cm=0.015,
@@ -77,14 +78,45 @@ def _row(store, analysed, **kwargs) -> dict:
 # ── The four route shapes ────────────────────────────────────────────────────────
 
 
+def _numerator_is_top_window_middle(report, freq, Z):
+    """Premise for an R ∥ C sweep: ``tan δ = 1/(ωRC)`` falls strictly with f, so the
+    headroom numerator is, by construction, the middle of the top five-point window —
+    index ``n − 3`` — and the floor is looked up at its ``|Z|`` (spec §4), not a median.
+    Returns that numerator."""
+    mask = np.asarray(report.mask, dtype=bool)
+    assert mask.all(), "premise: every point survives, so indices are the sweep's"
+    num = headroom_numerator(freq, Z)
+    assert (num.i, num.k) == (len(freq) - 3, 5), "premise: the numerator point"
+    assert report.headroom.z_lookup_ohm == pytest.approx(num.z_ohm, rel=1e-12), \
+        "premise: the lookup lands at the numerator's |Z|"
+    return num
+
+
+def _assert_admission_lookup_columns(row, report):
+    """The value-admission wave's lookup columns, as the deciding decision states them."""
+    h = report.headroom
+    assert row["floor_z_lookup_basis"] == h.z_lookup_basis == "numerator"
+    assert row["floor_class_state"] == (h.floor_class_state or None)
+    assert row["phase_floor_statistic"] == report.envelope.phase_floor_statistic
+
+
+#: R = 1 MΩ ∥ C = 1e-10 F (corner 1.59 kHz), swept 1 Hz–100 kHz: the numerator sits at
+#: ≈ 2.8e4 Ω, where the committed floor states a loss ceiling. The pre-wave fixture
+#: (corner 1 kHz, 0.1 Hz–10 kHz) put its numerator at 1.75e5 Ω, which now states a value.
+BOUND_RC = (1.0e6, 1.0 / (2.0 * np.pi * 1.0e6 * 1.0e-10), 0.0, 5.0)
+
+
 def test_record_fit_real_report_fills_floor_columns_end_to_end(store, env):
     """A bound with a stated loss ceiling: the floor columns are filled from the deciding
     decision, the ceiling's basis/frequency/ε beside them, and its reason ``''``."""
-    report = _analyse(*_rc(1.0e6, 1.0e3), env)
+    freq, Z = _rc(*BOUND_RC)
+    report = _analyse(freq, Z, env)
     s, h = report.sigma, report.headroom
     assert s.is_bound and s.upper_bound_basis == "loss_at_numerator", "premise"
+    _numerator_is_top_window_middle(report, freq, Z)
 
     row = _row(store, report, provenance=report)
+    _assert_admission_lookup_columns(row, report)
 
     assert row["floor_source"] == "sweep"
     assert row["tand_floor"] == h.floor_tand
@@ -108,12 +140,25 @@ def test_record_fit_provenance_past_ladder_bound_stores_reason_and_lookup(store,
 
     On the committed envelope with its ladder cut short of the film: since 2026-12-08
     the committed ladder reaches ``z_max``, so no survivor lies past it
-    (``_ladder_short_of`` says why)."""
-    report = _analyse(*_rc(PAST_LADDER_FILM_OHM, 30.0, -1.0, 2.0), _ladder_short_of(env))
+    (``_ladder_short_of`` says why). The arc is :data:`PAST_LADDER_ARC_OHM` (3e8 Ω), not
+    the pre-wave 1.3e8 Ω film: the lookup is now at the numerator's ``|Z|`` (≈ R/2.33),
+    and 1.3e8 Ω put that at 5.6e7 Ω, inside the cut ladder's band.
+
+    No floor applied, so no class comparison was made either: ``no_coverage``, and the
+    provisional flag is not recorded (spec §5.2) rather than stored as a checked "no"."""
+    cut = _ladder_short_of(env)
+    freq, Z = _rc(PAST_LADDER_ARC_OHM, 30.0, -1.0, 2.0)
+    report = _analyse(freq, Z, cut)
     s = report.sigma
     assert s.mode == "bound_unqualified" and s.upper_bound_basis == "unavailable", "premise"
+    num = _numerator_is_top_window_middle(report, freq, Z)
+    edge = max(r.z_ohm for r in cut.phase_rows if r.load_kind == "resistive") \
+        * 10.0 ** cut.phase_noise_valid_decades
+    assert edge < num.z_ohm < cut.z_max_ohm, "premise: past the ladder, inside the window"
 
     row = _row(store, report, provenance=report)
+    _assert_admission_lookup_columns(row, report)
+    assert (row["floor_class_state"], row["floor_class_provisional"]) == ("no_coverage", None)
 
     assert row["ceiling_reason"] == s.upper_bound_reason and "past the resistor ladder" \
         in row["ceiling_reason"]
@@ -131,6 +176,7 @@ def test_record_fit_value_row_null_ceiling_numbers_recorded_floor_source(store, 
     assert report.sigma.mode == "value", "premise"
 
     row = _row(store, report, provenance=report)
+    _assert_admission_lookup_columns(row, report)
 
     assert (row["ceiling_basis"], row["ceiling_reason"]) == ("", "")
     assert (row["ceiling_f_hz"], row["ceiling_eps_deg"]) == (None, None)
@@ -155,6 +201,7 @@ def test_record_fit_regime_a_route_stores_plateau_decision_floor(store, env):
 
     row = _row(store, on, provenance=on)
     plateau, sweep = on.headroom, off.headroom
+    _assert_admission_lookup_columns(row, on)          # the plateau decision's lookup
 
     assert row["floor_source"] == "regime_a_plateau"
     assert row["floor_z_lookup_ohm"] == plateau.z_lookup_ohm
@@ -187,6 +234,9 @@ def test_record_fit_regime_b_route_stores_regime_b_source_no_floor(store, monkey
     assert row["floor_source"] == "regime_b"
     assert (row["tand_floor"], row["floor_z_lookup_ohm"], row["phase_noise_at_ohm"],
             row["floor_row_ids"], row["floor_class_provisional"]) == (None,) * 5
+    # No decision, so no lookup to describe; the statistic in force is still recorded.
+    assert (row["floor_z_lookup_basis"], row["floor_class_state"]) == (None, None)
+    assert row["phase_floor_statistic"] == report.envelope.phase_floor_statistic
 
 
 def test_record_fit_regime_b_route_phase_headroom_stored_null_report_keeps_it(
@@ -252,6 +302,51 @@ def test_record_fit_legacy_report_floor_source_none(store):
     assert row["floor_source"] == "none"
     assert (row["tand_floor"], row["floor_z_lookup_ohm"], row["floor_row_ids"]) == (
         None, None, None)
+
+
+# ── The statistic in force (eis_value_admission_wave_spec.md §5.1) ────────────────
+
+
+def _without_corrected(cal):
+    """The asset as committed before any derive wrote the corrected lists."""
+    from dataclasses import replace
+
+    return replace(cal, phase_acc=replace(
+        cal.phase_acc, eps_corrected_deg=(), correction_status=(), c_parallel_F=(),
+        current_steps=(), n_points=()))
+
+
+def test_data_store_requested_corrected_absent_records_raw(store):
+    """``stray_corrected`` asked of an asset without the column: the envelope publishes
+    ``raw`` and the row says ``raw`` — never a correction that did not run — by either
+    route. Positive control: the committed asset, which carries it, records
+    ``stray_corrected``, so the column follows the envelope rather than a constant."""
+    cal = load_calibration("mux16", root=REPO_ROOT / "calibration" / "eis")
+    assert cal is not None and cal.phase_acc.has_corrected, "premise: corrected column"
+    freq, Z = _rc(1.0e6, 1.0e3)
+    absent = _analyse(freq, Z, _without_corrected(cal).envelope(statistic="stray_corrected"))
+    present = _analyse(freq, Z, cal.envelope(statistic="stray_corrected"))
+    assert absent.envelope.phase_floor_statistic == "raw", "premise"
+
+    for kwargs in ({"report": absent}, {"provenance": absent}):
+        assert _row(store, absent, **kwargs)["phase_floor_statistic"] == "raw", kwargs
+    assert _row(store, present, provenance=present)["phase_floor_statistic"] == \
+        "stray_corrected"
+
+
+def test_record_fit_legacy_or_missing_report_phase_floor_statistic_null(store, env):
+    """NULL on the legacy engine (no envelope) and on a report-less row; a gated report
+    records what its envelope published."""
+    freq, Z = _rc(1.0e5, 1.0e3)
+    legacy = analyze_spectrum(as_eis_result(freq, Z), cell=CELL, engine="legacy")
+    assert legacy.envelope is None, "premise"
+    gated = _analyse(freq, Z, env)
+
+    assert _row(store, legacy, report=legacy)["phase_floor_statistic"] is None
+    assert _row(store, gated)["phase_floor_statistic"] is None
+    stored = _row(store, gated, provenance=gated)["phase_floor_statistic"]
+    assert stored == gated.envelope.phase_floor_statistic
+    assert gated.envelope.phase_floor_statistic in ("raw", "stray_corrected")
 
 
 # ── The router's shape: provenance= never moves a gate column (P.18) ──────────────

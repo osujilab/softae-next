@@ -381,16 +381,38 @@ def gate_phase_noise_extrapolated(
         return GateResult.unchecked("phase_noise_extrapolated", FLAG,
                                     "no finite points to judge", ok)
 
+    # Lazy: nothing here may make importing `gates` depend on `report` at start-up.
+    from softae.analysis.eis.report import (
+        DEFAULT_HEADROOM_WINDOW,
+        Z_LOOKUP_MEDIAN_FALLBACK,
+        Z_LOOKUP_NUMERATOR,
+        headroom_numerator,
+    )
+
     env = ctx.get("envelope")
+    # `z_median` stays the median whatever the lookup: `recommend.METRIC_KEYS` fences
+    # `[quality] min_abs_z`/`max_abs_z` on it, a magnitude statistic, not a floor lookup.
     z_med = float(np.median(mag[finite]))
-    # ONE predicate, TWO sites. This gate and `report.py`'s `decide_report_mode` judge
-    # the same spectrum through the same envelope object — `engine.analyze_spectrum`
-    # resolves the commissioned envelope once and hands it to `build_context` here and
-    # to the reporting decision — so they must answer "does the phase floor apply at
-    # this |Z|?" identically. The branching below MIRRORS that function's, branch for
-    # branch, so the two read as one idiom.
+    # SAME RULE, SAME WINDOW, NOT THE SAME POINTS. Like `report.decide_report_mode`, this
+    # looks the floor up at |Z| of the headroom numerator (`headroom_numerator`, default
+    # window), and at the median only when no point has a positive tan δ. But in
+    # `engine.analyze_spectrum` this gate runs in `FRONT1_PRE_CORRECTION`, on raw points
+    # under the pre-correction mask, while the label decides on the corrected survivors
+    # of every Front-1 gate — and on a taken route A the label's decision is the plateau
+    # decision, which this gate cannot mirror. So the two agree whenever they select the
+    # same numerator point: an empirical agreement (13 of 13 real fixtures in
+    # `tests/support/admission_wave_spectra.py`), not a guarantee. If they diverge,
+    # reconcile toward `report.py`.
+    num = headroom_numerator(f, Z, DEFAULT_HEADROOM_WINDOW)
+    if num is not None:
+        z_lookup, lookup_basis = num.z_ohm, Z_LOOKUP_NUMERATOR
+        what = f"|Z| at the numerator ({num.f_hz:.3g} Hz)"
+    else:
+        z_lookup, lookup_basis = z_med, Z_LOOKUP_MEDIAN_FALLBACK
+        what = "median |Z| (no positive tan δ)"
+    # The branching below mirrors `decide_report_mode`'s, branch for branch.
     #
-    # `floor_at` is the per-impedance floor (T11.41): it brackets `z_med` between the
+    # `floor_at` is the per-impedance floor (T11.41): it brackets `z_lookup` between the
     # nearest characterised *resistive* rows instead of measuring log-distance from one
     # anchor, and it SUBSUMES the single-anchor rule — an envelope with no rows returns
     # `phase_noise_valid_at`'s own answer from the same call.
@@ -413,7 +435,7 @@ def gate_phase_noise_extrapolated(
     # again, reconcile toward `report.py`.
     floor_at = getattr(env, "floor_at", None)
     if callable(floor_at):
-        at = floor_at(z_med)
+        at = floor_at(z_lookup)
         valid = bool(at.in_band)
         rows_used = len(at.rows_used)
         # The BRACKETING row, not the single characterisation point: with rows in play
@@ -424,7 +446,7 @@ def gate_phase_noise_extrapolated(
         if anchor != anchor:
             anchor = float(getattr(env, "phase_noise_at_ohm", float("nan")))
     else:
-        valid = bool(getattr(env, "phase_noise_valid_at", lambda _z: False)(z_med))
+        valid = bool(getattr(env, "phase_noise_valid_at", lambda _z: False)(z_lookup))
         rows_used = 0
         anchor = float(getattr(env, "phase_noise_at_ohm", float("nan")))
 
@@ -432,16 +454,20 @@ def gate_phase_noise_extrapolated(
         bracket = (f" — bracketed by {rows_used} characterised row"
                    f"{'' if rows_used == 1 else 's'} near {anchor:.3g} Ω"
                    if rows_used else "")
-        detail = (f"median |Z| {z_med:.3g} Ω within the band where phase noise "
+        detail = (f"{what} {z_lookup:.3g} Ω within the band where phase noise "
                   f"was measured{bracket}")
     else:
-        detail = (f"median |Z| {z_med:.3g} Ω is far from the {anchor:.3g} Ω at which "
+        detail = (f"{what} {z_lookup:.3g} Ω is far from the {anchor:.3g} Ω at which "
                   f"phase noise was characterised — any loss-tangent floor here is "
                   f"extrapolated")
 
     return GateResult(
         "phase_noise_extrapolated", FLAG, valid, detail, ok,
         {"z_median": z_med, "phase_noise_valid": float(valid),
+         # Where the floor was looked up, as `HeadroomDecision.z_lookup_ohm` and
+         # `z_lookup_basis` record it (metrics are floats: 1.0 = numerator).
+         "z_lookup_ohm": z_lookup,
+         "z_lookup_numerator": float(lookup_basis == Z_LOOKUP_NUMERATOR),
          # Which branch spoke, and from where: 0 rows names the single anchor, exactly
          # as `HeadroomDecision.floor_rows_used` does on the reporting side.
          "floor_rows_used": float(rows_used), "floor_z_anchor_ohm": anchor},

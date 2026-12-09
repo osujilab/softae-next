@@ -66,6 +66,8 @@ graph TD
     THICK[tools.thickness]
     OBS[analysis.eis.observation]
     REPORT[analysis.eis.report]
+    ADMIT[analysis.eis.admission]
+    ENGINE[analysis.eis.engine]
     DROPCAST[core.dropcast]
 
     CFG --> DRV
@@ -196,6 +198,9 @@ graph TD
     CORE -- sigma_observation, bound_provenance, calibration_identity, calibration_json --> OBS
     CORE -- HEADROOM_REGIME_B --> REPORT
     OBS -- CALIBRATION_STATES, headroom sources --> REPORT
+    ENGINE -- apply_conductance_check, judgement_of, not_judged_sigma --> ADMIT
+    ADMIT -- SigmaReport, NOT_JUDGED, headroom sources --> REPORT
+    ADMIT -. lazy U_SHAPE_REASONS .-> OBS
     DROPCAST --> CHSPEC
 ```
 
@@ -227,6 +232,17 @@ graph TD
 | Imported by | `core.campaign_spec_io` | `cure_limit_problems` (`spec_from_dict`) | Lazy |
 
 `core.run_plan` gains `CURE_OVERRIDE_PARAMS` (file key to driver key) and `RunPhase.cure_overrides()`, which `core.deposition_recipe` writes over the task's params before deriving the step's time limit, and which `effective_cure` repeats on the same objects; `core.campaign_spec_run_plan` decodes and encodes the two new keys from the same table. No new node-level edge.
+
+**Value admission (2026-12-09).** New module `analysis.eis.admission`: the record-only lowest-frequency conductance check (`apply_conductance_check`) and the "not judged" outcome for bad-data regime U (`judgement_of`, `not_judged_sigma`, `note_not_judged`). `analysis.eis.engine` is drawn as a node for this edge only; its other imports are not drawn. Edges checked against the `import` statements, 2026-12-09:
+
+| Direction | Module | Imported | When |
+|---|---|---|---|
+| It imports | `analysis.eis.report` | `HEADROOM_REGIME_A_PLATEAU`, `HEADROOM_SWEEP`, `NOT_JUDGED`, `SigmaReport` | Module load |
+| It imports | `analysis.eis.regime_route` | `regime_a_estimates` | Lazy, in `_check_for` (route-A value) |
+| It imports | `analysis.eis.observation`, `analysis.eis.regime` | `U_SHAPE_REASONS`; `U` | Lazy, in `is_not_judged` |
+| Imported by | `analysis.eis.engine` | `CHECK_NOT_APPLICABLE`, `apply_conductance_check`, `judgement_of`, `not_judged_sigma`, `note_not_judged` | Module load |
+
+`analysis.eis.gates` now imports `headroom_numerator`, `DEFAULT_HEADROOM_WINDOW` and the `Z_LOOKUP_*` tokens from `analysis.eis.report` lazily, so the `phase_noise_extrapolated` gate looks the floor up at the same reading point as the label. `core.data_store` gains no import edge: it reads the new columns through `observation.bound_provenance`, already drawn.
 
 ## Workflow Execution Flowchart (DAG-Tier Executor)
 

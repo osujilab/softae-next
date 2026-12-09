@@ -31,11 +31,11 @@ from softae.analysis.eis.envelope import (
     replicate_groups,
 )
 from softae.analysis.eis.report import decide_report_mode
+from tests.support.eis_numerator_spectra import numerator_spectrum
 from tests.test_eis_phase_floor_rows import (
     CELL,
     COMMITTED_SOURCE_FACTS,
     FILM_Z_OHM,
-    _spectrum_at,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -308,7 +308,7 @@ def test_gate_and_report_inside_replicate_group_agree():
     from softae.analysis.eis.policy import build_context
 
     env = _envelope()
-    freq, Z = _spectrum_at(99600.0, 0.05)
+    freq, Z = numerator_spectrum(99600.0, 0.05)
     ctx = build_context()
     ctx["envelope"] = env
 

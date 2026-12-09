@@ -391,7 +391,9 @@ class TestTheCommissionedFloorInDecideReportMode:
     ``decide_report_mode`` divides the spectrum's windowed-minimum ``tan δ`` by the
     envelope's floor and calls anything under ``tand_headroom_mult`` (3.0)
     resolution-limited. These spectra are constant in ``tan δ``, so the window (T11.31)
-    cannot move the numerator and the denominator is the only variable left.
+    cannot move the numerator's VALUE and the denominator is the only variable left —
+    but which point it is, and so the ``|Z|`` the floor is looked up at, is left to
+    rounding; the anchor test below fixes that point by construction.
     The configured floor is tan(0.149°) = 0.0026; the commissioned one is
     tan(6.12°) = 0.1072. A spectrum whose minimum loss sits between 3×0.0026 and
     3×0.1072 is a value under one and a bound under the other.
@@ -429,18 +431,24 @@ class TestTheCommissionedFloorInDecideReportMode:
 
         Same floor to within 4 %, same spectrum, opposite qualification — the effect
         spec §6 attributes entirely to the anchor rather than to the floor.
+
+        The floor is looked up at the headroom numerator's ``|Z|`` (admission wave, spec
+        §4), so the spectrum places its numerator at 1e7 Ω by construction; this class's
+        constant-``tan δ`` sweep would leave that point, and the lookup, to rounding.
         """
-        near_anchor = self._spectrum(0.05, C=5.0e-11)  # |Z| median ~1e7 Ω
-        z_med = float(np.median(np.abs(near_anchor)))
-        assert 1e6 < z_med < 1e8
+        from tests.support.eis_numerator_spectra import numerator_spectrum
+
+        z_num = 1.0e7
+        freq, near_anchor = numerator_spectrum(z_num, 0.05)   # asserts the premise
+        assert np.array_equal(freq, self.FREQ)
 
         at_argmax = _commissioned().envelope()
         at_argmin = _commissioned(
             phase_acc=PhaseAccuracyTable(z_ohm=(Z_MIN,), eps_deg=(4.3513,),
                                          load="capacitive")).envelope()
 
-        assert at_argmax.phase_noise_valid_at(z_med) is True
-        assert at_argmin.phase_noise_valid_at(z_med) is False
+        assert at_argmax.phase_noise_valid_at(z_num) is True
+        assert at_argmin.phase_noise_valid_at(z_num) is False
         assert decide_report_mode(
             self.FREQ, near_anchor, envelope=at_argmax, cell=CELL).mode == "bound"
         assert decide_report_mode(

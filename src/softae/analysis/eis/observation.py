@@ -178,14 +178,44 @@ UNROUTED_REPORT_FIELDS = ("mode", "value", "upper_bound", "upper_bound_f_hz",
                           "upper_bound_basis", "R_reported_ohm", "R_reported_se_ohm",
                           "R_basis", "rho", "cross_check_pct", "fit_implied_sigma",
                           "rel_uncertainty", "provisional")
-#: What :func:`bound_provenance` reads off a report, in order: which floor the label was
-#: judged against, and the ceiling a bound states or why it states none
-#: (``floor_provenance_persist_spec.md`` §3.2). The same names are ``fit_results``
-#: columns and the keys of ``observation_json``'s ``bound_provenance`` record.
-BOUND_PROVENANCE_FIELDS = ("floor_source", "floor_z_lookup_ohm", "tand_floor",
-                           "phase_noise_at_ohm", "floor_row_ids",
-                           "floor_class_provisional", "ceiling_basis", "ceiling_f_hz",
-                           "ceiling_eps_deg", "ceiling_reason")
+#: The floor group of :func:`bound_provenance`, off ``report.headroom``: which floor the
+#: label was judged against. ``floor_source`` first: it discriminates the rest.
+FLOOR_PROVENANCE_FIELDS = ("floor_source", "floor_z_lookup_ohm", "tand_floor",
+                           "phase_noise_at_ohm", "floor_row_ids", "floor_class_provisional")
+#: The ceiling group, off ``report.sigma``: the ceiling a bound states or why it states none.
+CEILING_PROVENANCE_FIELDS = ("ceiling_basis", "ceiling_f_hz", "ceiling_eps_deg",
+                             "ceiling_reason")
+#: The sigma-borne part of the admission group (``eis_value_admission_wave_spec.md``
+#: §12): the record-only conductance test and whether the spectrum was judged at all.
+ADMISSION_FIELDS = ("conductance_check", "conductance_reason", "conductance_ratio",
+                    "conductance_g_lo_S", "conductance_f_hz", "judgement",
+                    "judgement_reason")
+#: The admission group, in ``fit_results`` column order (§5.3): :data:`ADMISSION_FIELDS`
+#: off ``report.sigma``; ``floor_z_lookup_basis`` and ``floor_class_state`` off
+#: ``report.headroom`` (``HeadroomDecision.z_lookup_basis`` / ``.floor_class_state``);
+#: ``phase_floor_statistic`` off ``report.envelope``, the statistic it published.
+ADMISSION_PROVENANCE_FIELDS = (*ADMISSION_FIELDS, "floor_z_lookup_basis",
+                               "phase_floor_statistic", "floor_class_state")
+#: What :func:`bound_provenance` reads off a report, in order: the floor group, the
+#: ceiling group (``floor_provenance_persist_spec.md`` §3.2), then the admission group
+#: (``eis_value_admission_wave_spec.md`` §5.3). The same names are ``fit_results``
+#: columns and the keys of ``observation_json``'s ``bound_provenance`` record. Built from
+#: the named groups, never sliced back into them: a field appended here must say which
+#: group it belongs to.
+BOUND_PROVENANCE_FIELDS = (FLOOR_PROVENANCE_FIELDS + CEILING_PROVENANCE_FIELDS
+                           + ADMISSION_PROVENANCE_FIELDS)
+#: The fields each independently-read part of a report supplies — by the object they
+#: come off, so one unreadable object costs one part. Together they are
+#: :data:`BOUND_PROVENANCE_FIELDS` exactly (pinned in ``test_eis_observation.py``).
+_LOOKUP_FIELDS = ("floor_z_lookup_basis", "floor_class_state")
+_HEADROOM_PART = FLOOR_PROVENANCE_FIELDS + _LOOKUP_FIELDS
+_SIGMA_PART = CEILING_PROVENANCE_FIELDS + ADMISSION_FIELDS
+_ENVELOPE_PART = ("phase_floor_statistic",)
+#: The pair of fields whose ``''`` means *checked, nothing to say*; ``None`` = not checked.
+_REASON_OF = {"conductance_check": "conductance_reason", "judgement": "judgement_reason"}
+#: ``HeadroomDecision.floor_class_state`` values under which no class comparison was made,
+#: so ``floor_class_provisional`` is not recorded rather than ``False`` (§5.2; §3.1(a)).
+FLOOR_CLASS_UNCHECKED_STATES = ("unresolved", "no_coverage")
 #: ``floor_source`` of a report that was read and no floor decided it: no deciding
 #: decision (legacy engine, reject path), or one holding no floor number (the gated
 #: engine with no cell, ``mode='unavailable'``). Distinct from ``None``/NULL, which
@@ -205,9 +235,7 @@ FLOOR_SOURCE_UNLABELLED = "unlabelled"
 FLOOR_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU, HEADROOM_REGIME_B,
                  FLOOR_SOURCE_NONE, FLOOR_SOURCE_UNLABELLED)
 _DECISION_SOURCES = (HEADROOM_SWEEP, HEADROOM_REGIME_A_PLATEAU)
-_FLOOR_FIELDS = BOUND_PROVENANCE_FIELDS[:6]
-_FLOOR_KEYS = BOUND_PROVENANCE_FIELDS[1:6]
-_CEILING_FIELDS = BOUND_PROVENANCE_FIELDS[6:]
+_FLOOR_KEYS = tuple(f for f in _HEADROOM_PART if f != "floor_source")
 #: What :func:`calibration_identity` reads off a report: the calibration in force, as
 #: ``fit_results`` columns of the same names. ``calibration_state`` takes only
 #: :data:`~softae.analysis.eis.report.CALIBRATION_STATES` and discriminates the other two.
@@ -221,7 +249,9 @@ __all__ = ["VALUE", "LOWER_BOUND", "UPPER_BOUND", "KINDS", "CLASSIFIED_REGIMES",
            "U_SHAPE_REASONS", "U_BAD_DATA_REASONS", "VALUE_WITHHELD_REGIMES",
            "VALUE_ADMITTED_BASES", "WITHHELD_REGIME", "WITHHELD_BASIS", "WITHHELD_GATES",
            "WITHHELD_REASONS", "UNROUTED_OBSERVATION_FIELDS", "UNROUTED_REPORT_FIELDS",
-           "BOUND_PROVENANCE_FIELDS", "FLOOR_SOURCE_NONE", "FLOOR_SOURCE_UNLABELLED",
+           "FLOOR_PROVENANCE_FIELDS", "CEILING_PROVENANCE_FIELDS",
+           "BOUND_PROVENANCE_FIELDS", "ADMISSION_FIELDS", "ADMISSION_PROVENANCE_FIELDS",
+           "FLOOR_CLASS_UNCHECKED_STATES", "FLOOR_SOURCE_NONE", "FLOOR_SOURCE_UNLABELLED",
            "FLOOR_SOURCES", "CALIBRATION_IDENTITY_FIELDS", "REPLICATE_MEAN",
            "SigmaObservation", "bound_provenance", "calibration_identity",
            "calibration_json", "is_classified", "merge_calibrations", "replicate_mean",
@@ -388,6 +418,9 @@ def _floor_fields(report: Any) -> dict[str, Any]:
     :data:`FLOOR_SOURCE_NONE` whatever source it rides under: naming a source beside
     empty floor columns would spell "looked up, none applied" for "never looked up".
     The past-ladder exit keeps its source: its lookup impedance is a floor number.
+
+    The decision's ``z_lookup_basis`` and ``floor_class_state`` ride with the floor
+    numbers and are ``None`` wherever those are: no lookup was made to describe.
     """
     h = getattr(report, "headroom", None)
     source = getattr(report, "headroom_source", None)
@@ -402,10 +435,15 @@ def _floor_fields(report: Any) -> dict[str, Any]:
     }
     if all(v is None for v in numbers.values()):
         return {"floor_source": FLOOR_SOURCE_NONE, **dict.fromkeys(_FLOOR_KEYS)}
+    state = _token(getattr(h, "floor_class_state", None))
     return {
         "floor_source": source if source in _DECISION_SOURCES else FLOOR_SOURCE_UNLABELLED,
         **numbers,
-        "floor_class_provisional": _flag(getattr(h, "floor_class_provisional", None)),
+        "floor_class_provisional": (
+            None if state in FLOOR_CLASS_UNCHECKED_STATES
+            else _flag(getattr(h, "floor_class_provisional", None))),
+        "floor_z_lookup_basis": _token(getattr(h, "z_lookup_basis", None)),
+        "floor_class_state": state,
     }
 
 
@@ -422,16 +460,49 @@ def _ceiling_fields(s: Any) -> dict[str, Any]:
     }
 
 
-def _report_ceiling_fields(report: Any) -> dict[str, Any]:
-    """:func:`_ceiling_fields` of ``report.sigma``; all ``None`` (*not recorded*) without one.
+def _token(x: Any) -> str | None:
+    """A non-empty ``str``, else ``None``: ``""`` and a missing field are *not recorded*."""
+    return x if isinstance(x, str) and x else None
+
+
+def _admission_fields(s: Any) -> dict[str, Any]:
+    """:data:`ADMISSION_FIELDS` off a ``SigmaReport``, each by ``getattr`` with a default.
+
+    A reason is ``""`` beside a recorded check that had nothing to say, and ``None``
+    beside an unrecorded check — never a reason for a check that is not there (§12).
+    """
+    out: dict[str, Any] = {
+        "conductance_check": _token(getattr(s, "conductance_check", None)),
+        "conductance_ratio": _finite(getattr(s, "conductance_ratio", None)),
+        "conductance_g_lo_S": _finite(getattr(s, "conductance_g_lo_S", None)),
+        "conductance_f_hz": _finite(getattr(s, "conductance_f_hz", None)),
+        "judgement": _token(getattr(s, "judgement", None)),
+    }
+    for check, reason in _REASON_OF.items():
+        text = getattr(s, reason, None)
+        out[reason] = None if out[check] is None else (text if isinstance(text, str) else "")
+    return out
+
+
+def _sigma_fields(report: Any) -> dict[str, Any]:
+    """The ceiling and admission fields of ``report.sigma``; all ``None`` (*not
+    recorded*) without one.
 
     No ``sigma`` is a report shape, not an error: a ``provenance=`` object may carry the
     floor alone. Its ceiling is unknown, which is ``None`` — not ``""`` ("not a bound").
     """
     sigma = getattr(report, "sigma", None)
     if sigma is None:
-        return dict.fromkeys(_CEILING_FIELDS)
-    return _ceiling_fields(sigma)
+        return dict.fromkeys(_SIGMA_PART)
+    return {**_ceiling_fields(sigma), **_admission_fields(sigma)}
+
+
+def _envelope_fields(report: Any) -> dict[str, Any]:
+    """The statistic the envelope **published** — ``raw`` when ``stray_corrected`` was
+    asked for and the asset lacks it — so it never names a correction that did not run.
+    ``None`` with no envelope (the legacy engine)."""
+    env = getattr(report, "envelope", None)
+    return {"phase_floor_statistic": _token(getattr(env, "phase_floor_statistic", None))}
 
 
 def _read_part(read: Any, report: Any, fields: tuple[str, ...]) -> dict[str, Any] | None:
@@ -443,14 +514,22 @@ def _read_part(read: Any, report: Any, fields: tuple[str, ...]) -> dict[str, Any
         return None
 
 
-def bound_provenance(report: Any) -> dict[str, Any] | None:
-    """The floor and ceiling provenance of one report, keyed by
-    :data:`BOUND_PROVENANCE_FIELDS`. Never raises.
+#: Each part :func:`bound_provenance` reads, with the fields it supplies.
+_PARTS = ((_floor_fields, _HEADROOM_PART), (_sigma_fields, _SIGMA_PART),
+          (_envelope_fields, _ENVELOPE_PART))
 
-    The floor (``report.headroom`` / ``headroom_source``) and the ceiling
-    (``report.sigma``) are read independently, so a part that is missing or cannot be
-    read costs its own fields only — ``None`` each, *not recorded* — never the other
-    part's. ``None`` overall only when *both* parts are unreadable, or for no report.
+
+def bound_provenance(report: Any) -> dict[str, Any] | None:
+    """The floor, ceiling and admission provenance of one report, keyed by
+    :data:`BOUND_PROVENANCE_FIELDS` in that order. Never raises.
+
+    Three parts are read independently, one per object they come off: the floor and its
+    lookup basis and class state (``report.headroom`` / ``headroom_source``), the ceiling
+    and the admission fields (``report.sigma``), and the statistic in force
+    (``report.envelope``). A part that is missing or cannot be read costs its own fields
+    only — ``None`` each, *not recorded* — never another part's. ``None`` overall only
+    when *every* part is unreadable, or for no report. Every admission field is read by
+    ``getattr`` with a default, so a report predating them reads ``None`` for each.
 
     One reading for ``fit_results`` and ``observation_json`` alike, as
     :func:`sigma_observation` is for the stated σ. No ceiling row ids are kept: on a
@@ -459,12 +538,13 @@ def bound_provenance(report: Any) -> dict[str, Any] | None:
     """
     if report is None:
         return None
-    floor = _read_part(_floor_fields, report, _FLOOR_FIELDS)
-    ceiling = _read_part(_report_ceiling_fields, report, _CEILING_FIELDS)
-    if floor is None and ceiling is None:
+    parts = [(_read_part(read, report, fields), fields) for read, fields in _PARTS]
+    if all(part is None for part, _ in parts):
         return None
-    return {**(floor or dict.fromkeys(_FLOOR_FIELDS)),
-            **(ceiling or dict.fromkeys(_CEILING_FIELDS))}
+    read = {}
+    for part, fields in parts:
+        read.update(part if part is not None else dict.fromkeys(fields))
+    return {name: read.get(name) for name in BOUND_PROVENANCE_FIELDS}
 
 
 def calibration_identity(report: Any) -> dict[str, Any]:

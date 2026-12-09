@@ -2126,10 +2126,12 @@ class TestBothRefusalsRunOutsideTheGateFlag:
 
 
 def _pre_slice(sigma) -> dict:
+    """Every field the classifier does not write. ``judgement`` is the classifier's too:
+    with classification disabled it reads ``unscreened`` (admission item 2)."""
     import dataclasses
 
     return {f.name: getattr(sigma, f.name) for f in dataclasses.fields(sigma)
-            if not f.name.startswith("regime")}
+            if not f.name.startswith(("regime", "judgement"))}
 
 
 def _nan_equal(a: dict, b: dict) -> set:
@@ -2358,7 +2360,7 @@ def test_analyze_spectrum_regime_b_taken_headroom_none_source_regime_b(monkeypat
     """F3: a taken B route's label is ``regime_b_route``'s outcome, which reads no phase
     floor, so the report carries no floor decision and names the route as the source —
     never the sweep's floor beside a label the sweep did not decide."""
-    from softae.analysis.eis.observation import BOUND_PROVENANCE_FIELDS, bound_provenance
+    from softae.analysis.eis.observation import FLOOR_PROVENANCE_FIELDS, bound_provenance
     from softae.analysis.eis.report import HEADROOM_REGIME_B, REGIME_B_FILM_ARC
 
     on = _b_two_feature(monkeypatch, regime_b=True)
@@ -2368,7 +2370,7 @@ def test_analyze_spectrum_regime_b_taken_headroom_none_source_regime_b(monkeypat
     assert (on.headroom, on.headroom_source) == (None, HEADROOM_REGIME_B)
     p = bound_provenance(on)
     assert p["floor_source"] == HEADROOM_REGIME_B
-    assert all(p[k] is None for k in BOUND_PROVENANCE_FIELDS[1:6])
+    assert all(p[k] is None for k in FLOOR_PROVENANCE_FIELDS if k != "floor_source")
     # CONTROL: the same spectrum, route not taken, still carries the sweep decision.
     assert not off.sigma.regime_active
     assert off.headroom_source == "sweep" and off.headroom is not None

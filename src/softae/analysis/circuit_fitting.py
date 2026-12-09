@@ -115,9 +115,9 @@ class FitResult:
     #: Admission-gate log for the spectrum this fit came from (E0), in
     #: ``run_gates`` entry form.  Empty on the legacy path and on pre-E0 records.
     gate_log: list[dict[str, Any]] = field(default_factory=list)
-    #: Which resistance the evidence licensed reporting: ``"split"`` | ``"sum"`` |
-    #: ``"bound"`` | ``"bound_unqualified"``.  Legacy always reports ``"split"``,
-    #: which is what it has always done.
+    #: Always ``"split"``: nothing in ``src`` assigns or reads it.  The claim a
+    #: spectrum states lives on ``SigmaReport`` (``mode``, ``R_basis``), and
+    #: ``fit_results.report_mode`` is written from ``SigmaReport.mode``, not from here.
     report_mode: str = "split"
     #: How many of the spectrum's points the optimiser actually saw, and how many
     #: :func:`usable_points` withheld from it.  These describe *this fitter's* mask

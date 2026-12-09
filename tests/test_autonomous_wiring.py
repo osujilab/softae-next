@@ -3639,8 +3639,9 @@ def b_relabelled_shape_u(monkeypatch):
     monkeypatch.setattr(regime_mod, "classify_regime", relabel)
 
 
-def _bad_data_u_bound_raw():
-    """The B bound fixture under 30 % multiplicative noise: U ``incoherent``, a bound."""
+def _bad_data_u_raw():
+    """The B bound fixture under 30 % multiplicative noise: U ``incoherent``, stated
+    ``not_judged`` since the admission wave (A3; was: an old-route bound)."""
     import itertools
 
     import numpy as np
@@ -3670,30 +3671,31 @@ def test_eis_aggregate_objective_two_shape_u_bounds_kindless_counts_as_measured(
     assert out.basis == "replicates_not_combined"
 
 
-def test_eis_aggregate_objective_two_bad_data_u_bounds_unmeasured_with_calibration():
+def test_eis_aggregate_objective_two_bad_data_u_not_judged_unmeasured_with_calibration():
     """The counterpart: bad-data U never counts as measured, so the trial is a park
     count, as the ruling wants — now recorded: each spectrum's observation comes back
     (was ``None``), and two of them merge into one unclassified, kind-less observation
-    carrying the members' calibration (unmeasured_well_record_spec §2)."""
+    carrying the members' calibration (unmeasured_well_record_spec §2). Since the
+    admission wave (A3) each member states ``not_judged`` (was: an old-route bound)."""
     from softae.core.autonomous_wiring import (
         _sigma_from_eis_raw,
         _spectrum_report_from_raw,
         eis_impedance_objective,
     )
 
-    report = _spectrum_report_from_raw(_bad_data_u_bound_raw(), channel=5,
+    report = _spectrum_report_from_raw(_bad_data_u_raw(), channel=5,
                                        thickness_um=150.0, regime=_regime(True))
     assert (report.sigma.regime, report.sigma.regime_reason) == ("U", "incoherent")
-    assert report.sigma.is_bound              # the premise: an untold-shaped number
-    member = _sigma_from_eis_raw(_bad_data_u_bound_raw(), channel=5, thickness_um=150.0,
+    assert report.sigma.mode == "not_judged"  # the premise: bad data, no number stated
+    member = _sigma_from_eis_raw(_bad_data_u_raw(), channel=5, thickness_um=150.0,
                                  regime=_regime(True))
     assert (member.regime, member.regime_reason) == ("U", "incoherent")
     assert member.counts_as_measured is False and member.admitted is False
     assert member.calibration is not None
 
     out = eis_impedance_objective(
-        {measure_step_name(5): _bad_data_u_bound_raw(),
-         measure_step_name(6): _bad_data_u_bound_raw()},
+        {measure_step_name(5): _bad_data_u_raw(),
+         measure_step_name(6): _bad_data_u_raw()},
         PARAMS, thickness_for=lambda ch: 150.0, kind="sigma", regime=_regime(True))
     assert (out.kind, out.reported, out.admitted, out.classified) == (
         None, None, False, False)
@@ -3717,7 +3719,7 @@ def _aggregate_of(monkeypatch, outcomes: dict[int, object]) -> object:
 def _bad_data_member():
     from softae.core.autonomous_wiring import _sigma_from_eis_raw
 
-    return _sigma_from_eis_raw(_bad_data_u_bound_raw(), channel=6, thickness_um=150.0,
+    return _sigma_from_eis_raw(_bad_data_u_raw(), channel=6, thickness_um=150.0,
                                regime=_regime(True))
 
 
@@ -3787,11 +3789,15 @@ def test_scalar_from_eis_raw_volume_mode_unmeasured_shadow_float_and_log_unchang
     """Volume mode is out of scope: with the σ shadow a not-measured observation where it
     was ``None``, the returned mean |Z| and the ``eis_objective_shadow`` log are both
     HEAD's — including ``sigma_kind``, which the observation's own kind would move."""
+    import dataclasses
+
     import numpy as np
 
-    bad = _bad_data_member()
-    assert bad.kind == "upper_bound" and not bad.counts_as_measured   # would move the log
-    for raw in (_bad_data_u_bound_raw(), [np.array([[1.0, float("nan"), 0.5, 3.0, 4.0]])]):
+    # A kind is planted because since A3 a bad-data-U member has kind None, and with kind
+    # None the shadow log is identical with or without the guard, leaving it untested.
+    bad = dataclasses.replace(_bad_data_member(), kind="upper_bound")
+    assert bad.kind is not None and not bad.counts_as_measured   # would move the log
+    for raw in (_bad_data_u_raw(), [np.array([[1.0, float("nan"), 0.5, 3.0, 4.0]])]):
         head_out, head_logs = _shadow_events(monkeypatch, None, raw)
         new_out, new_logs = _shadow_events(monkeypatch, bad, raw)
         assert isinstance(head_out, float), head_out    # both raws yield a mean |Z|
@@ -3805,7 +3811,7 @@ def test_scalar_from_eis_raw_volume_mode_real_bad_data_float_unchanged():
     from softae.analysis.eis_data import EISResult
     from softae.core.autonomous_wiring import _scalar_from_eis_raw
 
-    raw = _bad_data_u_bound_raw()
+    raw = _bad_data_u_raw()
     out = _scalar_from_eis_raw(raw, channel=5, thickness_um=150.0, kind="mean_abs_z",
                                regime=_regime(True))
     assert out == float(EISResult.from_raw(raw, channel=5).z_magnitude.mean())

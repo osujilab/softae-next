@@ -3828,8 +3828,13 @@ class TestDoeObservationJson:
 
     @staticmethod
     def _bound_report(**headroom):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
         from softae.analysis.eis.report import HeadroomDecision, SigmaReport, SpectrumReport
 
+        # The admission wave's §12 fields, given to the frozen reports by `replace`.
+        admission = headroom.pop("admission", {})
         if headroom.pop("absent", False):
             decision, source = None, ""
         else:
@@ -3843,12 +3848,26 @@ class TestDoeObservationJson:
             upper_bound_basis="loss_at_numerator" if not reason else "unavailable",
             upper_bound_eps_deg=0.7 if not reason else float("nan"),
             upper_bound_reason=reason, regime="C", regime_reason="no_plateau")
+        sigma = replace(sigma, **admission.get("sigma", {}))
+        if admission.get("headroom"):
+            decision = replace(decision, **admission["headroom"])
+        envelope = (SimpleNamespace(phase_floor_statistic=admission["statistic"])
+                    if "statistic" in admission else None)
         return SpectrumReport(engine="gated", sigma=sigma, headroom=decision,
-                              headroom_source=source)
+                              headroom_source=source, envelope=envelope)
+
+    #: The value-admission wave's ten keys as a report without them reads: all null
+    #: (`eis_value_admission_wave_spec.md` §5.3, §12 — not recorded).
+    NO_ADMISSION = {"conductance_check": None, "conductance_reason": None,
+                    "conductance_ratio": None, "conductance_g_lo_S": None,
+                    "conductance_f_hz": None, "judgement": None, "judgement_reason": None,
+                    "floor_z_lookup_basis": None, "phase_floor_statistic": None,
+                    "floor_class_state": None}
 
     #: Each report's expected record, written out rather than derived from the code
-    #: under test. Three facts a reader must tell apart: a stated ceiling and its floor;
-    #: a ceiling-less bound with its lookup and reason; a report read with no decision.
+    #: under test. Four facts a reader must tell apart: a stated ceiling and its floor;
+    #: a ceiling-less bound with its lookup and reason; a report read with no decision;
+    #: and the admission wave's fields set, a no_coverage class state nulling the flag.
     BOUND_CASES = {
         "stated_loss_ceiling": (
             dict(floor_tand=0.0123, floor_z_anchor_ohm=1.0e7, floor_row_ids=(101, 102),
@@ -3856,21 +3875,44 @@ class TestDoeObservationJson:
             {"floor_source": "sweep", "floor_z_lookup_ohm": 2.0e6, "tand_floor": 0.0123,
              "phase_noise_at_ohm": 1.0e7, "floor_row_ids": [101, 102],
              "floor_class_provisional": True, "ceiling_basis": "loss_at_numerator",
-             "ceiling_f_hz": 6.475, "ceiling_eps_deg": 0.7, "ceiling_reason": ""}),
+             "ceiling_f_hz": 6.475, "ceiling_eps_deg": 0.7, "ceiling_reason": "",
+             **NO_ADMISSION}),
         "ceiling_less_past_ladder": (
             dict(z_lookup_ohm=3.0e9),
             {"floor_source": "sweep", "floor_z_lookup_ohm": 3.0e9, "tand_floor": None,
              "phase_noise_at_ohm": None, "floor_row_ids": None,
              "floor_class_provisional": False, "ceiling_basis": "unavailable",
              "ceiling_f_hz": None, "ceiling_eps_deg": None,
-             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder"}),
+             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder", **NO_ADMISSION}),
         "no_deciding_decision": (
             dict(absent=True),
             {"floor_source": "none", "floor_z_lookup_ohm": None, "tand_floor": None,
              "phase_noise_at_ohm": None, "floor_row_ids": None,
              "floor_class_provisional": None, "ceiling_basis": "unavailable",
              "ceiling_f_hz": None, "ceiling_eps_deg": None,
-             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder"}),
+             "ceiling_reason": "past_ladder: |Z| 3e9 above ladder", **NO_ADMISSION}),
+        "admission_fields_set": (
+            dict(floor_tand=0.0123, floor_z_anchor_ohm=1.0e7, floor_row_ids=(101, 102),
+                 z_lookup_ohm=2.0e6, floor_class_provisional=True,
+                 admission={"sigma": {"conductance_check": "would_refuse",
+                                      "conductance_reason": "",
+                                      "conductance_ratio": 8.76,
+                                      "conductance_g_lo_S": 3.1e-9,
+                                      "conductance_f_hz": 0.65, "judgement": "judged",
+                                      "judgement_reason": ""},
+                            "headroom": {"z_lookup_basis": "numerator",
+                                         "floor_class_state": "no_coverage"},
+                            "statistic": "stray_corrected"}),
+            {"floor_source": "sweep", "floor_z_lookup_ohm": 2.0e6, "tand_floor": 0.0123,
+             "phase_noise_at_ohm": 1.0e7, "floor_row_ids": [101, 102],
+             "floor_class_provisional": None, "ceiling_basis": "loss_at_numerator",
+             "ceiling_f_hz": 6.475, "ceiling_eps_deg": 0.7, "ceiling_reason": "",
+             "conductance_check": "would_refuse", "conductance_reason": "",
+             "conductance_ratio": 8.76, "conductance_g_lo_S": 3.1e-9,
+             "conductance_f_hz": 0.65, "judgement": "judged", "judgement_reason": "",
+             "floor_z_lookup_basis": "numerator",
+             "phase_floor_statistic": "stray_corrected",
+             "floor_class_state": "no_coverage"}),
     }
 
     @pytest.mark.parametrize("case", sorted(BOUND_CASES))

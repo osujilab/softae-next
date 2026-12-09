@@ -38,6 +38,13 @@ from typing import Any
 import numpy as np
 import structlog
 
+from softae.analysis.eis.admission import (
+    CHECK_NOT_APPLICABLE,
+    apply_conductance_check,
+    judgement_of,
+    not_judged_sigma,
+    note_not_judged,
+)
 from softae.analysis.eis.arc import annotate_arc_closure, arc_closure
 from softae.analysis.eis.engine_support import (
     _as_eis,
@@ -62,6 +69,7 @@ from softae.analysis.eis.report import (
     HEADROOM_REGIME_A_PLATEAU,
     HEADROOM_REGIME_B,
     HEADROOM_SWEEP,
+    NOT_JUDGED,
     REGIME_B_ARC_LOWER,
     REGIME_B_FILM_ARC,
     REGIME_B_NO_ARC,
@@ -1003,6 +1011,118 @@ def _regime_report(eis_result: Any, verdict: Any, route_a: bool, today: SigmaRep
     return chosen, ceiling, mode, None
 
 
+def _judged_claim(
+    eis_result: Any, *, f_ok: np.ndarray, Z_ok: np.ndarray, env: Any,
+    cell: CellConstant | None, gate_cfg: Any, reg_cfg: Any, pre_cfg: Any, verdict: Any,
+    arc: Any, fit: Any, R: float, R_se: float, basis: str, rho: Any, model_free_R: float,
+    cell_capacitance: float | None, aware: bool, judgement: str, judgement_reason: str,
+) -> tuple[SigmaReport, SigmaCeiling, str, Any, str]:
+    """The claim a judged spectrum states: label, ceiling, refusal (a), regime route.
+
+    :func:`analyze_spectrum`'s judged branch, moved here unchanged. Returns
+    ``(sigma, ceiling, mode, deciding, deciding_source)`` — what that function's tail
+    reads; ``deciding`` is the :class:`~softae.analysis.eis.report.HeadroomDecision`
+    that set the label, or ``None``.
+    """
+    decision = decide_report_mode(
+        f_ok, Z_ok, envelope=env, cell=cell,
+        tand_headroom_mult=gate_cfg.tand_headroom_mult,
+    )
+    mode, provisional, headroom = (
+        decision.mode, decision.provisional, decision.headroom)
+    # The ceiling is evaluated at the frequency that DECIDED the label — the headroom
+    # numerator's — and with the floor that decided it, which is why the whole
+    # ``decision`` is handed over rather than its mode. A missing numerator frequency
+    # or floor yields ``basis="unavailable"``, never ``min(f)`` and never the headline.
+    ceiling = sigma_loss_ceiling(f_ok, Z_ok, envelope=env, cell=cell, decision=decision)
+
+    route_a = bool(reg_cfg.enabled and verdict is not None and verdict.is_a)
+    route_b = getattr(reg_cfg, "b_route", False) is True
+
+    # ── Two arithmetic refusals (T11.46), and NEITHER reads ``gate_cfg.enabled`` ──
+    #
+    # Same footing as analyze_spectrum's empty-survivor refusal, and for the same reason it
+    # gives: an operator may choose to *observe* a verdict rather than enforce it;
+    # nobody can choose to fit nothing — and nobody can choose to report an
+    # extrapolation as a reading, or a number whose error bar is larger than itself.
+    # Both of these are arithmetic on quantities already in hand, not policies with
+    # thresholds, so there is no verdict here for an operator to observe.
+    #
+    # Neither arms the gates wholesale. The P4 ruling stands — the gate stack is
+    # advisory and has never been validated on real data — and every Front-2 detector
+    # that saw these conditions (``gate_degeneracy``, ``gate_model_free_crosscheck``,
+    # ``gate_relative_standard_error``) goes on spending its answer on a log line.
+    # Neither touches the fitter: the optimiser runs exactly as it did, and what
+    # changes is only what the engine is willing to *say* about what came back.
+    arc_open = _arc_open_unmild(arc, pre_cfg)
+    if arc_open:
+        # (a). The claim class drops to a bound whether or not a ceiling could be
+        # computed: a ceiling that failed to evaluate must not promote the row back to
+        # a value (``SUBAGENT_RULES`` §3.1(a)).
+        ceiling = _admittance_ceiling(cell, model_free_R, ceiling)
+        # Promote a value to a bound and NEVER re-label a bound that already exists.
+        # ``bound_unqualified`` means the phase floor this row cleared was
+        # extrapolated, and that provenance has nothing to do with the arc: writing
+        # ``"bound"`` over it would assert a floor had been measured when it had not
+        # (``SUBAGENT_RULES`` §3.1(a)) — caught by
+        # ``test_an_unmeasured_phase_noise_yields_a_bound_never_a_value``, which is
+        # the pin for exactly that claim.
+        if mode not in ("bound", "bound_unqualified"):
+            mode = "bound"
+    # (b) ran in analyze_spectrum, before (a), and the order is free: (a) reads the arc and the
+    # admittance and never the fit, (b) rewrites the fit and never the ceiling. That
+    # is what lets them compose — (b) removes the value, (a) supplies the bound that
+    # stands without one.
+    sigma = _sigma_from_R(
+        R if fit.success else float("nan"),
+        cell, mode=mode, provisional=provisional, ceiling=ceiling,
+        phase_headroom=headroom, model_free_R=model_free_R,
+        R_se=R_se, R_basis=basis, rho=rho,
+        bound_without_fit=arc_open,
+    )
+    # The numerator's provenance is decided upstream and has nothing to do with the
+    # resistance `_sigma_from_R` converts, so it is attached here rather than threaded
+    # through that signature. `window` rides as `headroom_window`: 1 means the minimum
+    # was taken on a single point, which is a different claim from a windowed one and
+    # must not be spelled the same way (`SUBAGENT_RULES` 3.1(a)).
+    from dataclasses import replace as _replace
+
+    sigma = _replace(
+        sigma,
+        numerator_f_hz=decision.numerator_f_hz,
+        numerator_phase_deg=decision.numerator_phase_deg,
+        numerator_phase_saturated=decision.numerator_phase_saturated,
+        headroom_window=decision.window,
+    )
+    sigma, ceiling, mode, taken = _regime_report(
+        eis_result, verdict, route_a, sigma, ceiling, mode, arc_open=arc_open,
+        route_b=route_b, c_cell=cell_capacitance,
+        cell=cell, envelope=env, tand_headroom_mult=gate_cfg.tand_headroom_mult,
+        R_engine=R if fit.success else float("nan"),
+    )
+    # What set the label travels with the report, so the floor stored beside
+    # ``phase_headroom`` is the one that headroom was divided by — and a taken B route,
+    # whose label no floor decided, stores none rather than the sweep's.
+    deciding, deciding_source = taken or (decision, HEADROOM_SWEEP)
+    # Refusal (a) is BYPASSED on a taken regime route (A: spec §4; B: slice 2 §3.2): an
+    # A foot is the arc's end and the CPE spike below it is the electrode, and on B
+    # today's admittance ceiling *is* K/R_x. Today's answer is still computed — it is the
+    # shadow's ``today_*`` and the fallback should the route fail — but not announced.
+    if arc_open and not sigma.regime_active:
+        logger.info("eis_arc_open_bound",
+                    channel=getattr(eis_result, "channel", None),
+                    phase_low_deg=float(getattr(arc, "phase_low_deg", float("nan"))),
+                    f_peak_hz=float(getattr(arc, "f_peak_hz", float("nan"))),
+                    ceiling_S_per_cm=ceiling.value, basis=ceiling.basis,
+                    model_free_R_ohm=float(model_free_R),
+                    msg="arc did not close in band — R1 is an extrapolation, so the "
+                        "row reports a ceiling on sigma and never a fitted value")
+    stamp = dict(regime_aware=aware, judgement=judgement, judgement_reason=judgement_reason)
+    sigma = _replace(sigma, **stamp, unrouted=(
+        None if sigma.unrouted is None else _replace(sigma.unrouted, **stamp)))
+    return sigma, ceiling, mode, deciding, deciding_source
+
+
 def analyze_spectrum(
     eis_result: Any,
     *,
@@ -1137,6 +1257,12 @@ def analyze_spectrum(
                     msg="spectrum rejected before the correction stage")
 
     n_surviving = int(np.asarray(mask, dtype=bool).sum())
+    # Regime slice 1: classified on every corrected point, BEFORE the gate mask (spec §1),
+    # and before any claim: whether this spectrum is a measurement at all is decided
+    # first (admission item 2, spec §3.3), and recorded on every gated return.
+    reg_cfg = regime if regime is not None else regime_settings()
+    verdict = _classify_quietly(eis_result, freq, Z_work)
+    judgement, judgement_reason = judgement_of(verdict)
     pre = reduce_gates(results, n_surviving=n_surviving,
                        min_fit_pts=gate_cfg.min_fit_pts, enabled=gate_cfg.enabled)
 
@@ -1196,7 +1322,9 @@ def analyze_spectrum(
         )
         return SpectrumReport(
             engine="gated", fit=None,
-            sigma=SigmaReport(mode="unavailable"),
+            sigma=SigmaReport(mode="unavailable", judgement=judgement,
+                              judgement_reason=judgement_reason,
+                              **CHECK_NOT_APPLICABLE.fields()),
             quality=pre, gate_log=tuple(log), mask=mask, cell=cell, envelope=env,
             # Which correction was *in force* belongs in the provenance even when the
             # spectrum never reached the fit — the outcome says whether it ran.
@@ -1353,112 +1481,42 @@ def analyze_spectrum(
     arc = annotate_arc_closure(fit, surviving)
 
     f_ok, Z_ok = _physics_complex(surviving)
-    decision = decide_report_mode(
-        f_ok, Z_ok, envelope=env, cell=cell,
-        tand_headroom_mult=gate_cfg.tand_headroom_mult,
-    )
-    mode, provisional, headroom = (
-        decision.mode, decision.provisional, decision.headroom)
-    # The ceiling is evaluated at the frequency that DECIDED the label — the headroom
-    # numerator's — and with the floor that decided it, which is why the whole
-    # ``decision`` is handed over rather than its mode. A missing numerator frequency
-    # or floor yields ``basis="unavailable"``, never ``min(f)`` and never the headline.
-    ceiling = sigma_loss_ceiling(f_ok, Z_ok, envelope=env, cell=cell, decision=decision)
-
     R, R_se, basis, rho = _resolve_reported_resistance(
         fit, rho_degenerate=gate_cfg.rho_degenerate)
     model_free_R = model_free_r_bulk(Z_ok)
-    # Regime slice 1: classified on every corrected point, BEFORE the gate mask (spec §1).
-    reg_cfg = regime if regime is not None else regime_settings()
-    verdict = _classify_quietly(eis_result, freq, Z_work)
-    route_a = bool(reg_cfg.enabled and verdict is not None and verdict.is_a)
-    route_b = getattr(reg_cfg, "b_route", False) is True
-
-    # ── Two arithmetic refusals (T11.46), and NEITHER reads ``gate_cfg.enabled`` ──
-    #
-    # Same footing as the empty-survivor refusal above, and for the same reason it
-    # gives: an operator may choose to *observe* a verdict rather than enforce it;
-    # nobody can choose to fit nothing — and nobody can choose to report an
-    # extrapolation as a reading, or a number whose error bar is larger than itself.
-    # Both of these are arithmetic on quantities already in hand, not policies with
-    # thresholds, so there is no verdict here for an operator to observe.
-    #
-    # Neither arms the gates wholesale. The P4 ruling stands — the gate stack is
-    # advisory and has never been validated on real data — and every Front-2 detector
-    # that saw these conditions (``gate_degeneracy``, ``gate_model_free_crosscheck``,
-    # ``gate_relative_standard_error``) goes on spending its answer on a log line.
-    # Neither touches the fitter: the optimiser runs exactly as it did, and what
-    # changes is only what the engine is willing to *say* about what came back.
-    arc_open = _arc_open_unmild(arc, pre_cfg)
-    if arc_open:
-        # (a). The claim class drops to a bound whether or not a ceiling could be
-        # computed: a ceiling that failed to evaluate must not promote the row back to
-        # a value (``SUBAGENT_RULES`` §3.1(a)).
-        ceiling = _admittance_ceiling(cell, model_free_R, ceiling)
-        # Promote a value to a bound and NEVER re-label a bound that already exists.
-        # ``bound_unqualified`` means the phase floor this row cleared was
-        # extrapolated, and that provenance has nothing to do with the arc: writing
-        # ``"bound"`` over it would assert a floor had been measured when it had not
-        # (``SUBAGENT_RULES`` §3.1(a)) — caught by
-        # ``test_an_unmeasured_phase_noise_yields_a_bound_never_a_value``, which is
-        # the pin for exactly that claim.
-        if mode not in ("bound", "bound_unqualified"):
-            mode = "bound"
-    # (b) runs after (a) and the order is free: (a) reads the arc and the admittance
-    # and never the fit, (b) rewrites the fit and never the ceiling. That is what
-    # lets them compose — (b) removes the value, (a) supplies the bound that stands
-    # without one.
-    undetermined = _demote_if_undetermined(fit, R, R_se, model_free_R)
-
-    sigma = _sigma_from_R(
-        R if fit.success else float("nan"),
-        cell, mode=mode, provisional=provisional, ceiling=ceiling,
-        phase_headroom=headroom, model_free_R=model_free_R,
-        R_se=R_se, R_basis=basis, rho=rho,
-        bound_without_fit=arc_open,
-    )
-    # The numerator's provenance is decided upstream and has nothing to do with the
-    # resistance `_sigma_from_R` converts, so it is attached here rather than threaded
-    # through that signature. `window` rides as `headroom_window`: 1 means the minimum
-    # was taken on a single point, which is a different claim from a windowed one and
-    # must not be spelled the same way (`SUBAGENT_RULES` 3.1(a)).
-    from dataclasses import replace as _replace
-
-    sigma = _replace(
-        sigma,
-        numerator_f_hz=decision.numerator_f_hz,
-        numerator_phase_deg=decision.numerator_phase_deg,
-        numerator_phase_saturated=decision.numerator_phase_saturated,
-        headroom_window=decision.window,
-    )
-    sigma, ceiling, mode, taken = _regime_report(
-        eis_result, verdict, route_a, sigma, ceiling, mode, arc_open=arc_open,
-        route_b=route_b, c_cell=cell_capacitance,
-        cell=cell, envelope=env, tand_headroom_mult=gate_cfg.tand_headroom_mult,
-        R_engine=R if fit.success else float("nan"),
-    )
-    # What set the label travels with the report, so the floor stored beside
-    # ``phase_headroom`` is the one that headroom was divided by — and a taken B route,
-    # whose label no floor decided, stores none rather than the sweep's.
-    deciding, deciding_source = taken or (decision, HEADROOM_SWEEP)
-    # Refusal (a) is BYPASSED on a taken regime route (A: spec §4; B: slice 2 §3.2): an
-    # A foot is the arc's end and the CPE spike below it is the electrode, and on B
-    # today's admittance ceiling *is* K/R_x. Today's answer is still computed — it is the
-    # shadow's ``today_*`` and the fallback should the route fail — but not announced.
-    if arc_open and not sigma.regime_active:
-        logger.info("eis_arc_open_bound",
-                    channel=getattr(eis_result, "channel", None),
-                    phase_low_deg=float(getattr(arc, "phase_low_deg", float("nan"))),
-                    f_peak_hz=float(getattr(arc, "f_peak_hz", float("nan"))),
-                    ceiling_S_per_cm=ceiling.value, basis=ceiling.basis,
-                    model_free_R_ohm=float(model_free_R),
-                    msg="arc did not close in band — R1 is an extrapolation, so the "
-                        "row reports a ceiling on sigma and never a fitted value")
     # The flag state this report was analysed under, for observation.py: with it off
     # the campaign decision must be the pre-regime rule, and only this field can say so.
     aware = bool(reg_cfg.enabled)
-    sigma = _replace(sigma, regime_aware=aware, unrouted=(
-        None if sigma.unrouted is None else _replace(sigma.unrouted, regime_aware=aware)))
+    # Refusal (b) (T11.46) runs on EVERY fitted spectrum, judged or not, because it acts
+    # on the FIT — ``success``, ``error_msg``, ``R1`` — and the settle path reads the fit
+    # (``autonomous_wiring._report_sigma``): item 2 must change no campaign-visible fit
+    # (spec §3.3). Its only other output is the issue text below. Refusal (a) touches
+    # the claim alone (ceiling and mode), so it stays on the judged branch.
+    undetermined = _demote_if_undetermined(fit, R, R_se, model_free_R)
+    if judgement == NOT_JUDGED:
+        # Admission item 2 (spec §3.3): bad-data U is not a measurement, so no label is
+        # attempted — no headroom, ceiling, refusal (a), route or conductance check. The
+        # fit still ran and its resistance stays on the report as evidence, NaN where
+        # (b) removed it, exactly as the pre-wave report would have carried it.
+        R_kept = R if fit.success else float("nan")
+        sigma = not_judged_sigma(
+            verdict, R_kept, _sigma_or_nan(cell, R_kept), aware=aware,
+            R_reported_se_ohm=float(R_se), R_basis=basis, rho=rho,
+            model_free_R_ohm=model_free_R,
+            **(_cell_fields(cell) if cell is not None else {}))
+        mode, ceiling = NOT_JUDGED, SigmaCeiling()
+        deciding, deciding_source = None, ""
+    else:
+        sigma, ceiling, mode, deciding, deciding_source = _judged_claim(
+            eis_result, f_ok=f_ok, Z_ok=Z_ok, env=env, cell=cell, gate_cfg=gate_cfg,
+            reg_cfg=reg_cfg, pre_cfg=pre_cfg, verdict=verdict, arc=arc, fit=fit, R=R,
+            R_se=R_se, basis=basis, rho=rho, model_free_R=model_free_R,
+            cell_capacitance=cell_capacitance, aware=aware, judgement=judgement,
+            judgement_reason=judgement_reason)
+    # Admission item 1, record-only (spec §12): judges the STATED value, changes no claim.
+    sigma = apply_conductance_check(
+        sigma, source=deciding_source, f_ok=f_ok, Z_ok=Z_ok, fit=fit, verdict=verdict,
+        channel=getattr(eis_result, "channel", None))
 
     # Front 2 — how well determined is the answer? These read the fit from ctx and
     # never remove points: by the time a fit exists the data has been admitted.
@@ -1490,6 +1548,7 @@ def analyze_spectrum(
     if not arc.closed:
         quality.issues.append(arc.detail)
     _note_sigma_ceiling(sigma, ceiling, quality)
+    note_not_judged(sigma, quality.issues)
     quality.metrics.update(fit_report.metrics)
     # A correction that drove points non-physical is a data-quality fact, so it travels
     # with the verdict rather than living only in the log where nothing reads it.

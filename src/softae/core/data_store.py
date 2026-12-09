@@ -58,7 +58,7 @@ from softae.analysis.eis.observation import (
     calibration_json,
     sigma_observation,
 )
-from softae.analysis.eis.report import HEADROOM_REGIME_B
+from softae.analysis.eis.report import HEADROOM_REGIME_B, NOT_JUDGED
 from softae.analysis.eis_data import EISResult
 
 # The liveness predicate is IMPORTED, not re-implemented. `softae.core.run_lock`
@@ -484,7 +484,22 @@ CREATE TABLE IF NOT EXISTS fit_results (
     -- the discriminator for `calibration_hash` and `calibration_stale_reason`: NULL
     -- means NOT RECORDED (no report, or the row predates it) and then both are NULL;
     -- 'none' means a calibration was looked for and none was on file.
-    calibration_state       TEXT
+    calibration_state       TEXT,
+    -- Value-admission wave (eis_value_admission_wave_spec.md §5.3, §12), from
+    -- `observation.bound_provenance` via `_fit_provenance_columns`. Declared here as
+    -- well as in `_migrate_admission_wave_columns`, verbatim. All nullable, no default:
+    -- NULL means NOT RECORDED. The two reasons are '' beside a recorded check with
+    -- nothing to say, NULL beside a NULL check. `conductance_check` is record-only.
+    conductance_check       TEXT,
+    conductance_reason      TEXT,
+    conductance_ratio       REAL,
+    conductance_g_lo_S      REAL,
+    conductance_f_hz        REAL,
+    judgement               TEXT,
+    judgement_reason        TEXT,
+    floor_z_lookup_basis    TEXT,
+    phase_floor_statistic   TEXT,
+    floor_class_state       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_fit_results_measurement_id ON fit_results(measurement_id);
@@ -1047,8 +1062,18 @@ BOUND_PROVENANCE_COLUMNS: tuple[str, ...] = (
 )
 #: The column naming which calibration state the hash and reason above belong to.
 CALIBRATION_STATE_COLUMN = "calibration_state"
+#: The value-admission wave's columns and types (``eis_value_admission_wave_spec.md``
+#: §5.3), named as :data:`~softae.analysis.eis.observation.ADMISSION_PROVENANCE_FIELDS`.
+ADMISSION_COLUMN_TYPES: tuple[tuple[str, str], ...] = (
+    ("conductance_check", "TEXT"), ("conductance_reason", "TEXT"),
+    ("conductance_ratio", "REAL"), ("conductance_g_lo_S", "REAL"),
+    ("conductance_f_hz", "REAL"), ("judgement", "TEXT"), ("judgement_reason", "TEXT"),
+    ("floor_z_lookup_basis", "TEXT"), ("phase_floor_statistic", "TEXT"),
+    ("floor_class_state", "TEXT"),
+)
+ADMISSION_COLUMNS: tuple[str, ...] = tuple(name for name, _ in ADMISSION_COLUMN_TYPES)
 _ALL_PROVENANCE_COLUMNS = (FIT_PROVENANCE_COLUMNS + BOUND_PROVENANCE_COLUMNS
-                           + (CALIBRATION_STATE_COLUMN,))
+                           + (CALIBRATION_STATE_COLUMN,) + ADMISSION_COLUMNS)
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -1085,22 +1110,27 @@ def _fit_provenance_columns(source: Any | None) -> dict[str, Any]:
     """Calibration, phase-floor and ceiling provenance for one ``fit_results`` row.
 
     *source* is report-shaped — the ``report=`` or ``provenance=`` handed to
-    ``record_fit``. The floor and ceiling come from
+    ``record_fit``. The floor, ceiling and :data:`ADMISSION_COLUMNS` come from
     :func:`~softae.analysis.eis.observation.bound_provenance`, the one reading
-    ``observation_json`` also takes, which reads the two parts independently: a
-    *source* without ``sigma`` keeps its floor columns and leaves the ceiling's NULL.
+    ``observation_json`` also takes, which reads its parts independently: a *source*
+    without ``sigma`` keeps its floor columns and leaves the ceiling's NULL. Reading
+    the admission columns here puts them on the ``provenance=`` route too (spec §1).
     The calibration columns come from
     :func:`~softae.analysis.eis.observation.calibration_identity`, NULL all three unless
     the source names a known state; ``regime_aware`` is read by ``getattr`` with a
-    default (T11.43). **Never raises**: the router's fit row is worth more than its
-    provenance. All NULL with no *source* — ``floor_source`` NULL is *not recorded*,
-    which is what a row with no report honestly is; the values it takes otherwise are
+    default (T11.43). **Never raises**: the router's
+    fit row is worth more than its provenance. All NULL with no *source* —
+    ``floor_source`` NULL is *not recorded*, which is what a row with no report honestly
+    is; the values it takes otherwise are
     :data:`~softae.analysis.eis.observation.FLOOR_SOURCES`.
     """
     if source is None:
         return dict.fromkeys(_ALL_PROVENANCE_COLUMNS)
     bp = bound_provenance(source) or {}
     return {
+        # '' survives `_str_or_none`: only the two reasons carry it (§12).
+        **{name: (_f_or_none if sql == "REAL" else _str_or_none)(bp.get(name))
+           for name, sql in ADMISSION_COLUMN_TYPES},
         **calibration_identity(source),
         "tand_floor": _f_or_none(bp.get("tand_floor")),
         "phase_noise_at_ohm": _f_or_none(bp.get("phase_noise_at_ohm")),
@@ -1313,6 +1343,8 @@ class DataStore:
         self._migrate_calibration_state_column()
         # The ± the operator stated on a reference part's entered value, NULL if not.
         self._migrate_nominal_uncertainty()
+        # The value-admission wave: conductance test, judgement, floor lookup basis.
+        self._migrate_admission_wave_columns()
         # LAST, always: the ledger records the epochs every migration above has
         # just finished establishing, so it must not claim them before they hold.
         self._migrate_schema_version()
@@ -1967,7 +1999,8 @@ class DataStore:
         or, failing that, from *provenance* — a report-shaped object consulted for
         **those fourteen columns plus** ``phase_headroom`` **and nothing else**, so a
         caller can record what the report was read against without passing
-        ``report=`` and moving the gate columns (P.18). ``calibration_state`` (one of
+        ``report=`` and moving the gate columns (P.18); :data:`ADMISSION_COLUMNS` ride
+        the same route, so there are twenty-four. ``calibration_state`` (one of
         ``CALIBRATION_STATES``) is what tells an applied, stale, absent or unconsulted
         calibration apart; NULL is *not recorded*.
         ``phase_headroom`` is NULL on a taken regime-B route
@@ -2014,8 +2047,9 @@ class DataStore:
         extra["engine"] = _engine_label(extra["engine"], fit_result)
         # A bounded σ is not a value.  Storing it in ``sigma_S_per_cm`` would let any
         # reader that does not check ``sigma_is_bound`` treat a ceiling as a
-        # measurement, so the column is cleared and the bound travels separately.
-        if extra["sigma_is_bound"]:
+        # measurement, so the column is cleared and the bound travels separately. A
+        # spectrum not judged states neither, so K/R1 must not survive here either (§3.3).
+        if extra["sigma_is_bound"] or extra["report_mode"] == NOT_JUDGED:
             sigma = None
 
         run_id = self._run_id_for_measurement(measurement_id)
@@ -2038,14 +2072,18 @@ class DataStore:
                 phase_noise_at_ohm, floor_row_ids, floor_class_provisional,
                 regime_aware,
                 floor_source, floor_z_lookup_ohm, ceiling_basis, ceiling_f_hz,
-                ceiling_eps_deg, ceiling_reason, calibration_state)
+                ceiling_eps_deg, ceiling_reason, calibration_state,
+                conductance_check, conductance_reason, conductance_ratio,
+                conductance_g_lo_S, conductance_f_hz, judgement, judgement_reason,
+                floor_z_lookup_basis, phase_floor_statistic, floor_class_state)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?,
                        ?, ?, ?, ?, ?,
                        ?, ?, ?, ?, ?,
                        ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?)""",
+                       ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 measurement_id,
                 run_id,
@@ -2095,6 +2133,7 @@ class DataStore:
                 *(extra[name] for name in FIT_PROVENANCE_COLUMNS),
                 *(extra[name] for name in BOUND_PROVENANCE_COLUMNS),
                 extra[CALIBRATION_STATE_COLUMN],
+                *(extra[name] for name in ADMISSION_COLUMNS),
             ),
         )
         self._conn.commit()
@@ -4506,6 +4545,21 @@ class DataStore:
         if CALIBRATION_STATE_COLUMN not in cols:
             self._conn.execute(
                 f"ALTER TABLE fit_results ADD COLUMN {CALIBRATION_STATE_COLUMN} TEXT")
+        self._conn.commit()
+
+    def _migrate_admission_wave_columns(self) -> None:
+        """The value-admission wave's columns on ``fit_results`` (:data:`ADMISSION_COLUMNS`).
+
+        All nullable, no default, no backfill and no new :data:`SCHEMA_EPOCHS` row, for
+        :meth:`_migrate_bound_provenance_columns`' reason: a shape change, and no stored
+        number changes meaning. A pre-wave row reads NULL — *not recorded*.
+        """
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(fit_results)").fetchall()}
+        for column, sql_type in ADMISSION_COLUMN_TYPES:
+            if column not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE fit_results ADD COLUMN {column} {sql_type}")
         self._conn.commit()
 
     def _migrate_nominal_uncertainty(self) -> None:

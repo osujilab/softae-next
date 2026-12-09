@@ -35,7 +35,6 @@ import math
 from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from softae.analysis.eis.calibration import (
@@ -51,6 +50,7 @@ from softae.analysis.eis.envelope import (
 from softae.analysis.eis.geometry import CellConstant
 from softae.analysis.eis.report import decide_report_mode
 from softae.workflows.commissioning import PHASE_REFERENCE_MAX_EPS_DEG
+from tests.support.eis_numerator_spectra import numerator_spectrum
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -130,18 +130,6 @@ def _envelope(rows=COMMITTED_ROWS, **over) -> InstrumentEnvelope:
         phase_acc=_table(rows, **over),
         z_min_ohm=min(r[0] for r in rows), z_max_ohm=max(r[0] for r in rows),
     ).envelope()
-
-
-def _spectrum_at(z_med_ohm: float, tand: float, n: int = 41) -> tuple:
-    """A constant-``tan δ`` sweep whose median ``|Z|`` is exactly *z_med_ohm*.
-
-    ``tan δ = Re Z / |Im Z|`` is invariant under a real rescaling, so setting the median
-    magnitude does not touch the numerator the decision divides.
-    """
-    freq = np.logspace(0.0, 5.0, n)
-    w = 2.0 * np.pi * freq
-    Z = 1.0 / (tand * w * 1e-10 + 1j * w * 1e-10)
-    return freq, Z * (z_med_ohm / float(np.median(np.abs(Z))))
 
 
 def _events(monkeypatch) -> list[tuple[str, dict]]:
@@ -246,7 +234,7 @@ class TestTheFallbackWhenNoRowCarriesItsClass:
                                          eps_deg=(4.3513, 6.1200),
                                          load="capacitive"),
         ).envelope()
-        freq, Z = _spectrum_at(1.0e7, 0.05)
+        freq, Z = numerator_spectrum(1.0e7, 0.05)
 
         decision = decide_report_mode(freq, Z, envelope=legacy, cell=CELL)
 
@@ -310,7 +298,7 @@ class TestTheFloorBracketsWithinOneLoadClass:
         assert math.isnan(env.floor_at(2e8).eps_deg)
 
     def test_a_spectrum_beyond_the_ladder_is_reported_as_bound_unqualified(self):
-        freq, Z = _spectrum_at(3e8, 0.05)
+        freq, Z = numerator_spectrum(3e8, 0.05)
         decision = decide_report_mode(freq, Z, envelope=_envelope(), cell=CELL)
 
         assert decision.mode == "bound_unqualified"
@@ -334,7 +322,7 @@ class TestTheCapacitiveCheckFlagsWithoutDeciding:
     def test_the_capacitive_check_flags_provisional_without_changing_the_floor(
             self, monkeypatch):
         seen = _events(monkeypatch)
-        freq, Z = _spectrum_at(FILM_Z_OHM, 0.05)      # 5.9x the local floor -> a value
+        freq, Z = numerator_spectrum(FILM_Z_OHM, 0.05)   # 5.9x the local floor -> a value
         resistors_only = _envelope(
             tuple(r for r in COMMITTED_ROWS if r[2] == "resistive"))
 
@@ -354,12 +342,12 @@ class TestTheCapacitiveCheckFlagsWithoutDeciding:
         assert tuple(events["eis_phase_floor_class_disagreement"]
                      ["capacitive_rows"]) == (3492, 3491)
 
-    @pytest.mark.parametrize("z_med", [1.0e6, 1.0e7])
+    @pytest.mark.parametrize("z_num", [1.0e6, 1.0e7])
     def test_the_capacitive_check_is_silent_where_the_resistor_floor_is_larger(
-            self, monkeypatch, z_med):
+            self, monkeypatch, z_num):
         """Negative control: a flag that fired everywhere would be an annotation."""
         seen = _events(monkeypatch)
-        freq, Z = _spectrum_at(z_med, 0.05)
+        freq, Z = numerator_spectrum(z_num, 0.05)
 
         decision = decide_report_mode(freq, Z, envelope=_envelope(), cell=CELL)
 

@@ -16,6 +16,9 @@ So conductivity is reported through a small vocabulary rather than as a bare flo
     Resolution-limited, ceiling *provisional* — phase accuracy is still an estimate.
 ``unavailable``
     No per-sample thickness, so no cell constant, so no conductivity. Not an error.
+``not_judged``
+    The spectrum itself is not a measurement (bad-data regime U, ruling F3): neither a
+    value nor a bound is stated, though the fit is kept as evidence.
 
 .. warning::
    The switch **degrades toward caution**, but the reason has changed. An earlier
@@ -48,7 +51,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import structlog
@@ -112,6 +115,8 @@ HEADROOM_REGIME_A_PLATEAU = "regime_a_plateau"
 #: (``regime_b.regime_b_route``), which consults no phase floor, so no
 #: :class:`HeadroomDecision` decided it and :attr:`SpectrumReport.headroom` is ``None``.
 HEADROOM_REGIME_B = "regime_b"
+#: ``SigmaReport.mode`` of a spectrum the classifier labels bad-data U (admission item 2).
+NOT_JUDGED = "not_judged"
 #: :attr:`SpectrumReport.calibration_state` — what the analysis did with the fixture's
 #: commissioning calibration — and ``fit_results.calibration_state``. Every value, once:
 #:
@@ -287,6 +292,19 @@ class SigmaReport:
     #: Set only when ``[eis] regime_b`` is live: ``dataclasses.asdict`` does not honour
     #: ``compare=False``, so a regime_b-off report never carries it.
     regime_b_estimates: Any = field(default=None, compare=False, repr=False)
+    #: Admission wave item 1, RECORD-ONLY (spec §12): the stated value's chain
+    #: conductance against the lowest-frequency conductance. Changes no claim above.
+    #: ``passed`` / ``would_refuse`` / ``unchecked`` / ``not_applicable``; ``""`` = not
+    #: recorded. See :mod:`softae.analysis.eis.admission`.
+    conductance_check: str = ""
+    conductance_reason: str = ""
+    conductance_ratio: float | None = None
+    conductance_g_lo_S: float | None = None
+    conductance_f_hz: float | None = None
+    #: Admission wave item 2: ``judged`` / ``not_judged`` (bad-data U, :data:`NOT_JUDGED`)
+    #: / ``unscreened`` (the classifier failed); ``""`` = not recorded (legacy engine).
+    judgement: str = ""
+    judgement_reason: str = ""
 
     @property
     def is_bound(self) -> bool:
@@ -323,6 +341,9 @@ class SigmaReport:
         """
         if self.mode == "unavailable":
             return "σ unavailable"
+        if self.mode == NOT_JUDGED:
+            why = self.judgement_reason or self.regime_reason or "reason not recorded"
+            return f"σ not judged — {why} (regime {self.regime or 'U'})"
         tag = " (provisional)" if self.provisional else ""
         if self.is_bound:
             fit = self.fit_implied_sigma
@@ -650,9 +671,10 @@ class HeadroomDecision:
     #: at all — "not stated" must not read as "named no row" (``SUBAGENT_RULES``
     #: §3.1(a)); ``data_store._floor_row_ids_json`` draws the same line.
     floor_row_ids: tuple[int, ...] | None = None
-    #: The ``|Z|`` the floor was looked up at — ``z_med``, the median surviving
-    #: magnitude. Set on every return that got as far as computing it, including the
-    #: no-floor exit, so a ceiling that cannot be stated can name the impedance why.
+    #: The ``|Z|`` the floor was looked up at — the headroom numerator's own ``|Z|``,
+    #: since ε divides *that* point's ``tan δ``. Set on every return that got as far as
+    #: computing it, including the no-floor exit, so a ceiling that cannot be stated can
+    #: name the impedance why. :attr:`z_lookup_basis` says which ``|Z|`` it is.
     z_lookup_ohm: float = float("nan")
     #: The local *capacitive* rows disagree with the resistive floor by more than the
     #: reference part's own rated loss. **Orthogonal to** :attr:`provisional`, which
@@ -662,6 +684,103 @@ class HeadroomDecision:
     #: ``cap_eps − res_eps`` in degrees. NaN means *no comparison was possible*, which
     #: is not the same fact as a gap of zero (``SUBAGENT_RULES`` §3.1(a)).
     floor_class_gap_deg: float = float("nan")
+    #: Which ``|Z|`` :attr:`z_lookup_ohm` is: :data:`Z_LOOKUP_NUMERATOR`, or
+    #: :data:`Z_LOOKUP_MEDIAN_FALLBACK` when no point had a positive ``tan δ``. ``""``
+    #: means no lookup was made (no cell constant).
+    z_lookup_basis: str = ""
+    #: The statistic the floor lookup's rows carried (``PhaseFloorAt.statistic``);
+    #: ``""`` when the envelope has no ``floor_at`` or no lookup was made.
+    #: Not stored and read nowhere in ``src``: kept for tests and replay (spec §12).
+    floor_statistic: str = ""
+    #: ``envelope.class_consistency_state(z_lookup_ohm)`` — ``ok`` / ``provisional`` /
+    #: ``unresolved`` / ``no_coverage``; ``""`` when the envelope has no such method.
+    #: Says *why* :attr:`floor_class_gap_deg` is NaN, which the gap itself cannot.
+    floor_class_state: str = ""
+
+
+#: :attr:`HeadroomDecision.z_lookup_basis` tokens.
+Z_LOOKUP_NUMERATOR = "numerator"
+Z_LOOKUP_MEDIAN_FALLBACK = "median_fallback"
+
+
+def _require_odd_window(headroom_window: int) -> None:
+    # Refused, not silently repaired. An even width has no median *point*, so there
+    # is no reading to hang a frequency and a phase on, and both plausible repairs —
+    # round down to the next odd, or up to the largest odd that fits — are guesses
+    # about a value no caller passes. This module's posture everywhere else is to
+    # refuse rather than substitute.
+    if (int(headroom_window) != headroom_window
+            or headroom_window < 1 or headroom_window % 2 == 0):
+        raise ValueError(
+            f"headroom_window must be a positive odd integer, got {headroom_window!r}")
+
+
+class HeadroomNumerator(NamedTuple):
+    """The point whose ``tan δ`` is the headroom numerator, and the window that chose it.
+
+    ``i``, ``lo`` and ``hi`` index the **caller's** ``freq``/``Z`` — not a sorted or
+    filtered copy — so ``abs(Z[i]) == z_ohm`` and ``freq[lo] <= freq[hi]``.
+    """
+
+    i: int              #: the numerator point
+    f_hz: float
+    phase_deg: float
+    tand: float
+    lo: int             #: the winning window's lowest-frequency point
+    hi: int             #: the winning window's highest-frequency point
+    k: int              #: the window width used (narrowed to fit a short spectrum)
+    n: int              #: positive-``tan δ`` points the window slid over
+    z_ohm: float        #: ``|Z|`` at the numerator — where the floor is looked up
+    n_saturated: int    #: window points at or past :data:`PHASE_SATURATION_DEG`
+
+
+def headroom_numerator(
+    freq: np.ndarray, Z: np.ndarray, window: int = DEFAULT_HEADROOM_WINDOW,
+) -> HeadroomNumerator | None:
+    """The windowed-minimum ``tan δ`` point :func:`decide_report_mode` divides by ε.
+
+    Pure: no floor, no envelope, no logging — so ``gates.py`` can select the same point
+    and look ε up at the same ``|Z|``. ``None`` when no point has a finite positive
+    ``tan δ``. The selection rule (ascending-frequency sort, running median over every
+    full *window*-wide window, the smallest median's middle point) is documented on
+    :func:`decide_report_mode`. Raises ``ValueError`` on an even or non-positive width.
+    """
+    _require_odd_window(window)
+    from softae.analysis.eis.admittance import loss_tangent
+
+    Z = np.asarray(Z, dtype=complex).ravel()
+    f = np.asarray(freq, dtype=float).ravel()
+    tand_all = loss_tangent(Z)
+    keep = np.flatnonzero(np.isfinite(tand_all) & (tand_all > 0))
+    if keep.size == 0:
+        return None
+    idx = keep[np.argsort(f[keep], kind="stable")]     # NaN frequencies sort last
+    tand_s = tand_all[idx]
+
+    n = int(idx.size)
+    k = int(window)
+    if k > n:
+        k = n - 1 if n % 2 == 0 else n                 # largest odd width that fits
+    k = max(k, 1)
+    if k <= 1:
+        lo = hi = i_s = int(np.argmin(tand_s))
+    else:
+        medians = np.median(
+            np.lib.stride_tricks.sliding_window_view(tand_s, k), axis=1)
+        lo = int(np.argmin(medians))
+        hi = lo + k - 1
+        # The median of an odd-width window IS one of its points, and ``argsort``'s
+        # middle index names which — so the numerator is a measured reading with a
+        # frequency and a phase, not a summary statistic floating free of the sweep.
+        i_s = lo + int(np.argsort(tand_s[lo:hi + 1], kind="stable")[k // 2])
+
+    win_phase = np.abs(np.angle(Z[idx[lo:hi + 1]], deg=True))
+    n_saturated = int(np.count_nonzero(
+        np.isfinite(win_phase) & (win_phase >= PHASE_SATURATION_DEG)))
+    i = int(idx[i_s])
+    return HeadroomNumerator(
+        i, float(f[i]), float(np.angle(Z[i], deg=True)), float(tand_all[i]),
+        int(idx[lo]), int(idx[hi]), k, n, float(abs(Z[i])), n_saturated)
 
 
 def decide_report_mode(
@@ -689,8 +808,12 @@ def decide_report_mode(
     * ``ε`` unmeasured → provisional bound. Never a value.
 
     **The floor is per-impedance, and it comes from the resistor ladder** (T11.41).
-    :meth:`~softae.analysis.eis.envelope.InstrumentEnvelope.floor_at` brackets ``z_med``
-    between the two nearest characterised *resistive* rows and takes the larger of the
+    :meth:`~softae.analysis.eis.envelope.InstrumentEnvelope.floor_at` brackets the
+    ``|Z|`` of the headroom numerator point (:func:`headroom_numerator`; the median
+    ``|Z|`` only when no point has a positive ``tan δ``, recorded as
+    :attr:`~HeadroomDecision.z_lookup_basis`) — ε divides *that* point's ``tan δ``, so
+    ε belongs to its impedance — between the two nearest characterised *resistive*
+    rows and takes the larger of the
     pair, replicates of one nominal value acting as one row carrying their largest ε;
     one decade past the outermost row that row stands alone, and beyond it there is no
     floor and the result is ``bound_unqualified``. An envelope with no rows
@@ -755,15 +878,7 @@ def decide_report_mode(
        is **not** changed here — it feeds only the offline ``tools/measurability_sweep.py``
        and carries its own ledger item.
     """
-    # Refused, not silently repaired. An even width has no median *point*, so there
-    # is no reading to hang a frequency and a phase on, and both plausible repairs —
-    # round down to the next odd, or up to the largest odd that fits — are guesses
-    # about a value no caller passes. This module's posture everywhere else is to
-    # refuse rather than substitute.
-    if (int(headroom_window) != headroom_window
-            or headroom_window < 1 or headroom_window % 2 == 0):
-        raise ValueError(
-            f"headroom_window must be a positive odd integer, got {headroom_window!r}")
+    _require_odd_window(headroom_window)
 
     if cell is None:
         return HeadroomDecision("unavailable", False, float("nan"))
@@ -771,22 +886,28 @@ def decide_report_mode(
     from softae.analysis.eis.admittance import loss_tangent
 
     Z = np.asarray(Z, dtype=complex)
-    mag = np.abs(Z)
-    finite = np.isfinite(mag)
-    z_med = float(np.median(mag[finite])) if finite.any() else float("nan")
+    # The numerator first: it never reads the floor (the floor is a scalar divisor), so
+    # selecting it first lets ε be looked up at the impedance of the reading it divides.
+    num = headroom_numerator(freq, Z, headroom_window)
+    if num is not None:
+        z_lookup, lookup_basis = num.z_ohm, Z_LOOKUP_NUMERATOR
+    else:
+        mag = np.abs(Z)
+        finite = np.isfinite(mag)
+        z_lookup = float(np.median(mag[finite])) if finite.any() else float("nan")
+        lookup_basis = Z_LOOKUP_MEDIAN_FALLBACK
 
     measured = bool(getattr(envelope, "phase_noise_measured", False))
     # Both fallbacks below are CONSERVATIVE on purpose, and the choice is load-bearing:
     # an envelope that cannot answer "was the phase floor measured, and does it apply
     # here?" makes this result **provisional**, never qualified.
     #
-    # `gates.py`'s `_gate_phase_noise_extrapolated` now takes the same default on the
-    # same predicate (`lambda _z: False`, with its own note recording that the two sites
-    # were reconciled toward this one). The earlier note here said it took
-    # `lambda _z: True`; that has not been so since the reconciliation, and a stale
-    # cross-reference to another session's file is worse than none.
+    # `gates.py`'s `gate_phase_noise_extrapolated` mirrors this decision: the same
+    # conservative default (`lambda _z: False`) and the same lookup rule — |Z| at the
+    # `headroom_numerator` point, the median only as fallback — but on its own
+    # pre-correction points, so the two agree when they select the same numerator.
     #
-    # If they ever diverge again, reconcile TOWARD THIS ONE. `SUBAGENT_RULES` §3.1(a)
+    # If they ever diverge, reconcile TOWARD THIS ONE. `SUBAGENT_RULES` §3.1(a)
     # already condemns the permissive direction on this exact subject: the envelope's
     # `phase_noise_measured` once defaulted True, "so the guard that exists to force a
     # provisional result when the floor was never measured can never fire". A default
@@ -800,45 +921,56 @@ def decide_report_mode(
     # that predate the method.
     floor_at = getattr(envelope, "floor_at", None)
     if callable(floor_at):
-        at = floor_at(z_med)
+        at = floor_at(z_lookup)
         in_band = bool(at.in_band)
         floor_eps_deg = float(at.eps_deg)
         floor_row_ids = tuple(int(i) for i in at.rows_used)
         floor_z_anchor_ohm = float(at.z_anchor_ohm)
         floor = (math.tan(math.radians(floor_eps_deg))
                  if floor_eps_deg == floor_eps_deg else float("nan"))
+        floor_statistic = str(getattr(at, "statistic", ""))
     else:
         in_band = bool(
-            getattr(envelope, "phase_noise_valid_at", lambda _z: False)(z_med))
+            getattr(envelope, "phase_noise_valid_at", lambda _z: False)(z_lookup))
         floor = getattr(envelope, "tand_floor", float("nan"))
         floor_eps_deg = float(getattr(envelope, "phase_noise_deg", float("nan")))
         floor_row_ids = ()
         floor_z_anchor_ohm = float(
             getattr(envelope, "phase_noise_at_ohm", float("nan")))
+        floor_statistic = ""
 
     # A flag, never a floor and never a refusal: where the local capacitor rows exceed
     # the resistive floor by more than the reference part's rated loss, the verdict
     # says so and keeps the resistive number (T11.41 §3.3).
     consistency = getattr(envelope, "class_consistency", None)
     if callable(consistency):
-        class_provisional, class_gap_deg, cap_eps_deg, cap_rows = consistency(z_med)
+        class_provisional, class_gap_deg, cap_eps_deg, cap_rows = consistency(z_lookup)
     else:
         class_provisional, class_gap_deg = False, float("nan")
         cap_eps_deg, cap_rows = float("nan"), ()
+    class_state = getattr(envelope, "class_consistency_state", None)
+
+    # Where the floor was looked up, and what the lookup said — carried by every exit
+    # below, the no-floor one included: the lookup was made there too.
+    lookup = dict(
+        z_lookup_ohm=z_lookup,
+        z_lookup_basis=lookup_basis,
+        floor_statistic=floor_statistic,
+        floor_class_state=str(class_state(z_lookup)) if callable(class_state) else "",
+    )
 
     if not measured or not (floor == floor) or floor <= 0:
         # The floor fields stay unset — no floor applies here — but the impedance does
         # not: it is what a ceiling names when it says why it cannot be stated.
-        no_floor = HeadroomDecision("bound_unqualified", True, float("nan"),
-                                    z_lookup_ohm=z_med)
+        no_floor = HeadroomDecision("bound_unqualified", True, float("nan"), **lookup)
         # Two different facts share this exit, and the log said the first for both: a
         # floor never measured, and a measured ladder with no row at THIS |Z|. The
         # second is ruling O3's "past the resistor ladder", and the ceiling's own reason
         # is the one sentence that says it — the log reuses it rather than a third copy.
         why = ("phase noise unmeasured" if not measured
                else _no_floor_reason(envelope, no_floor))
-        logger.info("eis_reported_as_bound", reason=why, z_median_ohm=z_med,
-                    provisional=True)
+        logger.info("eis_reported_as_bound", reason=why, z_lookup_ohm=z_lookup,
+                    z_lookup_basis=lookup_basis, provisional=True)
         return no_floor
 
     # The floor that applies, carried identically by every return below: the ceiling
@@ -851,14 +983,14 @@ def decide_report_mode(
         floor_row_ids=floor_row_ids,
         floor_class_provisional=bool(class_provisional),
         floor_class_gap_deg=float(class_gap_deg),
-        z_lookup_ohm=z_med,
+        **lookup,
     )
 
     if class_provisional:
         from softae.analysis.eis.envelope import PHASE_CLASS_CONSISTENCY_BUDGET_DEG
 
         logger.info(
-            "eis_phase_floor_class_disagreement", z_median_ohm=z_med,
+            "eis_phase_floor_class_disagreement", z_lookup_ohm=z_lookup,
             resistive_eps_deg=floor_eps_deg, capacitive_eps_deg=cap_eps_deg,
             gap_deg=class_gap_deg, budget_deg=PHASE_CLASS_CONSISTENCY_BUDGET_DEG,
             capacitive_rows=list(cap_rows),
@@ -868,70 +1000,43 @@ def decide_report_mode(
         )
 
     tand_all = loss_tangent(Z)
-    finite = np.isfinite(tand_all)
-    n_excluded = int(np.count_nonzero(finite & (tand_all <= 0)))
-    keep = finite & (tand_all > 0)
-    tand = tand_all[keep]
+    n_excluded = int(np.count_nonzero(np.isfinite(tand_all) & (tand_all <= 0)))
     if n_excluded:
         logger.info(
-            "eis_tand_points_excluded", n_excluded=n_excluded, n_used=int(tand.size),
+            "eis_tand_points_excluded", n_excluded=n_excluded,
+            n_used=0 if num is None else num.n,
             msg="non-positive loss tangent outside the passive quadrant, excluded from "
                 "the headroom numerator (see measurability.negative_conductance_count)",
         )
-    if tand.size == 0:
+    if num is None:
         return HeadroomDecision("bound_unqualified", True, float("nan"), **floor_fields)
 
-    f_kept = np.asarray(freq, dtype=float).ravel()[keep]
-    phase_kept = np.angle(Z, deg=True)[keep]
-
-    order = np.argsort(f_kept, kind="stable")          # NaN frequencies sort last
-    tand_s, f_s, phase_s = tand[order], f_kept[order], phase_kept[order]
-
-    n = int(tand_s.size)
-    k = int(headroom_window)
-    if k > n:
-        k = n - 1 if n % 2 == 0 else n                 # largest odd width that fits
-    k = max(k, 1)
-
-    if k <= 1:
-        i_num = int(np.argmin(tand_s))
-        lo = hi = i_num
-    else:
-        medians = np.median(
-            np.lib.stride_tricks.sliding_window_view(tand_s, k), axis=1)
-        lo = int(np.argmin(medians))
-        hi = lo + k - 1
-        # The median of an odd-width window IS one of its points, and ``argsort``'s
-        # middle index names which — so the numerator is a measured reading with a
-        # frequency and a phase, not a summary statistic floating free of the sweep.
-        i_num = lo + int(np.argsort(tand_s[lo:hi + 1], kind="stable")[k // 2])
-
-    headroom = float(tand_s[i_num]) / floor
-    win_phase = np.abs(phase_s[lo:hi + 1])
-    n_saturated = int(np.count_nonzero(
-        np.isfinite(win_phase) & (win_phase >= PHASE_SATURATION_DEG)))
+    headroom = num.tand / floor
+    n_saturated = num.n_saturated
+    f_arr = np.asarray(freq, dtype=float).ravel()
+    f_lo_hz, f_hi_hz = float(f_arr[num.lo]), float(f_arr[num.hi])
 
     provenance = dict(
-        headroom_window=k,
-        numerator_f_hz=float(f_s[i_num]),
-        numerator_phase_deg=float(phase_s[i_num]),
+        headroom_window=num.k,
+        numerator_f_hz=num.f_hz,
+        numerator_phase_deg=num.phase_deg,
         numerator_phase_saturated=bool(n_saturated),
         n_saturated_in_window=n_saturated,
-        n_tand_used=n,
+        n_tand_used=num.n,
         **floor_fields,
     )
 
     def _decide(mode: str, provisional: bool) -> HeadroomDecision:
         return HeadroomDecision(
             mode, provisional, headroom,
-            numerator_f_hz=provenance["numerator_f_hz"],
-            numerator_phase_deg=provenance["numerator_phase_deg"],
-            numerator_phase_saturated=provenance["numerator_phase_saturated"],
+            numerator_f_hz=num.f_hz,
+            numerator_phase_deg=num.phase_deg,
+            numerator_phase_saturated=bool(n_saturated),
             n_saturated_in_window=n_saturated,
-            window=k,
-            window_f_lo_hz=float(f_s[lo]),
-            window_f_hi_hz=float(f_s[hi]),
-            n_tand_used=n,
+            window=num.k,
+            window_f_lo_hz=f_lo_hz,
+            window_f_hi_hz=f_hi_hz,
+            n_tand_used=num.n,
             **floor_fields,
         )
 
@@ -940,8 +1045,8 @@ def decide_report_mode(
     if n_saturated:
         logger.info(
             "eis_headroom_numerator_phase_saturated",
-            phase_headroom=headroom, z_median_ohm=z_med,
-            window_f_lo_hz=float(f_s[lo]), window_f_hi_hz=float(f_s[hi]),
+            phase_headroom=headroom,
+            window_f_lo_hz=f_lo_hz, window_f_hi_hz=f_hi_hz,
             msg="the headroom numerator's window touches the instrument's phase rail, "
                 "where Re Z -> 0 drives tan delta to zero whatever the sample is doing",
             **provenance,
@@ -952,14 +1057,14 @@ def decide_report_mode(
     if resolution_limited:
         logger.info(
             "eis_reported_as_bound", reason="loss tangent below the phase floor",
-            phase_headroom=headroom, z_median_ohm=z_med, provisional=not in_band,
+            phase_headroom=headroom, provisional=not in_band,
             **provenance,
         )
         return _decide("bound" if in_band else "bound_unqualified", not in_band)
 
     if not in_band:
         logger.info(
-            "eis_phase_floor_extrapolated", z_median_ohm=z_med,
+            "eis_phase_floor_extrapolated",
             phase_headroom=headroom,
             msg="value reported, but the phase floor it cleared is extrapolated",
             **provenance,
@@ -1033,7 +1138,7 @@ class SigmaCeiling:
     #: from the :class:`HeadroomDecision`, **never** the envelope's headline. Recorded
     #: whenever a floor applied, even if no ceiling came out; NaN when none did.
     eps_rad: float = float("nan")
-    #: Where that ε came from: the ``|Z|`` it was looked up at (``z_med``), the
+    #: Where that ε came from: the ``|Z|`` it was looked up at (the numerator's), the
     #: winning row's own ``|Z|``, and the deciding rows' ``source_measurement_id`` s
     #: (resistive by construction; ``()`` = the legacy single anchor, ``None`` = no
     #: floor was looked up). ``eps_rad`` alone cannot say any of this.
@@ -1102,11 +1207,11 @@ def sigma_loss_ceiling(
     missing numerator frequency is therefore ``basis="unavailable"``, never ``min(f)``.
 
     **ε is the label's own floor, read from** *decision* — the resistive, per-impedance
-    ``floor_at(z_med)`` the value-vs-bound decision divided by — and **never**
-    ``envelope.eps_rad``, the headline. The headline is a maximum over the table, so it
-    loosened the ceiling by 2.2–12× past what the label licensed (``bound_floor_at_
-    film_impedance_spec.md`` §1.4). One floor, one decision: label and ceiling cannot
-    disagree about which ε applies.
+    ``floor_at`` at the numerator's ``|Z|`` that the value-vs-bound decision divided
+    by — and **never** ``envelope.eps_rad``, the headline. The headline is a maximum
+    over the table, so it loosened the ceiling by 2.2–12× past what the label licensed
+    (``bound_floor_at_film_impedance_spec.md`` §1.4). One floor, one decision: label and
+    ceiling cannot disagree about which ε applies.
 
     **The angle the point read, plus one floor** (operator ruling O1, 2026-12-03). The
     bound fires for any ``headroom < tand_headroom_mult`` (3), i.e. for readings up to

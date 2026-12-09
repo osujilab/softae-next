@@ -402,11 +402,12 @@ def test_sigma_observation_engine_compressed_a_lower_only_with_flag_on():
 
 
 @pytest.mark.parametrize("flag", [False, True], ids=["flag_off", "flag_on"])
-def test_sigma_observation_engine_jagged_u_value_not_admitted_either_flag(flag):
-    """§3.2 for F3: real data reaches it. Q5 (``142833Z`` ch25) classifies U, yet today's
-    route still states a value (~1.8e-4 S/cm, arming review §5.2) — in both flag states.
-    Refused in both since Q3 option B (2026-11-17; was: told flag off), and bad data, so
-    unclassified: the read counts toward a park either way."""
+def test_sigma_observation_engine_jagged_u_not_judged_unmeasured_either_flag(flag):
+    """§3.2 for F3: real data reaches it. Q5 (``142833Z`` ch25) classifies U for bad data
+    (``phase_incoherent``). Since the admission wave (A3) the engine states neither a value
+    nor a bound for it — ``not_judged``, in both flag states (was: a ~1.8e-4 S/cm value,
+    arming review §5.2, refused since Q3 option B). Nothing stated, nothing admitted, and
+    bad data, so unclassified: the read counts toward a park either way."""
     from softae.analysis.eis.engine import analyze_spectrum
     from softae.analysis.eis.regime_route import RegimeSettings
     from softae.analysis.eis_data import EISResult
@@ -417,11 +418,11 @@ def test_sigma_observation_engine_jagged_u_value_not_admitted_either_flag(flag):
         pytest.skip(f"real fixture absent: {path} (tests/data/ is gitignored)")
     report = analyze_spectrum(EISResult.load(path), **golden_inputs(25),
                               regime=RegimeSettings(enabled=flag))
-    assert report.sigma.regime == "U" and report.sigma.mode == "value"
+    assert report.sigma.regime == "U" and report.sigma.mode == "not_judged"
     assert report.sigma.regime_reason == "phase_incoherent"        # bad data: Q5 refused
     o = ob.sigma_observation(report)
-    assert o.kind == ob.VALUE and o.reported is not None
-    assert not o.admitted and o.withheld == ob.WITHHELD_REGIME
+    assert o.kind is None and o.reported is None and o.lower is None
+    assert not o.admitted
     assert not o.classified and not o.counts_as_measured
 
 
@@ -646,11 +647,13 @@ def test_sigma_observation_flag_off_engine_corpus_matches_ruled_decision():
     The ruled decision is the pre-``5234d37`` rule plus the withholding Q3 option B keeps
     (was: the old rule exactly). Also asserts the branches are actually visited by the
     synthetic half (always present; ``tests/data/`` is gitignored): an old-route bound on
-    a classified regime (C), a classified unavailable (C), a U, and a B value — the one the
-    ruling moved — so a green here is not a green over a population that never reached
-    them. Flag off, a Step-1 A spectrum reports today's route, so the A-route
-    bound/unavailable never appear (by design). No synthetic spectrum states a C value on
-    the sum basis; ``test_admission_basis.py`` reads rung 3c's real one.
+    a classified regime (C), a classified unavailable (C), a bad-data U stated
+    ``not_judged`` (neither value nor bound), and a B value — the one the ruling moved — so
+    a green here is not a green over a population that never reached them. Since the
+    admission wave (A3) every synthetic U is bad data, so the old-route U bound is no longer
+    reachable on the synthetic set. Flag off, a Step-1 A spectrum reports today's route,
+    so the A-route bound/unavailable never appear (by design). No synthetic spectrum
+    states a C value on the sum basis; ``test_admission_basis.py`` reads rung 3c's real one.
     """
     from softae.analysis.eis.engine import analyze_spectrum
     from softae.analysis.eis.regime_route import RegimeSettings
@@ -667,7 +670,7 @@ def test_sigma_observation_flag_off_engine_corpus_matches_ruled_decision():
             mismatches.append((name, report.sigma.regime, report.sigma.regime_reason,
                                report.sigma.mode, now, ruled))
     assert {("A", "value"), ("B", "value"), ("C", "bound"), ("C", "unavailable"),
-            ("U", "bound")} <= visited, visited
+            ("U", "not_judged")} <= visited, visited
     assert mismatches == []
 
 
@@ -722,6 +725,12 @@ PAST_LADDER = ("no phase floor at |Z| 1.3e+08 Ω: past the resistor ladder, whos
                "row is 1e+07 Ω (floor valid to 1e+08 Ω)")
 
 
+#: Named, never sliced by position (``eis_value_admission_wave_spec.md`` §5.3 trap).
+_FLOOR_KEYS = tuple(k for k in ob.FLOOR_PROVENANCE_FIELDS if k != "floor_source")
+#: The fields read off ``report.sigma``: lost together when it is absent or unreadable.
+_SIGMA_BORNE = ob.CEILING_PROVENANCE_FIELDS + ob.ADMISSION_FIELDS
+
+
 def _decision(**over):
     from softae.analysis.eis.report import HeadroomDecision
 
@@ -760,7 +769,7 @@ def test_bound_provenance_report_without_headroom_source_none():
     """A report read with no decision says so: ``"none"``, never a floor, never NULL."""
     p = ob.bound_provenance(_report(mode="value", value=1e-4))
     assert p["floor_source"] == ob.FLOOR_SOURCE_NONE
-    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[1:6])
+    assert all(p[k] is None for k in _FLOOR_KEYS)
     assert ob.bound_provenance(None) is None
 
 
@@ -778,7 +787,7 @@ def test_bound_provenance_decision_without_floor_number_none_any_source():
     for source in ("sweep", "regime_a_plateau", "", "bogus"):
         p = ob.bound_provenance(_carried(no_cell, source, mode="value", value=1e-4))
         assert p["floor_source"] == ob.FLOOR_SOURCE_NONE, source
-        assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[1:6]), source
+        assert all(p[k] is None for k in _FLOOR_KEYS), source
     # Controls: a lookup impedance alone (the past-ladder exit) or a floor alone is a
     # floor number, and keeps its source.
     for floor in (dict(z_lookup_ohm=1.3e8), dict(floor_tand=2.5e-3)):
@@ -835,7 +844,7 @@ def test_bound_provenance_without_sigma_keeps_floor_fields_ceiling_none():
                                                 headroom_source="sweep"))
     assert (p["floor_source"], p["tand_floor"], p["floor_row_ids"]) == (
         "sweep", 2.5e-3, (11, 12))
-    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[6:])
+    assert all(p[k] is None for k in _SIGMA_BORNE)
     assert not [e for e in logs if e["event"].startswith("bound_provenance")], logs
 
 
@@ -854,7 +863,7 @@ def test_bound_provenance_unreadable_part_logged_other_part_kept():
         p = ob.bound_provenance(SimpleNamespace(headroom=_decision(),
                                                 headroom_source="sweep", sigma=_Raises()))
     assert p["tand_floor"] == 2.5e-3
-    assert all(p[k] is None for k in ob.BOUND_PROVENANCE_FIELDS[6:])
+    assert all(p[k] is None for k in _SIGMA_BORNE)
     assert [e["event"] for e in logs] == ["bound_provenance_unreadable"]
 
 
@@ -891,6 +900,109 @@ def test_sigma_observation_provenance_excluded_from_equality():
     report = _carried(_decision(), "sweep", **A_VALUE)
     assert ob.sigma_observation(report) == dataclasses.replace(
         ob.sigma_observation(report), provenance=None)
+
+
+# ── Value-admission wave (eis_value_admission_wave_spec.md §5.2, §5.3, §12) ───────
+
+
+@pytest.mark.parametrize("state", ob.FLOOR_CLASS_UNCHECKED_STATES)
+def test_bound_provenance_unresolved_state_provisional_null(state):
+    """§5.2: no class comparison was made, so the flag is *not recorded* — ``False``
+    would say "checked, agrees" (§3.1(a)). Both stores read it from here."""
+    for flag in (True, False):
+        h = _decision(floor_class_provisional=flag, floor_class_state=state)
+        p = ob.bound_provenance(_carried(h, "sweep", mode="value", value=1e-4))
+        assert p["floor_class_provisional"] is None, (state, flag)
+        assert p["floor_source"] == "sweep" and p["tand_floor"] == 2.5e-3
+    # Controls: a comparison made, or a decision predating the field, keeps the flag.
+    for other in ("ok", "provisional", ""):
+        h = _decision(floor_class_provisional=True, floor_class_state=other)
+        assert ob.bound_provenance(_carried(h, "sweep", mode="value", value=1e-4))[
+            "floor_class_provisional"] is True, other
+    assert ob.bound_provenance(_carried(_decision(floor_class_provisional=True), "sweep",
+                                        mode="value", value=1e-4))[
+        "floor_class_provisional"] is True
+
+
+def test_bound_provenance_admission_fields_not_filed_under_ceiling():
+    """§5.3 trap: the groups are named, not sliced. The ten earlier fields keep their
+    order and come first, the admission group is appended whole and apart from the
+    ceiling group, and setting every admission field moves no floor or ceiling field."""
+    assert ob.BOUND_PROVENANCE_FIELDS == (ob.FLOOR_PROVENANCE_FIELDS
+                                          + ob.CEILING_PROVENANCE_FIELDS
+                                          + ob.ADMISSION_PROVENANCE_FIELDS)
+    assert ob.BOUND_PROVENANCE_FIELDS[:10] == (
+        "floor_source", "floor_z_lookup_ohm", "tand_floor", "phase_noise_at_ohm",
+        "floor_row_ids", "floor_class_provisional", "ceiling_basis", "ceiling_f_hz",
+        "ceiling_eps_deg", "ceiling_reason")
+    assert ob.CEILING_PROVENANCE_FIELDS == ("ceiling_basis", "ceiling_f_hz",
+                                            "ceiling_eps_deg", "ceiling_reason")
+    assert not set(ob.ADMISSION_PROVENANCE_FIELDS) & (
+        set(ob.FLOOR_PROVENANCE_FIELDS) | set(ob.CEILING_PROVENANCE_FIELDS))
+    assert set(ob.ADMISSION_FIELDS) < set(ob.ADMISSION_PROVENANCE_FIELDS)
+
+    def bound():
+        return _carried(_decision(), "sweep", mode="bound", upper_bound=3e-7,
+                        upper_bound_f_hz=1e3, upper_bound_basis="loss_at_numerator")
+
+    plain = bound()
+    b = bound()
+    full = dataclasses.replace(
+        b, envelope=SimpleNamespace(phase_floor_statistic="stray_corrected"),
+        sigma=dataclasses.replace(b.sigma, conductance_check="not_applicable",
+                                  conductance_reason="", judgement="judged",
+                                  judgement_reason=""),
+        headroom=dataclasses.replace(b.headroom, z_lookup_basis="numerator",
+                                     floor_class_state="ok"))
+    p_full, p_plain = ob.bound_provenance(full), ob.bound_provenance(plain)
+    assert list(p_full) == list(p_plain) == list(ob.BOUND_PROVENANCE_FIELDS)
+    old = ob.FLOOR_PROVENANCE_FIELDS + ob.CEILING_PROVENANCE_FIELDS
+    assert {k: p_full[k] for k in old} == {k: p_plain[k] for k in old}
+    assert (p_full["conductance_check"], p_full["conductance_reason"],
+            p_full["judgement"], p_full["floor_z_lookup_basis"],
+            p_full["phase_floor_statistic"], p_full["floor_class_state"]) == (
+        "not_applicable", "", "judged", "numerator", "stray_corrected", "ok")
+    # Control: the record without them is all None, so the read above is real.
+    assert {k: p_plain[k] for k in ob.ADMISSION_PROVENANCE_FIELDS} == dict.fromkeys(
+        ob.ADMISSION_PROVENANCE_FIELDS)
+
+
+def _not_judged_sigma(**over) -> dict:
+    """A not-judged statement as §3.3 builds it, the fit kept — plus a stray ``value``
+    and ``upper_bound``, so the mode alone must decide: a leak of ``not_judged`` into the
+    value or bound branch would otherwise still end unmeasured on the missing number."""
+    return {"mode": "not_judged", "R_reported_ohm": 1e5, "fit_implied_sigma": 2e-5,
+            "value": 2e-5, "upper_bound": 3e-7, "upper_bound_basis": REGIME_A_PASSIVE,
+            "R_basis": "split_bulk", "regime": "U", "regime_reason": "incoherent",
+            **over}
+
+
+@pytest.mark.parametrize("aware", [True, False])
+def test_observation_not_judged_unmeasured_counts_toward_park(aware):
+    """§3.3: ``_observe``'s ``else`` branch — kind ``None``, not admitted, not classified,
+    so it counts toward the park exactly as today's bad-data-U value and bound do."""
+    from structlog.testing import capture_logs
+
+    report = _unstamped_report(**_not_judged_sigma(regime_aware=aware))
+    assert not report.sigma.is_value and not report.sigma.is_bound, "premise"
+    with capture_logs() as logs:
+        o = ob.sigma_observation(report)
+    assert o == ob.unmeasured("U", "incoherent", regime_aware=aware)
+    assert (o.kind, o.reported, o.admitted, o.classified) == (None, None, False, False)
+    assert not o.counts_as_measured
+    # It took the branch, not the crash path that also returns an unmeasured row.
+    assert not [e for e in logs if e["event"] == "sigma_observation_unreadable"], logs
+    # Today's bad-data U, value and bound, park identically.
+    for today in (U_VALUE, U_LEGACY_BOUND):
+        old = ob.sigma_observation(_unstamped_report(
+            **{**today, "regime_reason": "incoherent", "regime_aware": aware}))
+        assert (old.admitted, old.classified, old.counts_as_measured) == (
+            o.admitted, o.classified, o.counts_as_measured), today
+    # POSITIVE CONTROL: the same stand-in stating a value is a value — the unmeasured
+    # result above comes from the mode, not from a malformed stand-in.
+    told = ob.sigma_observation(_unstamped_report(
+        **_not_judged_sigma(mode="value", regime_aware=aware)))
+    assert told.kind == ob.VALUE
 
 
 # ── Calibration on the well record (``mock_store_and_well_calibration_spec.md`` §5) ──

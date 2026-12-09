@@ -47,7 +47,9 @@ from softae.analysis.eis.admittance import (
 from softae.analysis.eis.policy import build_context
 from softae.analysis.eis.settings import GateSettings
 from tests.test_eis_kk import RIG_FREQ
-from tests.test_eis_phase_floor_rows import CELL, FILM_Z_OHM, _spectrum_at
+from tests.support.admission_wave_spectra import CASES as ADMISSION_CASES
+from tests.support.eis_numerator_spectra import numerator_spectrum
+from tests.test_eis_phase_floor_rows import CELL, FILM_Z_OHM
 
 
 def _ctx(**overrides):
@@ -144,8 +146,21 @@ class TestTopologyAdmission:
             "goes red if the severity is put back to block_spectrum")
 
     def test_a_dispersive_dielectric_is_flagged_by_capacitance_flatness_and_nothing_else(self):
+        # The phase-noise advisory judges where the floor was characterised, not the
+        # topology, and looks up at the headroom numerator (31.7 Hz, 1.67e5 Ω here) —
+        # 1.2 decades past the configured 9.9 kΩ anchor. Anchor the envelope over the
+        # numerator so "nothing else" stays a statement about the topology gates.
+        from dataclasses import replace
+
+        from softae.analysis.eis.envelope import instrument_envelope
+        from softae.analysis.eis.report import headroom_numerator
+
         f, Z = dispersive_dielectric()
-        _, results, _ = run_gates(f, Z, _ctx())
+        ctx = _ctx()
+        ctx["envelope"] = replace(instrument_envelope(), phase_noise_at_ohm=1.0e5)
+        assert ctx["envelope"].floor_at(headroom_numerator(f, Z).z_ohm).in_band, (
+            "premise: the envelope covers the numerator")
+        _, results, _ = run_gates(f, Z, ctx)
         assert _failed(results) == {"cap_flatness"}
 
     def test_capacitance_flatness_is_advisory_because_escalating_it_needs_substrate_loss_quantified(self):
@@ -1519,7 +1534,7 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         from softae.analysis.eis.gates import gate_phase_noise_extrapolated
 
         env = self._committed_envelope()
-        freq, Z = _spectrum_at(FILM_Z_OHM, 0.05)
+        freq, Z = numerator_spectrum(FILM_Z_OHM, 0.05)
         ctx = _ctx()
         ctx["envelope"] = env
 
@@ -1543,7 +1558,7 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         from softae.analysis.eis.report import decide_report_mode
 
         env = self._committed_envelope()
-        freq, Z = _spectrum_at(FILM_Z_OHM, 0.05)
+        freq, Z = numerator_spectrum(FILM_Z_OHM, 0.05)
         ctx = _ctx()
         ctx["envelope"] = env
 
@@ -1558,6 +1573,101 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(
             decision.floor_z_anchor_ohm)
 
+    def test_gate_phase_noise_extrapolated_same_lookup_impedance_as_report(self):
+        """The gate looks its floor up at the decision's ``|Z|``, numerator or fallback.
+
+        The spectrum is built so that the median ``|Z|`` and the numerator's ``|Z|`` sit
+        under DIFFERENT bracketing rows of the committed asset: a gate still on the
+        median names other rows than the label, so this test discriminates the two.
+        """
+        from softae.analysis.eis.gates import gate_phase_noise_extrapolated
+        from softae.analysis.eis.report import (
+            Z_LOOKUP_MEDIAN_FALLBACK,
+            Z_LOOKUP_NUMERATOR,
+            decide_report_mode,
+        )
+
+        env = self._committed_envelope()
+        ctx = _ctx()
+        ctx["envelope"] = env
+
+        freq, Z = numerator_spectrum(FILM_Z_OHM, 0.05)
+        z_med = float(np.median(np.abs(Z)))
+        assert env.floor_at(z_med).rows_used != env.floor_at(FILM_Z_OHM).rows_used, (
+            "premise: the median and the numerator are bracketed by different rows")
+
+        r = gate_phase_noise_extrapolated(freq, Z, ctx)
+        decision = decide_report_mode(freq, Z, envelope=env, cell=CELL)
+
+        assert decision.z_lookup_basis == Z_LOOKUP_NUMERATOR
+        assert r.metrics["z_lookup_numerator"] == 1.0
+        assert r.metrics["z_lookup_ohm"] == decision.z_lookup_ohm == pytest.approx(
+            FILM_Z_OHM, rel=1e-12)
+        assert r.metrics["z_median"] == pytest.approx(z_med), "the magnitude metric stays"
+        assert r.passed is (not decision.provisional)
+        assert r.metrics["floor_rows_used"] == float(decision.floor_rows_used)
+        assert r.metrics["floor_z_anchor_ohm"] == pytest.approx(
+            decision.floor_z_anchor_ohm)
+        assert "at the numerator" in r.detail
+
+        # No positive tan δ anywhere (an ideal capacitor): both sites fall back to the
+        # median, and say so.
+        cap = 1.0 / (2j * np.pi * freq * 1e-10)
+        r0 = gate_phase_noise_extrapolated(freq, cap, ctx)
+        d0 = decide_report_mode(freq, cap, envelope=env, cell=CELL)
+        assert d0.z_lookup_basis == Z_LOOKUP_MEDIAN_FALLBACK
+        assert r0.metrics["z_lookup_numerator"] == 0.0
+        assert r0.metrics["z_lookup_ohm"] == pytest.approx(d0.z_lookup_ohm, rel=1e-12)
+        # `provisional` is not "out of band" on this exit — no numerator forces a
+        # provisional bound whatever the band — so the rows the lookup named are compared.
+        assert r0.metrics["floor_rows_used"] == float(d0.floor_rows_used)
+        assert r0.metrics["floor_z_anchor_ohm"] == pytest.approx(d0.floor_z_anchor_ohm)
+        assert "median |Z|" in r0.detail
+
+    @pytest.mark.parametrize("measurement_id", sorted(ADMISSION_CASES))
+    def test_gate_and_decision_real_fixtures_same_numerator_point(self, measurement_id):
+        """On real spectra the gate and the label name one lookup impedance and one bracket.
+
+        EMPIRICAL AGREEMENT, NOT A GUARANTEE. In the engine the gate runs before the
+        fixture correction, on raw points under the pre-correction mask; the decision runs
+        on the corrected survivors of every Front-1 gate. They can only agree when both
+        select the same numerator point, which this checks on the 13 stored spectra.
+
+        The raw view is rebuilt from the fixture alone: its ``correction`` string records
+        the series ``R``/``L`` that was subtracted, and that is added back — no asset, no
+        store. ``rel=1e-4`` on ``|Z|``: a series fixture of ≤ ~10 Ω (7.8 Ω plus ωL ≤ 1.2 Ω
+        at 200 kHz) against numerator impedances ≥ 9.7e5 Ω here bounds the shift near 1e-5
+        (measured: ≤ 8e-7); the floor rows must match exactly.
+        """
+        import re
+
+        from softae.analysis.eis.fixture import fixture_impedance
+        from softae.analysis.eis.gates import FRONT1_PRE_CORRECTION
+        from softae.analysis.eis.report import decide_report_mode
+
+        case = ADMISSION_CASES[measurement_id]
+        m = re.search(r"R = ([0-9.eE+-]+) Ω, L = ([0-9.eE+-]+) H", case.correction)
+        assert m, f"premise: the fixture records its correction ({case.correction!r})"
+        f, Z_corr = case.f, case.Z
+        Z_raw = Z_corr + fixture_impedance(
+            f, R_short_ohm=float(m.group(1)), L_lead_H=float(m.group(2)))
+
+        env = self._committed_envelope()
+        ctx = _ctx()
+        ctx["envelope"] = env
+        _, results, _ = run_gates(f, Z_raw, ctx, FRONT1_PRE_CORRECTION)
+        gate = next(r for r in results if r.name == "phase_noise_extrapolated")
+        keep = case.mask
+        decision = decide_report_mode(f[keep], Z_corr[keep], envelope=env, cell=CELL)
+
+        assert gate.metrics["z_lookup_numerator"] == 1.0
+        assert gate.metrics["z_lookup_ohm"] == pytest.approx(decision.z_lookup_ohm,
+                                                             rel=1e-4)
+        assert env.floor_at(gate.metrics["z_lookup_ohm"]).rows_used == (
+            decision.floor_row_ids)
+        assert gate.metrics["floor_rows_used"] == float(decision.floor_rows_used)
+        assert gate.passed is (not decision.provisional)
+
     def test_past_every_row_the_gate_still_refuses_and_so_does_the_report(self):
         """The gate did not merely become permissive — the band still has an edge."""
         from softae.analysis.eis.gates import gate_phase_noise_extrapolated
@@ -1569,7 +1679,7 @@ class TestPhaseNoiseConsultsThePerRowFloor:
         top = max(row.z_ohm for row in env.phase_rows)
         assert np.log10(z_probe / top) > env.phase_noise_valid_decades, (
             "premise: the probe sits more than one trust radius past the top row")
-        freq, Z = _spectrum_at(z_probe, 0.05)
+        freq, Z = numerator_spectrum(z_probe, 0.05)
         ctx = _ctx()
         ctx["envelope"] = env
 
