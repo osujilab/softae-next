@@ -502,6 +502,129 @@ def waste_per_iteration_uL(wf: Any) -> float:
     return sum(step_waste_uL(s) for s in steps)
 
 
+# ── Pump rates at plan time (pump_rate_precheck_spec.md, row 4) ──────────────
+
+#: The syringe driver's own defaults when ``[instruments.syringe]`` omits a
+#: limit (``AsyncSyringe.__init__``, mirrored by ``MockSyringe``).
+_DRIVER_MIN_RATE_DEFAULT = 0.001
+_DRIVER_MAX_RATE_DEFAULT = 2120.0
+_CONFIG_SOURCE = "[instruments.syringe] config, not the connected pump"
+
+
+@dataclass
+class PumpRateReport:
+    """Every pump command in a workflow whose rate the pump would refuse.
+
+    ``unchecked`` is kept apart from ``refusals`` on purpose: a step whose
+    commands could not be derived is *unknown*, not clean, and must say so.
+    """
+
+    refusals: list[str] = field(default_factory=list)
+    unchecked: list[str] = field(default_factory=list)
+    n_checked: int = 0
+
+    def lines(self) -> list[str]:
+        return [*self.refusals, *self.unchecked]
+
+
+def _step_pump_commands(step: Any) -> list[Any] | None:
+    """The ``single_pump`` calls *step* will make, derived as the driver will.
+
+    Same method dispatch as :func:`estimate_step_duration`, but the commands of a
+    liquid-handler routine come from the routine's own planner (with its own
+    defaults and its own ``disp_rate_total`` split) — the duration enumeration
+    reads neither, and a rate check that drifts from the dispense is no check.
+    """
+    from softae.drivers.async_liquid_handler import PumpCommand, planned_pump_commands
+
+    method = str(getattr(step, "method", ""))
+    params = dict(getattr(step, "params", {}) or {})
+    if method == "single_pump":
+        return [PumpCommand(int(params["ID"]), params["rate"],
+                            params["dispense_vol"], params.get("res_vol"))]
+    return planned_pump_commands(method, params)
+
+
+def _where(step: Any) -> str:
+    tags = getattr(step, "tags", None) or {}
+    well = f" (well {tags['channel']})" if tags.get("channel") is not None else ""
+    return f"step '{getattr(step, 'name', 'step')}'{well}"
+
+
+def pump_rate_report(
+    wf: Any,
+    *,
+    min_rate: float | None = None,
+    max_rate: float | None = None,
+    counts: dict[int, int] | None = None,
+) -> PumpRateReport:
+    """Check every pump command in *wf* against the rule the driver enforces.
+
+    The rule is :func:`softae.drivers.contracts.sendable_rate`; commands at or
+    below the no-op floor are skipped exactly as ``single_pump`` skips them.
+    Counts and limits default to ``[instruments.syringe]`` **config** — the live
+    driver can disagree (an Init-tab change, a hand edit while connected), which
+    only the handler's run-time pre-check can see, so every refusal says which
+    source it used. Never raises.
+    """
+    from softae.drivers.contracts import is_below_noop_floor, sendable_rate
+
+    report = PumpRateReport()
+    try:
+        steps = list(wf.resolve_steps())
+    except Exception as exc:
+        report.unchecked.append(f"Pump rates not checked: the workflow could not "
+                                f"be resolved ({exc}).")
+        return report
+
+    source = _CONFIG_SOURCE
+    supplied = dict(counts or {})
+
+    def count_for(pump_id: int) -> int:
+        return int(supplied.get(pump_id, 1))
+
+    if min_rate is None or max_rate is None or counts is None:
+        try:
+            from softae.config import loader
+
+            syr = loader.instruments().get("syringe", {}) or {}
+            min_rate = float(syr.get("min_rate", _DRIVER_MIN_RATE_DEFAULT)
+                             if min_rate is None else min_rate)
+            max_rate = float(syr.get("max_rate", _DRIVER_MAX_RATE_DEFAULT)
+                             if max_rate is None else max_rate)
+            if counts is None:
+                count_for = loader.syringe_parallel_count
+        except Exception as exc:
+            report.unchecked.append(f"Pump rates not checked: {_CONFIG_SOURCE} "
+                                    f"could not be read ({exc}).")
+            return report
+    else:
+        source = "supplied counts and limits"
+
+    for step in steps:
+        try:
+            commands = _step_pump_commands(step) or []
+            for cmd in commands:
+                if is_below_noop_floor(cmd.dispense_vol):
+                    continue
+                count = count_for(cmd.pump_id)
+                verdict = sendable_rate(cmd.rate, count,
+                                        min_rate=min_rate, max_rate=max_rate)
+                report.n_checked += 1
+                if not verdict.ok:
+                    report.refusals.append(
+                        f"Pump rate REFUSED at plan time: {_where(step)}, pump "
+                        f"{cmd.pump_id}: {float(cmd.rate):g} µL/min channel rate on "
+                        f"{count} parallel syringe(s) sends {verdict.sent:g} µL/min, "
+                        f"{verdict.reason}. The pump would refuse this step at the "
+                        f"bench. (Counts and limits from {source}.)")
+        except Exception as exc:
+            report.unchecked.append(
+                f"Pump rates not checked for {_where(step)}: "
+                f"{type(exc).__name__}: {exc}")
+    return report
+
+
 @dataclass
 class CampaignProjection:
     """What a campaign will cost in time and stock, with its limits named.
@@ -548,6 +671,11 @@ class CampaignProjection:
     #: resolve a recipe, and defaulted so every existing construction is
     #: unchanged. See :func:`_cast_recipe_line`.
     cast_recipe: str = ""
+    #: Plan-time pump-rate refusals (:func:`pump_rate_report`) on the
+    #: representative trial. **Also in** :attr:`warnings`, so every surface
+    #: that renders warnings shows them today; kept apart here so the Final-Check
+    #: can rank them as a BLOCK (ruling R1) rather than a WARN.
+    rate_refusals: list[str] = field(default_factory=list)
 
     @property
     def time_to_budget_s(self) -> float:
@@ -1012,6 +1140,13 @@ def project_campaign(
     eis = EISParams.from_preset(preset, **overrides)
     est = estimate_workflow_duration(wf, eis_params=eis)
     draw = per_iteration_draw(wf)
+    # Appended first, so these lead the warnings unless declared stock runs
+    # short: that warning is inserted at index 0 below, ahead of them. A step the
+    # pump will refuse is certain to stop the run. Only the midpoint trial is
+    # checked — a proportional split moves with the composition, so other trials
+    # can still be refused, by the handler's pre-check before any pump moves.
+    rates = pump_rate_report(wf)
+    warnings.extend(rates.lines())
 
     # An operator reading "at most 14 h" has no way to tell a projection anchored
     # on a stopwatch from one the model invented past its last anchor, and the two
@@ -1084,6 +1219,7 @@ def project_campaign(
         settle_ceiling_s=settle_ceiling,
         settle_floor_s=settle_floor,
         cast_recipe=cast_recipe,
+        rate_refusals=list(rates.refusals),
     )
 
     if projection.stock_sufficient is False:
@@ -1102,5 +1238,7 @@ def project_campaign(
         settle_ceiling_s=round(settle_ceiling, 1),
         draw_uL=round(sum(draw.values()), 1),
         iterations_supported=projection.iterations_supported(),
+        rate_refusals=len(rates.refusals),
+        rates_unchecked=len(rates.unchecked),
     )
     return projection

@@ -168,9 +168,9 @@ class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
 
     # ── Public API (mirrors syringe_class.syringe) ───────────────────────
     #
-    # set_parallel_syringes(), effective_per_syringe_volume() and
-    # effective_per_syringe_rate() are provided by ParallelSyringeMixin
-    # (shared with MockSyringe).
+    # set_parallel_syringes(), effective_per_syringe_volume(),
+    # effective_per_syringe_rate() and the non-actuating check_pump_rates()
+    # pre-check are provided by ParallelSyringeMixin (shared with MockSyringe).
 
     def single_pump(
         self,

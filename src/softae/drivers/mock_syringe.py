@@ -79,9 +79,9 @@ class MockSyringe(ParallelSyringeMixin, BaseInstrument):
 
     # --- Syringe API (mirrors syringe_class.syringe) --------------------------
     #
-    # set_parallel_syringes(), effective_per_syringe_volume() and
-    # effective_per_syringe_rate() are provided by ParallelSyringeMixin
-    # (shared with AsyncSyringe).
+    # set_parallel_syringes(), effective_per_syringe_volume(),
+    # effective_per_syringe_rate() and the non-actuating check_pump_rates()
+    # pre-check are provided by ParallelSyringeMixin (shared with AsyncSyringe).
 
     def single_pump(self, res_vol: float, ID: int, rate: float, dispense_vol: float) -> None:
         """Simulate dispensing *dispense_vol* µL from pump *ID*.

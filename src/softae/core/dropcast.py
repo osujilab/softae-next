@@ -39,6 +39,7 @@ from softae.core.hardware_safety import (
     HardwareNotArmedError,
     assert_hardware_armed,
 )
+from softae.drivers.contracts import sendable_rate
 from softae.server.manager import InstrumentManager
 from softae.workflows.workflow_executor import WorkflowExecutor
 from softae.workflows.workflow_model import Workflow, WorkflowStep
@@ -127,10 +128,28 @@ class PreflightReport:
         return "\n".join(lines)
 
 
-def _parallel_count(syr_cfg: dict[str, Any], pump_id: int) -> int:
-    """Parallel-syringe count for a pump, per ``[instruments.syringe]`` config."""
-    base = int(syr_cfg.get("parallel_syringes", 1) or 1)
-    return max(1, int(syr_cfg.get(f"parallel_syringes_pump{pump_id}", base) or base))
+def _rate_limits(safety: dict[str, Any], syr_cfg: dict[str, Any]) -> tuple[float, float]:
+    """Per-syringe ``(min, max)`` rate: the **narrower** of ``[safety]`` and the syringe.
+
+    ``[safety] pump_rate_min/max`` and ``[instruments.syringe] min_rate/max_rate``
+    both bound what one syringe is sent (ruling R5 keeps both). Taking the
+    intersection means adding either can only tighten the per-syringe window —
+    never looser than the precedence (``[safety]`` first) this replaced. The
+    channel window is that times the pump's syringe count.
+    """
+    def _values(*pairs: tuple[dict[str, Any], str]) -> list[float]:
+        out: list[float] = []
+        for source, key in pairs:
+            if key in source:
+                try:
+                    out.append(float(source[key]))
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    mins = _values((safety, "pump_rate_min"), (syr_cfg, "min_rate"))
+    maxes = _values((safety, "pump_rate_max"), (syr_cfg, "max_rate"))
+    return (max(mins) if mins else 0.05, min(maxes) if maxes else 2120.0)
 
 
 def preflight_dropcast(
@@ -173,26 +192,33 @@ def preflight_dropcast(
     except Exception:
         syr_cfg = {}
 
-    rate_min = float(safety.get("pump_rate_min", syr_cfg.get("min_rate", 0.05)))
-    rate_max = float(safety.get("pump_rate_max", syr_cfg.get("max_rate", 2120.0)))
+    rate_min, rate_max = _rate_limits(safety, syr_cfg)
     x_min = float(safety.get("stage_x_min_mm", -100.0))
     x_max = float(safety.get("stage_x_max_mm", 100.0))
     y_min = float(safety.get("stage_y_min_mm", -50.0))
     y_max = float(safety.get("stage_y_max_mm", 50.0))
 
-    # -- Dispense rate --
-    if not (rate_min <= formulation.disp_rate <= rate_max):
-        errors.append(
-            f"disp_rate {formulation.disp_rate} µL/min outside pump limits "
-            f"[{rate_min}, {rate_max}]"
-        )
-
-    # -- Per-pump volume / parallel-syringe resolution --
+    # -- Per-pump rate, volume and parallel-syringe resolution --
+    # The rate is the channel rate; each pump is sent rate / its syringe count,
+    # and the limits bound what is sent (the driver's own rule, one predicate).
     for pump_id, vol in zip(formulation.ids, formulation.vols):
+        try:
+            n_par = loader.syringe_parallel_count(pump_id)
+        except Exception as exc:     # unknown is not clean: refuse, say why
+            errors.append(f"pump {pump_id}: parallel syringe count unreadable "
+                          f"from config ({exc})")
+            continue
+        verdict = sendable_rate(formulation.disp_rate, n_par,
+                                min_rate=rate_min, max_rate=rate_max)
+        if not verdict.ok:
+            errors.append(
+                f"pump {pump_id}: disp_rate {formulation.disp_rate} µL/min on "
+                f"{n_par} parallel syringe(s) sends {verdict.sent:g} µL/min, "
+                f"{verdict.reason} (per-syringe limits [{rate_min}, {rate_max}])"
+            )
         if vol <= 0:
             errors.append(f"pump {pump_id}: dispense volume must be > 0 (got {vol})")
             continue
-        n_par = _parallel_count(syr_cfg, pump_id)
         per_syringe = vol / n_par
         if n_par > 1:
             info.append(

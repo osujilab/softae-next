@@ -483,7 +483,11 @@ def _projection_section(spec: Any, task_catalog: Any, ledger: Any,
         ("runway", "unknown — no reservoir levels declared" if supported is None
          else f"about {supported} round(s) on declared stock"),
     ]
-    findings = [Finding(WARN, w) for w in projection.warnings]
+    # A plan-time pump-rate refusal is a step the pump will refuse at the bench,
+    # so it blocks (pump_rate_precheck_spec.md, ruling R1); the rest advise.
+    refused = set(projection.rate_refusals)
+    findings = [Finding(BLOCK if w in refused else WARN, w)
+                for w in projection.warnings]
     if projection.stock_sufficient is False:
         findings.insert(0, Finding(
             WARN, f"Declared stock covers only ~{supported} of "

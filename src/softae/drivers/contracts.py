@@ -7,8 +7,11 @@ implementations cannot drift.
 
 Contents
 --------
+- :func:`sendable_rate` / :func:`is_below_noop_floor` — the pump-rate rule and
+  the no-op floor, each stated once.
 - :class:`ParallelSyringeMixin` — parallel-syringe config parsing, volume
-  splitting, and pump rate/volume safety checks (MockSyringe / AsyncSyringe).
+  splitting, pump rate/volume safety checks and the non-actuating rate
+  pre-check (MockSyringe / AsyncSyringe).
 - :func:`check_stage_bounds` — stage travel-limit check (MockStage / AsyncStage).
 - :func:`validate_temp_setpoint` — temperature setpoint limit check
   (MockTempController / AsyncTempController).
@@ -77,6 +80,58 @@ PUMP_NOOP_VOLUME_UL = 0.01
 
 
 # ── Syringe ──────────────────────────────────────────────────────────────────
+
+def is_below_noop_floor(dispense_vol: Any) -> bool:
+    """True if *dispense_vol* is at or below :data:`PUMP_NOOP_VOLUME_UL`. Silent.
+
+    The one floor test: :meth:`ParallelSyringeMixin._is_noop_pump_command` (which
+    announces the skip), :meth:`ParallelSyringeMixin.check_pump_rates` and the
+    liquid handler all ask it. Reads the constant at call time, so a patch on
+    this module moves every caller at once. A non-numeric volume is not a no-op.
+    """
+    try:
+        return float(dispense_vol) <= PUMP_NOOP_VOLUME_UL
+    except (TypeError, ValueError):
+        return False
+
+
+@dataclass(frozen=True)
+class RateVerdict:
+    """Whether a channel rate can be sent: the value sent, and the refusal if not."""
+
+    ok: bool
+    sent: float
+    #: ``""`` when sendable, else the refusal's tail: ``"exceeds max 2120.0"`` /
+    #: ``"below min 0.05"`` — the wording :meth:`_validate_single_pump` has
+    #: always used, so its message does not move.
+    reason: str = ""
+    limit: float | None = None
+
+
+def sendable_rate(
+    channel_rate: float, count: int, *, min_rate: float, max_rate: float
+) -> RateVerdict:
+    """Can *channel_rate* (µL/min) be sent to a pump driving *count* syringes?
+
+    The pump is sent ``channel_rate / count`` (one program runs all of a
+    channel's syringes), and ``min_rate`` / ``max_rate`` bound that **sent**
+    value. So the sendable channel range is ``[count × min, count × max]``.
+
+    The single statement of the rule, asked by the driver's validator, the
+    handler's pre-check, the plan-time report and the drop-cast preflight. The
+    comparison order and operators are the validator's own: max first, then min,
+    and a NaN rate compares false against both.
+    """
+    n = int(count)
+    if n < 1:
+        raise ValueError(f"parallel syringe count must be >= 1, got {count!r}")
+    sent = float(channel_rate) / float(n)
+    if sent > max_rate:
+        return RateVerdict(False, sent, f"exceeds max {max_rate}", max_rate)
+    if sent < min_rate:
+        return RateVerdict(False, sent, f"below min {min_rate}", min_rate)
+    return RateVerdict(True, sent)
+
 
 class ParallelSyringeMixin:
     """Parallel-syringe bookkeeping shared by MockSyringe and AsyncSyringe.
@@ -170,20 +225,75 @@ class ParallelSyringeMixin:
         caller in this repo passes it, because **which** component was zeroed is
         the entire content of the finding.
         """
-        try:
-            value = float(dispense_vol)
-        except (TypeError, ValueError):
-            return False
-        if value > PUMP_NOOP_VOLUME_UL:
+        if not is_below_noop_floor(dispense_vol):
             return False
         logger.info(
             "pump_skipped_below_floor",
             pump_id=None if pump_id is None else int(pump_id),
-            dispense_vol_uL=value,
+            dispense_vol_uL=float(dispense_vol),
             floor_uL=PUMP_NOOP_VOLUME_UL,
             instrument=getattr(self, "name", None),
         )
         return True
+
+    def check_pump_rates(
+        self,
+        ids: Sequence[int],
+        rates: Sequence[float],
+        vols: Sequence[float],
+    ) -> list[int]:
+        """Refuse, before any pump moves, every rate :meth:`single_pump` would refuse.
+
+        One call over a whole sequence of pump commands — ``ids[i]`` at channel
+        rate ``rates[i]`` for ``vols[i]`` µL — so a caller about to command
+        several pumps learns of a refusal on the last one before the first one
+        runs. Checked against **this driver's live** syringe counts and limits,
+        the same values :meth:`single_pump` will use.
+
+        **Non-actuating.** No wire write, no ledger check or debit, no purge-timer
+        note, no ``_dispensed`` accrual, no fault-injection budget spent: only the
+        rate predicate is asked. :meth:`single_pump` still validates every call;
+        this is an earlier look, not a replacement.
+
+        A command at or below the no-op floor is skipped — :meth:`single_pump`
+        skips it too, so its (typically zero) rate is never sent. The skip is
+        not logged here; the dispense that follows announces it.
+
+        Raises one :class:`SafetyError` naming **every** refused command (pump,
+        channel rate, syringe count, sent rate, limit). Returns the pump ids that
+        were checked, in order.
+        """
+        ids, rates, vols = list(ids), list(rates), list(vols)
+        if not (len(ids) == len(rates) == len(vols)):
+            raise ValueError(
+                f"ids/rates/vols length mismatch: {len(ids)}/{len(rates)}/{len(vols)}")
+        checked: list[int] = []
+        refused: list[tuple[str, RateVerdict]] = []
+        for pump_id, rate, vol in zip(ids, rates, vols):
+            if is_below_noop_floor(vol):
+                continue
+            pid = int(pump_id)
+            count = self._parallel_count(pid)
+            verdict = sendable_rate(
+                rate, count, min_rate=self._min_rate, max_rate=self._max_rate)
+            checked.append(pid)
+            if not verdict.ok:
+                refused.append((
+                    f"pump {pid}: {float(rate)} µL/min channel rate on {count} "
+                    f"parallel syringe(s) sends {verdict.sent} µL/min, "
+                    f"{verdict.reason}",
+                    verdict,
+                ))
+        if refused:
+            first = refused[0][1]
+            raise SafetyError(
+                "Pump rate refused before any pump moved: "
+                + "; ".join(text for text, _ in refused),
+                instrument=self.name,
+                requested=first.sent,
+                limit=first.limit,
+            )
+        return checked
 
     def _validate_single_pump(
         self,
@@ -216,21 +326,17 @@ class ParallelSyringeMixin:
         deliberately independent.  See :mod:`softae.core.reservoir`.
         """
         sent = rate if sent_rate is None else sent_rate
-        if sent > self._max_rate:
+        # The caller has already divided, so the predicate is asked about the
+        # sent value at count 1: same comparisons, same order, same wording.
+        verdict = sendable_rate(
+            sent, 1, min_rate=self._min_rate, max_rate=self._max_rate)
+        if not verdict.ok:
             raise SafetyError(
                 f"Pump rate {self._describe_rate(rate, sent, pump_id)} "
-                f"exceeds max {self._max_rate}",
+                f"{verdict.reason}",
                 instrument=self.name,
                 requested=sent,
-                limit=self._max_rate,
-            )
-        if sent < self._min_rate:
-            raise SafetyError(
-                f"Pump rate {self._describe_rate(rate, sent, pump_id)} "
-                f"below min {self._min_rate}",
-                instrument=self.name,
-                requested=sent,
-                limit=self._min_rate,
+                limit=verdict.limit,
             )
         # Pump-firmware sanity check only: res_vol is the *declared syringe
         # volume* sent to the pump, not the stock actually loaded. Remaining

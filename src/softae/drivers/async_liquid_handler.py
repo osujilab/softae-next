@@ -27,8 +27,10 @@ Design notes
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
-from typing import Any, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
 
 import structlog
 
@@ -80,6 +82,158 @@ def _star_coordinates(
     return xs, ys
 
 
+# --- Pump plans: every single_pump call a routine will make, before it moves --
+#
+# Each dispensing routine computes its pump commands ONCE, here, hands the whole
+# list to the syringe's non-actuating ``check_pump_rates``, and then dispenses
+# from that same list. The plan-time report (``core.preflight``) reaches the same
+# planners through :func:`planned_pump_commands`, with the routine's own
+# defaults, so there is one derivation of "which pump at which rate" and not two.
+
+
+class PumpPlanError(ValueError):
+    """A routine's pump lists do not line up; the routine refuses before motion."""
+
+
+@dataclass(frozen=True)
+class PumpCommand:
+    """One ``single_pump`` call: its arguments exactly as the routine sends them."""
+
+    pump_id: int
+    rate: Any
+    dispense_vol: Any
+    res_vol: Any
+
+
+@dataclass(frozen=True)
+class PumpPlan:
+    """A routine's resolved pump lists and the commands they produce, in order."""
+
+    ids: list[int]
+    vols: list[Any]
+    rates: list[Any]
+    #: The rinsing plug (``precondition_flush`` only), commanded before ``commands``.
+    plug: list[PumpCommand] = field(default_factory=list)
+    commands: list[PumpCommand] = field(default_factory=list)
+    #: ``(pump_id, vol)`` left alone below the no-op floor, dead volume and all
+    #: (``single_drop_simul`` only).
+    skipped: list[tuple[int, float]] = field(default_factory=list)
+
+    @property
+    def all_commands(self) -> list[PumpCommand]:
+        return [*self.plug, *self.commands]
+
+
+def plan_single_drop(
+    *, ids, vols, deadvols, disp_rate, disp_rates, disp_rate_total, res_vol,
+    dispense, **_unused: Any,
+) -> PumpPlan:
+    """Rates by ``disp_rates`` > split ``disp_rate_total`` > scalar ``disp_rate``.
+
+    A target at or below the no-op floor is skipped with its dead volume.
+    """
+    deadvols = list(deadvols) if deadvols is not None else [0.0] * len(list(ids))
+    ids = list(ids)
+    vols = list(vols)
+    if disp_rates is not None:
+        rates = list(disp_rates)
+    elif disp_rate_total is not None:
+        from softae.core.dropcast_plan import split_rate
+
+        rates = split_rate(disp_rate_total, vols)
+    else:
+        rates = [disp_rate] * len(ids)
+    if not (len(ids) == len(vols) == len(deadvols) == len(rates)):
+        raise PumpPlanError(
+            f"ids/vols/deadvols/disp_rates length mismatch: "
+            f"{len(ids)}/{len(vols)}/{len(deadvols)}/{len(rates)}")
+    commands: list[PumpCommand] = []
+    skipped: list[tuple[int, float]] = []
+    if dispense:
+        for idx, pump_id in enumerate(ids):
+            if contracts.is_below_noop_floor(vols[idx]):
+                skipped.append((int(pump_id), float(vols[idx])))
+                continue
+            commands.append(PumpCommand(
+                int(pump_id), float(rates[idx]),
+                float(vols[idx]) + float(deadvols[idx]), res_vol))
+    return PumpPlan(ids, vols, rates, commands=commands, skipped=skipped)
+
+
+def plan_precondition(
+    *, ids, vol_list, rate_list, rate_total, flush_factor, plug_ids, plug_rate,
+    plug_vol, plug_res_vol, preload_res_vol, dispense, **_unused: Any,
+) -> PumpPlan:
+    """The plug on ``plug_ids``, then the preload at ``vol_list × flush_factor``."""
+    ids = [int(p) for p in ids]
+    vol_list = list(vol_list) if vol_list is not None else []
+    if not vol_list:
+        raise PumpPlanError("precondition_flush requires vol_list")
+    if rate_list is not None:
+        rate_list = list(rate_list)
+    elif rate_total is not None:
+        from softae.core.dropcast_plan import split_rate
+
+        rate_list = split_rate(rate_total, vol_list)
+    else:
+        raise PumpPlanError("precondition_flush needs rate_list or rate_total")
+    if not (len(ids) == len(rate_list) == len(vol_list)):
+        raise PumpPlanError(
+            f"ids/rate_list/vol_list length mismatch: "
+            f"{len(ids)}/{len(rate_list)}/{len(vol_list)}")
+    plug = [PumpCommand(int(p), plug_rate, plug_vol, plug_res_vol) for p in plug_ids]
+    preload = [
+        PumpCommand(pump_id, rate_list[idx], vol_list[idx] * flush_factor,
+                    preload_res_vol)
+        for idx, pump_id in enumerate(ids)
+    ] if dispense else []
+    return PumpPlan(ids, vol_list, rate_list, plug=plug, commands=preload)
+
+
+def plan_startup_flush(
+    *, ids, disp_rate, disp_vol, disp_vols, disp_rates, res_vol, **_unused: Any,
+) -> PumpPlan:
+    """Per-pump ``disp_vols`` / ``disp_rates``, else the scalars on every pump."""
+    ids = [int(p) for p in ids]
+    vols = list(disp_vols) if disp_vols is not None else [disp_vol] * len(ids)
+    rates = list(disp_rates) if disp_rates is not None else [disp_rate] * len(ids)
+    if not (len(ids) == len(vols) == len(rates)):
+        raise PumpPlanError(
+            f"ids/disp_vols/disp_rates length mismatch: "
+            f"{len(ids)}/{len(vols)}/{len(rates)}")
+    commands = [PumpCommand(pump_id, rates[idx], vols[idx], res_vol)
+                for idx, pump_id in enumerate(ids)]
+    return PumpPlan(ids, vols, rates, commands=commands)
+
+
+_PLANNERS = {
+    "single_drop_simul": plan_single_drop,
+    "precondition_flush": plan_precondition,
+    "startup_flush": plan_startup_flush,
+}
+
+
+def planned_pump_commands(
+    method: str, params: Mapping[str, Any]
+) -> list[PumpCommand] | None:
+    """The ``single_pump`` calls ``method(**params)`` would make, or ``None``.
+
+    ``None`` means *method* is not a dispensing routine of this handler. The
+    params are bound to the routine's own signature first, so the routine's
+    defaults (plug ids and rate, ``res_vol``…) apply exactly as at run time.
+    Raises ``TypeError`` / :class:`PumpPlanError` where the routine would.
+    """
+    planner = _PLANNERS.get(method)
+    if planner is None:
+        return None
+    bound = inspect.signature(getattr(AsyncLiquidHandler, method)).bind_partial(
+        None, **dict(params))
+    bound.apply_defaults()
+    args = dict(bound.arguments)
+    args.pop("self", None)
+    return planner(**args).all_commands
+
+
 class AsyncLiquidHandler(BaseInstrument):
     """Coordinator instrument for composite stage+syringe deposition routines.
 
@@ -128,28 +282,60 @@ class AsyncLiquidHandler(BaseInstrument):
     async def _syringe(self, method: str, **params: Any) -> Any:
         return await self._instr(self._syringe_name).execute(method, **params)
 
-    def _below_noop_floor(self, vol: float, pump_id: int) -> bool:
-        """True if *vol* is at or below the driver's pump no-op floor.
+    def _log_floor_skips(self, skipped: Sequence[tuple[int, float]]) -> None:
+        """Announce targets a plan left alone below the pump no-op floor.
 
         A skip here never reaches the driver, so the driver's own
         ``pump_skipped_below_floor`` would not fire; a non-zero skip is logged
         here instead, or a sub-floor component would vanish without a record.
         Exact zero is the ordinary "pump unused" case and stays silent.
         """
-        value = float(vol)
-        floor = contracts.PUMP_NOOP_VOLUME_UL
-        if value > floor:
-            return False
-        if value != 0.0:
+        for pump_id, value in skipped:
+            if value == 0.0:
+                continue
             logger.info(
                 "pump_skipped_below_floor",
                 pump_id=int(pump_id),
                 dispense_vol_uL=value,
-                floor_uL=floor,
+                floor_uL=contracts.PUMP_NOOP_VOLUME_UL,
                 instrument=self._syringe_name,
                 site="liquid_handler",
             )
-        return True
+
+    def _plan(self, planner: Any, **args: Any) -> PumpPlan:
+        """Run a pump planner; a misaligned plan refuses as this instrument."""
+        try:
+            return planner(**args)
+        except PumpPlanError as exc:
+            raise InstrumentError(str(exc), instrument=self.name) from exc
+
+    async def _precheck_rates(self, commands: Sequence[PumpCommand]) -> None:
+        """Ask the syringe, once and without actuating, whether it would refuse any rate.
+
+        Called before the routine's first stage move or head motion, so a refused
+        rate leaves the head where it was and nothing dispensed — instead of being
+        found by ``single_pump`` on pump *k* with pumps before *k* already running
+        and the head down. Goes through the syringe driver (its live counts and
+        limits). A refusal is tagged ``dispense_committed = False``: it is true.
+        """
+        if not commands:
+            return
+        try:
+            await self._syringe(
+                "check_pump_rates",
+                ids=[c.pump_id for c in commands],
+                rates=[c.rate for c in commands],
+                vols=[c.dispense_vol for c in commands],
+            )
+        except Exception as exc:
+            _annotate_dispense_committed(exc, False)
+            raise
+
+    async def _pump(self, command: PumpCommand) -> None:
+        await self._syringe(
+            "single_pump", res_vol=command.res_vol, ID=command.pump_id,
+            rate=command.rate, dispense_vol=command.dispense_vol,
+        )
 
     @staticmethod
     async def _dwell(seconds: float, time_scale: float) -> None:
@@ -184,23 +370,20 @@ class AsyncLiquidHandler(BaseInstrument):
         Per-pump volumes/rates: pass ``disp_vols`` / ``disp_rates`` (lists
         matching ``ids``) to use different amounts per pump; otherwise the scalar
         ``disp_vol`` / ``disp_rate`` is applied to every pump.
+
+        Every pump's rate is checked by the syringe before the head or stage moves.
         """
-        ids = [int(p) for p in ids]
-        vols = list(disp_vols) if disp_vols is not None else [disp_vol] * len(ids)
-        rates = list(disp_rates) if disp_rates is not None else [disp_rate] * len(ids)
-        if not (len(ids) == len(vols) == len(rates)):
-            raise InstrumentError(
-                f"ids/disp_vols/disp_rates length mismatch: "
-                f"{len(ids)}/{len(vols)}/{len(rates)}", instrument=self.name)
+        plan = self._plan(
+            plan_startup_flush, ids=ids, disp_rate=disp_rate, disp_vol=disp_vol,
+            disp_vols=disp_vols, disp_rates=disp_rates, res_vol=res_vol)
+        ids, vols, rates = plan.ids, plan.vols, plan.rates
+        await self._precheck_rates(plan.all_commands)
 
         await self._syringe("head_retract")
         await self._stage("move_to", x=flush_x, y=flush_y)
         await self._syringe("head_descend")
-        for idx, pump_id in enumerate(ids):
-            await self._syringe(
-                "single_pump", res_vol=res_vol, ID=pump_id,
-                rate=rates[idx], dispense_vol=vols[idx],
-            )
+        for command in plan.commands:
+            await self._pump(command)
         # Legacy: sleep(vol/rate * settle_factor * 60 + post_flush_dwell); the
         # longest single-pump dispense governs the settle wait.
         longest = max((v / max(r, 1e-9) for v, r in zip(vols, rates)), default=0.0)
@@ -254,24 +437,20 @@ class AsyncLiquidHandler(BaseInstrument):
         * else the scalar ``disp_rate`` applied to every pump (legacy behavior).
 
         Both split paths reuse :func:`softae.core.dropcast_plan.split_rate`.
-        """
-        deadvols = list(deadvols) if deadvols is not None else [0.0] * len(list(ids))
-        ids = list(ids)
-        vols = list(vols)
-        if disp_rates is not None:
-            rates = list(disp_rates)
-        elif disp_rate_total is not None:
-            from softae.core.dropcast_plan import split_rate
 
-            rates = split_rate(disp_rate_total, vols)
-        else:
-            rates = [disp_rate] * len(ids)
-        if not (len(ids) == len(vols) == len(deadvols) == len(rates)):
-            raise InstrumentError(
-                f"ids/vols/deadvols/disp_rates length mismatch: "
-                f"{len(ids)}/{len(vols)}/{len(deadvols)}/{len(rates)}",
-                instrument=self.name,
-            )
+        The pump commands are computed once (:func:`plan_single_drop`), checked
+        by the syringe **before the stage move and head descent**, and dispensed
+        from that same list. A component at or below the pump no-op floor (zero,
+        or a solver residue) means "leave this pump alone": it is skipped with
+        its dead volume, and does not mark the drop committed, so a later
+        real-pump failure can still safely replay rather than skip the channel.
+        """
+        plan = self._plan(
+            plan_single_drop, ids=ids, vols=vols, deadvols=deadvols,
+            disp_rate=disp_rate, disp_rates=disp_rates,
+            disp_rate_total=disp_rate_total, res_vol=res_vol, dispense=dispense)
+        ids, vols = plan.ids, plan.vols
+        self._log_floor_skips(plan.skipped)
         # Derive the settling wait from the total rate when requested (the
         # autonomous path, where the drop volume is only known at run time).
         if disp_rate_total is not None and settle_factor is not None:
@@ -286,26 +465,12 @@ class AsyncLiquidHandler(BaseInstrument):
         # skip-channel (already committed). See WorkflowExecutor recovery.
         dispense_committed = False
         try:
+            await self._precheck_rates(plan.commands)
             await self._stage("move_to", x=x, y=y)
             await self._syringe("head_descend")
-            if dispense:
-                for idx, pump_id in enumerate(ids):
-                    # A component at or below the pump no-op floor (zero, or a
-                    # solver residue) means "leave this pump alone" — skip it
-                    # (and its dead volume) entirely, and do not mark the drop
-                    # committed, so a later real-pump failure can still safely
-                    # replay rather than skip the channel. Same floor as the
-                    # driver, read through the module so a patch moves both.
-                    if self._below_noop_floor(vols[idx], pump_id):
-                        continue
-                    dispense_committed = True  # about to command elution
-                    await self._syringe(
-                        "single_pump",
-                        res_vol=res_vol,
-                        ID=int(pump_id),
-                        rate=float(rates[idx]),
-                        dispense_vol=float(vols[idx]) + float(deadvols[idx]),
-                    )
+            for command in plan.commands:
+                dispense_committed = True  # about to command elution
+                await self._pump(command)
             await self._dwell(elution_wait_s, time_scale)
 
             await self._syringe("head_retract")
@@ -357,25 +522,14 @@ class AsyncLiquidHandler(BaseInstrument):
         (The legacy plug loop referenced an undefined ``idx``; here the plug uses
         the explicit ``plug_rate`` / ``plug_vol``.)
         """
-        ids = [int(p) for p in ids]
-        vol_list = list(vol_list) if vol_list is not None else []
-        if not vol_list:
-            raise InstrumentError(
-                "precondition_flush requires vol_list", instrument=self.name)
-        if rate_list is not None:
-            rate_list = list(rate_list)
-        elif rate_total is not None:
-            from softae.core.dropcast_plan import split_rate
-
-            rate_list = split_rate(rate_total, vol_list)
-        else:
-            raise InstrumentError(
-                "precondition_flush needs rate_list or rate_total",
-                instrument=self.name)
-        if not (len(ids) == len(rate_list) == len(vol_list)):
-            raise InstrumentError(
-                f"ids/rate_list/vol_list length mismatch: "
-                f"{len(ids)}/{len(rate_list)}/{len(vol_list)}", instrument=self.name)
+        plan = self._plan(
+            plan_precondition, ids=ids, vol_list=vol_list, rate_list=rate_list,
+            rate_total=rate_total, flush_factor=flush_factor, plug_ids=plug_ids,
+            plug_rate=plug_rate, plug_vol=plug_vol, plug_res_vol=plug_res_vol,
+            preload_res_vol=preload_res_vol, dispense=dispense)
+        ids, vol_list, rate_list = plan.ids, plan.vols, plan.rates
+        # Plug and preload rates together, before the first motion (the wick).
+        await self._precheck_rates(plan.all_commands)
 
         # Wick first.
         await self._stage("move_to", x=wick_x, y=wick_y)
@@ -396,26 +550,18 @@ class AsyncLiquidHandler(BaseInstrument):
         # empty on its own — but ``plug_settle_s`` is a settle for a plug that
         # was never pushed, and at 80 s per channel that is 640 s of dead time on
         # an 8-well run. It is skipped with the thing it waits for.
-        plug_ids = [int(p) for p in plug_ids]
-        if plug_ids:
-            for plug_id in plug_ids:
-                await self._syringe(
-                    "single_pump", res_vol=plug_res_vol, ID=plug_id,
-                    rate=plug_rate, dispense_vol=plug_vol,
-                )
+        if plan.plug:
+            for command in plan.plug:
+                await self._pump(command)
                 await self._dwell(plug_dwell_s, time_scale)
             await self._dwell(plug_settle_s, time_scale)
         else:
             logger.info("precondition_plug_skipped", ids=ids,
                         skipped_settle_s=float(plug_settle_s))
 
-        # Pre-load the next composition at scaled volumes.
-        if dispense:
-            for idx, pump_id in enumerate(ids):
-                await self._syringe(
-                    "single_pump", res_vol=preload_res_vol, ID=pump_id,
-                    rate=rate_list[idx], dispense_vol=vol_list[idx] * flush_factor,
-                )
+        # Pre-load the next composition at scaled volumes (empty unless dispense).
+        for command in plan.commands:
+            await self._pump(command)
         total_v = sum(vol_list) * flush_factor
         total_r = max(sum(rate_list), 1e-9)
         await self._dwell(60.0 + total_v / total_r * 2 * 60.0, time_scale)
