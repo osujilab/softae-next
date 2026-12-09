@@ -29,9 +29,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Sequence, Union
 
 import numpy as np
+import structlog
+
+# Module, not value: the pump floor is read at call time, so a patch on
+# ``contracts`` governs the solver's below-floor note as it governs the driver.
+from softae.drivers import contracts
 
 if TYPE_CHECKING:  # pragma: no cover - typing only; the runtime import is lazy
     from softae.core.deposit_target import DepositTargetSpec
+
+logger = structlog.get_logger(__name__)
 
 # Recognised per-component quantity units (case-insensitive).
 _VOLUME_UNITS = {"ml", "mp", "microliter", "µl", "ul"}
@@ -1094,6 +1101,9 @@ class FormulationPlan:
     feasible: bool
     headroom_uL: float
     notes: list[str] = field(default_factory=list)
+    #: Stock name → solver residue removed by the structural-zero snap (µL).
+    #: Not a note: an exactly-met zero target is not a warning.
+    snapped_uL: dict[str, float] = field(default_factory=dict)
 
 
 def plan_formulation(
@@ -1228,6 +1238,7 @@ def plan_formulation(
         feasible=feasible,
         headroom_uL=headroom,
         notes=notes,
+        snapped_uL=dict(core.snapped_uL),
     )
 
 
@@ -1434,6 +1445,26 @@ def _dried_profile(
     return prof, dep_sum
 
 
+def _structurally_zero(a: np.ndarray, b: np.ndarray) -> list[tuple[int, list[int]]]:
+    """Rows of ``a v = b`` that force every stock they touch to exactly zero.
+
+    A row with ``b == 0`` whose non-zero coefficients all share one sign can hold,
+    for non-negative volumes, only when each of those stocks is zero: a zero
+    dried-fraction, molar-ratio or concentration target.  Returns
+    ``(row index, member stock indices)`` per such row, so the caller can guard
+    each row as a whole.  Structure, not size, separates a residue from intent.
+    """
+    out: list[tuple[int, list[int]]] = []
+    for k, (row, rhs) in enumerate(zip(a, b)):
+        members = [int(i) for i in np.flatnonzero(row)]
+        if rhs != 0.0 or not members:
+            continue
+        signs = np.sign(row[members])
+        if np.all(signs == signs[0]):
+            out.append((k, members))
+    return out
+
+
 def solve_formulation(
     stocks: dict[str, Solution],
     catalog: ChemicalCatalog,
@@ -1538,6 +1569,21 @@ def solve_formulation(
     v, _res, rank, _sv = np.linalg.lstsq(a, b, rcond=None)
     v = np.asarray(v, dtype=float)
 
+    # A structurally-zero stock reaches the rig as 0.0, not as lstsq's ~1e-14
+    # residue (which dead-volume correction would turn into a real dispense).
+    # Guarded by ``tol``: a row with any member beyond it is inconsistent, and
+    # the residual / negative notes below already report it — snap none of it.
+    snapped_uL: dict[str, float] = {}
+    for k, members in _structurally_zero(a, b):
+        if any(abs(v[i]) > tol for i in members):
+            continue
+        for i in members:
+            if v[i] != 0.0 and names[i] not in snapped_uL:
+                snapped_uL[names[i]] = float(v[i])
+                logger.info("formulation_residue_snapped", stock=names[i],
+                            residue_uL=float(v[i]), target_index=k)
+            v[i] = 0.0
+
     notes: list[str] = []
     if rank < n:
         notes.append(
@@ -1595,6 +1641,15 @@ def solve_formulation(
             raise ValueError(f"no pump assigned for stock {nm!r}")
         per_pump[assign[nm]] += val
 
+    # Kept as solved (intended, or a coincidental cancellation the structural
+    # rule cannot tell from intent) but reported; appended last so an existing
+    # notes[0] keeps its place.  Feasibility is unchanged by design.
+    floor = contracts.PUMP_NOOP_VOLUME_UL
+    for nm, val in per_stock.items():
+        if 0.0 < val <= floor:
+            notes.append(f"stock {nm!r} solves to {val:.1e} µL, below the "
+                         f"{floor:g} µL pump floor: it will not be dispensed")
+
     return FormulationPlan(
         per_pump_uL=per_pump,
         per_stock_uL=per_stock,
@@ -1603,4 +1658,5 @@ def solve_formulation(
         feasible=feasible,
         headroom_uL=headroom,
         notes=notes,
+        snapped_uL=snapped_uL,
     )

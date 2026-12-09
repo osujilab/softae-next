@@ -167,6 +167,39 @@ class TestDispenseCommitted:
         assert getattr(ei.value, "dispense_committed", None) is True
 
 
+#: The anchor's pump-1 solver residue, verbatim (solver_true_zero_spec.md §1.1).
+_RESIDUE_UL = 8.881784197001252e-15
+
+
+class TestDispenseCommittedAtTheNoopFloor:
+    """``committed`` is true exactly when a meterable pump was commanded.
+
+    The stage fails at the wick, i.e. *after* the pump loop, so the flag reports
+    what the loop did rather than where the failure happened.
+    """
+
+    def _wick_timeout(self, vols):
+        mgr = create_mock_manager(
+            config={"stage": {"fail_at_xy": [1.0, 1.0], "fail_at_xy_times": 1}}
+        )
+        run(mgr.connect_all())
+        with pytest.raises(CommunicationError) as ei:
+            run(mgr.get("liquid_handler").execute(
+                "single_drop_simul",
+                x=2.0, y=2.0, wick_x=1.0, wick_y=1.0,
+                ids=[0, 1, 2], disp_rate=50.0, vols=vols, time_scale=0.0,
+            ))
+        return getattr(ei.value, "dispense_committed", None)
+
+    def test_single_drop_residue_only_drop_wick_timeout_not_committed(self):
+        """Nothing meterable was commanded, so the channel may be replayed."""
+        assert self._wick_timeout([0.0, _RESIDUE_UL, 0.0]) is False
+
+    def test_single_drop_real_pump_wick_timeout_committed(self):
+        """Positive control: one real pump commits the drop, residue or not."""
+        assert self._wick_timeout([3.0, _RESIDUE_UL, 0.0]) is True
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # 3. Executor channel replay / skip
 # ═══════════════════════════════════════════════════════════════════════

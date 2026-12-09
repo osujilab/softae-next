@@ -132,6 +132,118 @@ async def test_single_drop_zero_volume_leaves_pump_alone(connected):
     assert syringe._dispensed.get(2, 0.0) > 0
 
 
+#: The anchor's pump-1 solver residue, verbatim (solver_true_zero_spec.md §1.1).
+SOLVER_RESIDUE_UL = 8.881784197001252e-15
+
+
+def _spy_commanded(syringe) -> list[int]:
+    """Record the pump IDs ``single_pump`` is called with, still dispensing."""
+    commanded: list[int] = []
+    orig = syringe.single_pump
+
+    def spy(res_vol, ID, rate, dispense_vol):
+        commanded.append(int(ID))
+        return orig(res_vol=res_vol, ID=ID, rate=rate, dispense_vol=dispense_vol)
+
+    syringe.single_pump = spy
+    return commanded
+
+
+def _handler_skips(logs: list[dict]) -> list[dict]:
+    return [e for e in logs if e.get("event") == "pump_skipped_below_floor"
+            and e.get("site") == "liquid_handler"]
+
+
+@pytest.mark.asyncio
+async def test_single_drop_residue_volume_leaves_pump_alone(connected):
+    """A solver residue is skipped at the handler, never reaching the driver."""
+    lh = connected.get("liquid_handler")
+    syringe = connected.get("syringe")
+    commanded = _spy_commanded(syringe)
+    await lh.execute(
+        "single_drop_simul",
+        x=0, y=0, wick_x=0, wick_y=0,
+        ids=[0, 1, 2], disp_rate=75, vols=[10.0, SOLVER_RESIDUE_UL, 30.0],
+        deadvols=[0, 0, 0], disp_rate_total=100.0, elution_wait_s=0, time_scale=FAST,
+    )
+    assert commanded == [0, 2]
+    assert syringe._dispensed.get(1, 0.0) == 0.0
+    assert syringe._dispensed.get(0, 0.0) > 0
+    assert syringe._dispensed.get(2, 0.0) > 0
+
+
+@pytest.mark.asyncio
+async def test_single_drop_sub_floor_skip_logged_at_handler(connected):
+    """The skip is announced where it now happens; an exact zero stays silent.
+
+    Without this line the handler-level skip would be a visibility regression:
+    the residue used to reach the driver, whose own skip log then fired.
+    """
+    import structlog
+
+    from softae.drivers import contracts
+
+    lh = connected.get("liquid_handler")
+    with structlog.testing.capture_logs() as logs:
+        await lh.execute(
+            "single_drop_simul",
+            x=0, y=0, wick_x=0, wick_y=0,
+            ids=[0, 1, 2], disp_rate=75, vols=[10.0, SOLVER_RESIDUE_UL, 0.0],
+            deadvols=[0, 0, 0], elution_wait_s=0, time_scale=FAST,
+        )
+    skips = _handler_skips(logs)
+    assert [e["pump_id"] for e in skips] == [1]      # pump 2 (exact 0.0) not logged
+    assert skips[0]["log_level"] == "info"
+    assert skips[0]["dispense_vol_uL"] == SOLVER_RESIDUE_UL
+    assert skips[0]["floor_uL"] == contracts.PUMP_NOOP_VOLUME_UL
+    assert skips[0]["instrument"] == "syringe"
+    # A real dispense is never logged as a skip at any site.
+    all_skips = [e for e in logs if e.get("event") == "pump_skipped_below_floor"]
+    assert all_skips == skips
+
+
+@pytest.mark.asyncio
+async def test_single_drop_sub_floor_target_skips_its_deadvol(connected):
+    """A sub-floor target is skipped together with its dead volume.
+
+    Before the handler skipped at the floor, 0.005 µL + 20 µL dead volume cleared
+    the driver's floor and dispensed 20 µL of a stock the drop was not meant to have.
+    """
+    lh = connected.get("liquid_handler")
+    syringe = connected.get("syringe")
+    commanded = _spy_commanded(syringe)
+    await lh.execute(
+        "single_drop_simul",
+        x=0, y=0, wick_x=0, wick_y=0,
+        ids=[0, 1, 2], disp_rate=75, vols=[10.0, 0.005, 30.0],
+        deadvols=[0, 20, 0], elution_wait_s=0, time_scale=FAST,
+    )
+    assert commanded == [0, 2]
+    assert syringe._dispensed.get(1, 0.0) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_single_drop_floor_follows_contracts_constant(connected):
+    """The handler reads the driver's floor at call time: one source, one patch.
+
+    Imported by value, a patch on ``contracts`` would silently stop governing
+    the handler while the driver tests stayed green.
+    """
+    from unittest.mock import patch
+
+    lh = connected.get("liquid_handler")
+    syringe = connected.get("syringe")
+    commanded = _spy_commanded(syringe)
+    with patch("softae.drivers.contracts.PUMP_NOOP_VOLUME_UL", 15.0):
+        await lh.execute(
+            "single_drop_simul",
+            x=0, y=0, wick_x=0, wick_y=0,
+            ids=[0, 1, 2], disp_rate=75, vols=[10.0, 5.0, 30.0],
+            deadvols=[0, 0, 0], elution_wait_s=0, time_scale=FAST,
+        )
+    assert commanded == [2]
+
+
 @pytest.mark.asyncio
 async def test_single_drop_length_mismatch_raises(connected):
     lh = connected.get("liquid_handler")

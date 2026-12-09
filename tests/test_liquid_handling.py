@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
+import structlog
+import structlog.testing
 
 from softae.core.liquid_handling import (
     CorrectionInput,
@@ -8,6 +12,7 @@ from softae.core.liquid_handling import (
     LiquidHandlingCorrector,
     SystemPhysicsConfig,
 )
+from softae.drivers import contracts
 
 
 def _line(viscosity: float = 1.0, alpha_base: float = 0.2) -> LinePhysicsConfig:
@@ -89,3 +94,61 @@ def test_prime_volume_is_positive_and_scales_with_margin():
     larger = corrector.prime_volume(_line(), sys_cfg, margin=1.5)
     assert base > 0.0
     assert larger == pytest.approx(base * 1.5 / 1.2)
+
+
+# ── A sub-floor target earns no dead volume (solver_true_zero_spec §3.2) ─────
+
+#: The PEO-only anchor's pump-1 lstsq residue, fed in directly so these tests do
+#: not depend on the solver-side snap having landed.
+RESIDUE_UL = 8.881784197001252e-15
+
+
+def _correct(target: float, line_id: int = 0):
+    return LiquidHandlingCorrector().corrected_command(
+        CorrectionInput(target, line_id, 1), _line(), SystemPhysicsConfig()
+    )
+
+
+def test_corrected_command_residue_target_commands_zero():
+    out = _correct(RESIDUE_UL)
+    assert out.commanded_uL == 0.0
+    assert out.dead_uL == 0.0
+    # The true target is kept, so a validation table can show "residue -> 0".
+    assert out.target_uL == RESIDUE_UL
+
+
+def test_corrected_command_target_at_floor_commands_zero():
+    out = _correct(contracts.PUMP_NOOP_VOLUME_UL)
+    assert out.commanded_uL == 0.0
+    assert out.dead_uL == 0.0
+    assert out.target_uL == contracts.PUMP_NOOP_VOLUME_UL
+
+
+@pytest.mark.parametrize("target", [0.0100001, 4.232])
+def test_corrected_command_target_above_floor_unchanged(target):
+    out = _correct(target)
+    assert out.dead_uL > 0.0
+    assert out.target_uL == target
+    assert out.commanded_uL == target + out.dead_uL
+
+
+def test_corrected_command_sub_floor_target_logged():
+    with structlog.testing.capture_logs() as logs:
+        _correct(RESIDUE_UL, line_id=1)
+        _correct(0.0)       # exact zero stays silent, as before
+        _correct(4.232)     # a meterable target is not a below-floor event
+    events = [e for e in logs if e["event"] == "correction_target_below_floor"]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "info"
+    assert events[0]["target_uL"] == RESIDUE_UL
+    assert events[0]["floor_uL"] == contracts.PUMP_NOOP_VOLUME_UL
+    assert events[0]["line_id"] == 1
+
+
+def test_corrected_command_floor_follows_contracts_constant():
+    # Control: unpatched, 0.5 µL is meterable and earns its dead volume.
+    assert _correct(0.5).commanded_uL > 0.5
+    with patch("softae.drivers.contracts.PUMP_NOOP_VOLUME_UL", 1.0):
+        out = _correct(0.5)
+    assert out.commanded_uL == 0.0
+    assert out.dead_uL == 0.0

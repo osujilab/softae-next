@@ -10,6 +10,14 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 import math
 
+import structlog
+
+# Module import, not ``from … import PUMP_NOOP_VOLUME_UL``: the floor is read at
+# call time so a patch on ``softae.drivers.contracts`` governs this layer too.
+from softae.drivers import contracts
+
+logger = structlog.get_logger(__name__)
+
 
 @dataclass(frozen=True)
 class LinePhysicsConfig:
@@ -90,8 +98,20 @@ class LiquidHandlingCorrector:
             raise ValueError("valves_in_series must be >= 1")
 
         target = max(0.0, float(inp.target_uL))
-        if target <= 0.0:
-            return CorrectionResult(target_uL=0.0, dead_uL=0.0, commanded_uL=0.0)
+        # A target at or below the pump no-op floor is not meaningfully produced
+        # by pushing a full dead volume through an uncalibrated model, and one
+        # layer down the same floor already means "leave this pump alone". Without
+        # this, a solver residue (~1e-14 µL) earns the whole dead volume.
+        floor = contracts.PUMP_NOOP_VOLUME_UL
+        if target <= floor:
+            if target > 0.0:
+                logger.info(
+                    "correction_target_below_floor",
+                    target_uL=target,
+                    floor_uL=floor,
+                    line_id=int(inp.line_id),
+                )
+            return CorrectionResult(target_uL=target, dead_uL=0.0, commanded_uL=0.0)
 
         dead_uL = self._dead_volume(line_cfg, sys_cfg, inp.run_index)
 

@@ -302,6 +302,51 @@ def test_dead_volume_grows_with_position_in_the_run():
     assert later[0] < first[0]   # alpha grows → dead volume shrinks
 
 
+def test_deposition_workflow_residue_correction_enabled_commands_zero():
+    """A solver residue on a structurally-zero pump must reach the rig as 0.0.
+
+    With correction on, the anchor's pump-1 residue (8.9e-15 µL) used to earn a
+    full 7.04 µL dead volume at the well and the same again in every precondition
+    preload (solver_true_zero_spec §1, row 5b).
+    """
+    from softae.core.liquid_handling import DeadVolumeCorrection
+
+    residue = 8.881784197001252e-15
+    formulation = {21: [63.2233023582544, residue, 6.728707675106659],
+                   22: [63.2233023582544, residue, 6.728707675106659]}
+
+    def _pump_volumes(correction) -> dict[str, list[float]]:
+        settings = DepositionSettings(
+            pump_ids=(0, 1, 2), dispense_rate=100.0, flush_rate=500.0,
+            pcb=PCB, origin_xy=(43.5, 50.0), correction=correction,
+        )
+        wf = build_deposition_workflow(
+            get_deposition_recipe("two_phase"), CHANNELS, formulation,
+            settings=settings, catalog=_catalog(), name="w")
+        return {
+            s.name: list(s.params[key])
+            for s in wf.resolve_steps()
+            for key in ("vols", "vol_list")
+            if key in s.params and s.name.startswith(("deposit_ch", "precondition"))
+        }
+
+    on = _pump_volumes(
+        DeadVolumeCorrection.from_config((0, 1, 2), CORRECTION_CFG, enabled=True))
+    # Both phases, on every channel — the preload as well as the cast.
+    assert {n.split("_ch")[0] for n in on} == {"deposit", "precondition"}
+    assert len(on) == 2 * len(CHANNELS)
+    for name, vols in on.items():
+        assert vols[1] == 0.0, name
+        # Real components still carry their dead volume: correction is live.
+        assert vols[0] > formulation[21][0] and vols[2] > formulation[21][2], name
+
+    # Disabled: the residue passes through as a residue (the solver and the
+    # driver floor own it there, not this layer).
+    off = _pump_volumes(
+        DeadVolumeCorrection.from_config((0, 1, 2), CORRECTION_CFG, enabled=False))
+    assert all(vols[1] == residue for vols in off.values())
+
+
 def test_correction_is_not_applied_twice_by_the_marshaller():
     """Calling the marshaller on already-corrected volumes must be detectable."""
     from softae.core.liquid_handling import DeadVolumeCorrection

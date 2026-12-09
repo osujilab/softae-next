@@ -32,6 +32,7 @@ from typing import Any, Sequence
 
 import structlog
 
+from softae.drivers import contracts
 from softae.errors import InstrumentError
 from softae.server.base_instrument import BaseInstrument, InstrumentState
 
@@ -126,6 +127,29 @@ class AsyncLiquidHandler(BaseInstrument):
 
     async def _syringe(self, method: str, **params: Any) -> Any:
         return await self._instr(self._syringe_name).execute(method, **params)
+
+    def _below_noop_floor(self, vol: float, pump_id: int) -> bool:
+        """True if *vol* is at or below the driver's pump no-op floor.
+
+        A skip here never reaches the driver, so the driver's own
+        ``pump_skipped_below_floor`` would not fire; a non-zero skip is logged
+        here instead, or a sub-floor component would vanish without a record.
+        Exact zero is the ordinary "pump unused" case and stays silent.
+        """
+        value = float(vol)
+        floor = contracts.PUMP_NOOP_VOLUME_UL
+        if value > floor:
+            return False
+        if value != 0.0:
+            logger.info(
+                "pump_skipped_below_floor",
+                pump_id=int(pump_id),
+                dispense_vol_uL=value,
+                floor_uL=floor,
+                instrument=self._syringe_name,
+                site="liquid_handler",
+            )
+        return True
 
     @staticmethod
     async def _dwell(seconds: float, time_scale: float) -> None:
@@ -266,11 +290,13 @@ class AsyncLiquidHandler(BaseInstrument):
             await self._syringe("head_descend")
             if dispense:
                 for idx, pump_id in enumerate(ids):
-                    # A zeroed formulation component means "leave this pump
-                    # alone" — skip it (and its dead volume) entirely, and do not
-                    # mark the drop committed, so a later real-pump failure can
-                    # still safely replay rather than skip the channel.
-                    if float(vols[idx]) <= 0.0:
+                    # A component at or below the pump no-op floor (zero, or a
+                    # solver residue) means "leave this pump alone" — skip it
+                    # (and its dead volume) entirely, and do not mark the drop
+                    # committed, so a later real-pump failure can still safely
+                    # replay rather than skip the channel. Same floor as the
+                    # driver, read through the module so a patch moves both.
+                    if self._below_noop_floor(vols[idx], pump_id):
                         continue
                     dispense_committed = True  # about to command elution
                     await self._syringe(
