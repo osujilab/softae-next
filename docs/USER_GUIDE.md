@@ -893,6 +893,12 @@ get clamped to 0). Carrier-only stocks (`dep_fraction` 0) are excluded from Σ. 
 not equal *eluted* volume, because `eluted = dep / dep_fraction`; **Show component breakdown**
 traces each chemical's role and eluted µL.
 
+**Near-zero volumes.** A stock whose target is zero is dispensed as exactly zero, never as a
+rounding remainder. A component that solves to 0.01 µL or less is not dispensed; the plan keeps the
+solved value and adds a note saying so. With liquid correction on (**Apply liquid correction** on
+Tab 3, or `[liquid_handling] enabled` for HT and campaign dispenses), a target at or below 0.01 µL
+commands 0 µL, with no dead volume added.
+
 Other inputs: target deposition µL; well diameter and depth (mm); well count and dispense mode;
 evaporation slider (0–100 %, 0.5 % steps). Outputs: per-well table, mass-balance strip, red
 overflow banner, an animated `WellSketch` cross-section, and **Export CSV…** writing `#CONFIG`,
@@ -1654,9 +1660,9 @@ numbers) and a stray-corrected one (`eps_corrected_deg`, with `correction_status
 - **Not yet reached by the setting:** the campaign measurability preflight reads the raw figures
   under either value, and stored fit rows do not record which value was in force.
 
-**The shipped setting is `raw`, and no decision to switch has been made.** A replay of the stored
-spectra under both settings, counting how many σ values would move between value and bound, is the
-recommended check before any switch.
+**The shipped setting stays `raw`.** A replay of the stored spectra under both settings
+(2026-12-08/09) showed that `stray_corrected` turns many σ bounds into values, and that some of
+those values are not supported by their spectra. Keep `raw` unless told otherwise.
 
 **Resistor rows on the mux16 asset re-derived 2026-12-08:**
 
