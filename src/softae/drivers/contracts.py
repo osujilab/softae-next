@@ -117,13 +117,35 @@ class ParallelSyringeMixin:
         else:
             self._parallel_syringes_by_pump[int(pump_id)] = value
 
+    def _parallel_count(self, pump_id: int | None = None) -> int:
+        """Parallel syringe count for *pump_id* (the global count when ``None``)."""
+        if pump_id is None:
+            return self._parallel_syringes
+        return self._parallel_syringes_by_pump.get(int(pump_id), self._parallel_syringes)
+
     def effective_per_syringe_volume(self, commanded_uL: float, pump_id: int | None = None) -> float:
         """Return per-syringe hardware volume for a total commanded volume."""
-        if pump_id is None:
-            count = self._parallel_syringes
-        else:
-            count = self._parallel_syringes_by_pump.get(int(pump_id), self._parallel_syringes)
-        return float(commanded_uL) / float(count)
+        return float(commanded_uL) / float(self._parallel_count(pump_id))
+
+    def effective_per_syringe_rate(
+        self, commanded_rate: float, pump_id: int | None = None
+    ) -> float:
+        """Return the per-syringe rate to send for a delivered channel rate (µL/min).
+
+        The pump runs one program for all of a channel's syringes (operator
+        ruling 2026-12-09), so a channel of *n* syringes delivers *n* times what
+        it is sent — for the rate exactly as for the volume.
+        """
+        return float(commanded_rate) / float(self._parallel_count(pump_id))
+
+    def _describe_rate(self, rate: float, sent: float, pump_id: int | None) -> str:
+        """Refusal wording: commanded, sent and count when they differ; else as before."""
+        if sent == rate:
+            return f"{rate} µL/min"
+        return (
+            f"{rate} µL/min commanded ({sent} µL/min sent to each of "
+            f"{self._parallel_count(pump_id)} parallel syringes)"
+        )
 
     def _is_noop_pump_command(
         self, dispense_vol: float, pump_id: int | None = None
@@ -169,12 +191,19 @@ class ParallelSyringeMixin:
         rate: float,
         dispense_vol: float,
         pump_id: int | None = None,
+        *,
+        sent_rate: float | None = None,
     ) -> None:
         """Raise :class:`SafetyError` for out-of-limit rate or volume requests.
 
         Mirrors the three-branch validation of ``AsyncSyringe.single_pump``, and
         additionally enforces the stateful stock interlock when a
         ``reservoir_ledger`` is attached (``pump_id`` identifies the stock).
+
+        ``rate`` is the commanded (delivered channel) rate; ``sent_rate`` is what
+        the pump is actually sent, the per-syringe share. ``max_rate`` and
+        ``min_rate`` limit the **sent** value. ``sent_rate=None`` means the caller
+        sends what it commands (one syringe); both drivers always pass it.
 
         ``res_vol`` is the **declared syringe volume written to the pump
         firmware** (``{ID} svolume {res_vol} ml``), *not* a measure of stock on
@@ -186,18 +215,21 @@ class ParallelSyringeMixin:
         ledger is the sole authority on remaining stock, and the two are
         deliberately independent.  See :mod:`softae.core.reservoir`.
         """
-        if rate > self._max_rate:
+        sent = rate if sent_rate is None else sent_rate
+        if sent > self._max_rate:
             raise SafetyError(
-                f"Pump rate {rate} µL/min exceeds max {self._max_rate}",
+                f"Pump rate {self._describe_rate(rate, sent, pump_id)} "
+                f"exceeds max {self._max_rate}",
                 instrument=self.name,
-                requested=rate,
+                requested=sent,
                 limit=self._max_rate,
             )
-        if rate < self._min_rate:
+        if sent < self._min_rate:
             raise SafetyError(
-                f"Pump rate {rate} µL/min below min {self._min_rate}",
+                f"Pump rate {self._describe_rate(rate, sent, pump_id)} "
+                f"below min {self._min_rate}",
                 instrument=self.name,
-                requested=rate,
+                requested=sent,
                 limit=self._min_rate,
             )
         # Pump-firmware sanity check only: res_vol is the *declared syringe

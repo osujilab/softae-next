@@ -79,11 +79,15 @@ class MockSyringe(ParallelSyringeMixin, BaseInstrument):
 
     # --- Syringe API (mirrors syringe_class.syringe) --------------------------
     #
-    # set_parallel_syringes() and effective_per_syringe_volume() are provided
-    # by ParallelSyringeMixin (shared with AsyncSyringe).
+    # set_parallel_syringes(), effective_per_syringe_volume() and
+    # effective_per_syringe_rate() are provided by ParallelSyringeMixin
+    # (shared with AsyncSyringe).
 
     def single_pump(self, res_vol: float, ID: int, rate: float, dispense_vol: float) -> None:
         """Simulate dispensing *dispense_vol* µL from pump *ID*.
+
+        *rate* is the delivered channel rate, as on :class:`AsyncSyringe`; the
+        simulated delay uses the per-syringe values the real pump would be sent.
 
         A commanded ``dispense_vol`` of ``0`` (or less) is a no-op ("leave this
         pump alone") — returned before fault injection, since a pump that is
@@ -97,18 +101,22 @@ class MockSyringe(ParallelSyringeMixin, BaseInstrument):
             from softae.errors import CommunicationError
 
             raise CommunicationError(self._fail_error_msg, instrument=self.name)
-        self._validate_single_pump(res_vol, rate, dispense_vol, ID)
+        sent_rate = self.effective_per_syringe_rate(rate, ID)
+        self._validate_single_pump(res_vol, rate, dispense_vol, ID, sent_rate=sent_rate)
         rate = max(rate, 0.001)
+        sent_rate = max(sent_rate, 0.001)
         dispense_vol = max(dispense_vol, 0.001)
 
         hw_vol = self.effective_per_syringe_volume(dispense_vol, ID)
 
         import time
 
-        delay = (hw_vol / rate) * 60  # seconds
+        delay = (hw_vol / sent_rate) * 60  # seconds
         time.sleep(min(delay, 0.1))  # capped
         self._dispensed[ID] = self._dispensed.get(ID, 0.0) + hw_vol
-        logger.debug("mock_pump", ID=ID, rate=rate, vol=hw_vol, requested_vol=dispense_vol)
+        logger.debug("mock_pump", ID=ID, rate=rate, rate_sent=sent_rate, vol=hw_vol,
+                     vol_sent=hw_vol, requested_vol=dispense_vol,
+                     parallel_syringes=self._parallel_count(ID))
 
     def halt_pump(self, ID: int) -> None:
         """Stop pump *ID* now — the mock half of :meth:`AsyncSyringe.halt_pump`.

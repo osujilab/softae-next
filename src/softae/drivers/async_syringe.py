@@ -168,8 +168,9 @@ class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
 
     # ── Public API (mirrors syringe_class.syringe) ───────────────────────
     #
-    # set_parallel_syringes() and effective_per_syringe_volume() are provided
-    # by ParallelSyringeMixin (shared with MockSyringe).
+    # set_parallel_syringes(), effective_per_syringe_volume() and
+    # effective_per_syringe_rate() are provided by ParallelSyringeMixin
+    # (shared with MockSyringe).
 
     def single_pump(
         self,
@@ -193,14 +194,15 @@ class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
         ID : int
             Pump address index (0, 1, or 2).
         rate : float
-            Infuse rate (µL/min).
+            Delivered channel infuse rate (µL/min). Like *dispense_vol*, the
+            pump is sent the per-syringe share, ``rate / parallel_syringes``.
         dispense_vol : float
             Target dispense volume (µL).
 
         Raises
         ------
         SafetyError
-            If *rate* exceeds ``max_rate``, is below ``min_rate``,
+            If the sent rate exceeds ``max_rate``, is below ``min_rate``,
             *dispense_vol* exceeds the declared syringe volume *res_vol*, or an
             attached reservoir ledger reports insufficient stock.
 
@@ -214,19 +216,24 @@ class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
             logger.info("syringe_pump_skip", pump_id=ID, reason="below_noop_floor")
             return
 
-        self._validate_single_pump(res_vol, rate, dispense_vol, ID)
+        sent_rate = self.effective_per_syringe_rate(rate, ID)
+        self._validate_single_pump(res_vol, rate, dispense_vol, ID, sent_rate=sent_rate)
 
         rate = max(rate, 0.001)
+        sent_rate = max(sent_rate, 0.001)
         dispense_vol = max(dispense_vol, 0.001)
 
         hw_vol = self.effective_per_syringe_volume(dispense_vol, ID)
 
-        self._write_pump_program(ID, res_vol, rate, hw_vol)
+        self._write_pump_program(ID, res_vol, sent_rate, hw_vol)
         logger.info(
             "syringe_pump",
             pump_id=ID,
             rate=rate,
+            rate_sent=sent_rate,
             vol=dispense_vol,
+            vol_sent=hw_vol,
+            parallel_syringes=self._parallel_count(ID),
             diameter=self._diameter,
         )
 
