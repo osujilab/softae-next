@@ -123,12 +123,26 @@ explicit `port = "COM5"` / `"COM7"` entries.
 | Standard | 34 | 200 kHz | 3.912 Hz | 10 mV |
 | Quick (`DEFAULT_PRESET`) | 27 | 200 kHz | 6.475 Hz | 10 mV |
 | Extended | 53 | 200 kHz | 1.351 Hz | 10 mV |
+| Long | 37 | 200 kHz | 500 mHz | 10 mV |
 | Longest | 39 | 200 kHz | 228 mHz | 10 mV |
 
 `f_lo` is a conductivity floor: the −Z″ apex sits at `f = 1/(2πRC_cell)`, so a preset that does
 not reach the apex extrapolates `R1` instead of measuring it. Editing a preset retires its
-stopwatch anchor in `core/preflight.py`, and durations then report as extrapolated. **Preset names
-are looked up case-sensitively.**
+stopwatch anchor in `core/preflight.py`, and durations then report as extrapolated.
+
+**Long** is the production-read preset. Its duration is modelled at about 231 s per channel and has
+not yet been timed on the rig, so it reports as extrapolated. Its points below 1.35 Hz are below
+anything commissioned and below `[eis.instrument] f_verified_lo_hz`; treat them as unverified until
+a reference-resistor sweep at Long has been read.
+
+When the adaptive-acquisition scout ([§19](#19-softae-eis-validate)) widens an inadequate sweep, it
+steps one rung to the configured preset with the next lower `f_lo`, so from `Extended` it now steps
+to `Long`, and from `Long` to `Longest`. `softae-eis-validate` prices its follow-up sweep on the
+same ladder.
+
+**Preset names are matched without regard to case** (`long` finds `Long`). A name that matches no
+preset logs `eis_preset_unknown` and the sweep falls back to a built-in default grid (20 points,
+100 kHz to 100 mHz) that is not any configured preset.
 
 ### `[safety]`
 
@@ -229,8 +243,10 @@ settings: enable, source (`manual_profile` uses the Manual tab's active profile;
   optional ramp rate and tolerance) restores the original setpoint via `finally`.
 - *Relative humidity*: target 0–95 %, Set / Start PID / Stop PID.
 - *Syringe pumps*: three rows, rate µL/min + volume µL → Infuse. Each row shows
-  `Syringes loaded: N` and divides its command by that count. `Apply liquid correction` toggles
-  correction. Retract/Descend with a head indicator (green = retracted, orange = descended).
+  `Syringes loaded: N`. The rate box is the channel rate: the syringe driver divides both the volume
+  and the rate by N before sending, and the `[instruments.syringe]` `max_rate`/`min_rate` limits
+  apply to that per-syringe rate. `Apply liquid correction` toggles correction. Retract/Descend with
+  a head indicator (green = retracted, orange = descended).
 - *Piezo (channel A)*: ON/OFF via `set_channel`; Freq/ON/REST + **Apply Settings** via
   `apply_profile`. Read-only when `[piezo] enabled = false`.
 - *Camera*: exposure 0.001–10 s, Snap, Live Preview (1 FPS), Lamp On/Off, 320×240.
@@ -1186,7 +1202,7 @@ scope = "per_batch"
 kind  = "measure"
 scope = "per_batch"
   [run_plan.phases.measurement]
-  preset = "Extended"
+  preset = "Long"
 ```
 
 | Key | Where | Required | Meaning |
@@ -1225,7 +1241,11 @@ scope = "per_batch"
   `conditions`.
 - **`settle` is all-or-nothing**; a partial block is refused rather than half-defaulted.
 - **`measurement` is legal only on a MEASURE phase**, and optional there. The production read after
-  settling is authoritative because of its role; this block only makes it denser.
+  settling is authoritative because of its role; this block only makes it denser. `Long` is the
+  intended production preset, with `[measurement] preset = "Quick"` for the settle rounds. The block
+  is read only by that post-settle production read, so it takes effect only when the campaign settles
+  (an `equilibrate` phase, as above); without one it is ignored and every sweep uses
+  `[measurement] preset`.
 
 **Overriding the cure for one run.** `hold_s`, `cure_temp_C` and `ramp_C_per_min` replace the named
 task's values for this spec only; the catalog is not changed. Each is refused when the file is
@@ -2667,7 +2687,7 @@ setpoint; that loosens the over-temperature gate for the whole run.
 | `--approach-dwell-s` | `600` | Seconds each axis must stay in band before it counts as arrived; `0` restores first-in-band-poll behaviour |
 | `--rh-approach-timeout-s` / `--temp-approach-timeout-s` | `5400` / `1800` | Ceilings, not expected durations |
 | `--soak-h` | `0` | **Hours**, not seconds. The settle gate proves the rig stopped moving; the soak is the sample's own equilibration. Settle time counts against it |
-| `--reference-preset` | `Extended` | Pass **`Longest`** (capital L) to widen the resolving window. Preset lookup is case-sensitive: `longest` logs `eis_preset_unknown` and silently falls back to built-in defaults |
+| `--reference-preset` | `Extended` | Pass **`Longest`** to widen the resolving window. Preset lookup ignores case (`longest` works); a name matching no preset logs `eis_preset_unknown` and falls back to built-in defaults |
 | `--baseline` | the modality's configured preset | Not a literal |
 | `--order` | `ref-first` | `alternate` is a diagnostic, not a design element |
 | `--max-follow-ups` | `1` | 1 validates what ships; >1 is exploratory |

@@ -40,6 +40,9 @@ port         = "ASRL4::INSTR"
 baud         = 115_200
 diameter     = 14.4            # mm syringe inner diameter
 head_channel = "Dev1/port0/line0:7"
+# max_rate / min_rate limit the PER-SYRINGE rate sent to the pump. A caller's rate
+# is the CHANNEL rate; the driver divides it (and the volume) by that pump's
+# `parallel_syringes` count before sending (since commit 5b33d13).
 max_rate     = 2120.0          # µL/min
 min_rate     = 0.05            # µL/min
 parallel_syringes = 2
@@ -257,6 +260,17 @@ mv_ac  = 10
 npts   = 53
 f_hi   = 200_000
 f_lo_mHz = 1_351
+mv_ac  = 10
+
+# Production-read preset (operator ruling 2026-12-09). Tuned off 60 Hz harmonics
+# like the others. Modelled ~231 s per channel, NOT yet timed on the rig. Points
+# below 1.35 Hz are below anything commissioned and below
+# `[eis.instrument] f_verified_lo_hz`: unverified until a reference-resistor
+# sweep at Long has been read.
+[eis_presets.Long]
+npts   = 37
+f_hi   = 200_000
+f_lo_mHz = 500
 mv_ac  = 10
 
 [eis_presets.Longest]

@@ -57,7 +57,7 @@ class TestPresetTimingStats:
 class TestPresetResolution:
     def test_no_argument_takes_every_preset_from_config(self):
         assert set(eis_timing._resolve_presets(None)) == {
-            "Quick", "Standard", "Extended", "Longest"
+            "Quick", "Standard", "Extended", "Long", "Longest"
         }
 
     def test_a_named_subset_is_honoured_in_the_order_given(self):

@@ -173,6 +173,30 @@ def _manual_scout_default() -> bool:
         return False
 
 
+#: The preset combo's order before it was read from config. Kept as the leading
+#: order so ``Standard`` stays first (the default selection) and the existing
+#: names keep their positions; presets added to config follow in file order.
+_MANUAL_EIS_PRESET_ORDER = ("Standard", "Quick", "Extended", "Longest")
+
+
+def _manual_eis_preset_names() -> list[str]:
+    """The Manual tab's preset combo entries, from ``[eis_presets.*]``.
+
+    An unreadable or empty config keeps the historic four, so the tab opens
+    exactly as it did when the list was hard-coded.
+    """
+    try:
+        from softae.config.loader import eis_presets
+
+        configured = list(eis_presets() or {})
+    except Exception:
+        configured = []
+    if not configured:
+        return list(_MANUAL_EIS_PRESET_ORDER)
+    known = [name for name in _MANUAL_EIS_PRESET_ORDER if name in configured]
+    return known + [name for name in configured if name not in known]
+
+
 class _ManualEisWorker(QObject):
     """Background worker for manual EIS acquisition + optional fit/save.
 
@@ -943,7 +967,7 @@ class ManualControlTab(QWidget):
 
         eis_top.addWidget(QLabel("Preset:"))
         self._combo_eis_preset = QComboBox()
-        self._combo_eis_preset.addItems(["Standard", "Quick", "Extended", "Longest"])
+        self._combo_eis_preset.addItems(_manual_eis_preset_names())
         eis_top.addWidget(self._combo_eis_preset)
 
         eis_top.addWidget(QLabel("\u2192 Pico:"))

@@ -7,16 +7,8 @@ to the instrument by :meth:`~softae.drivers.async_espico.AsyncESPico.sendscript_
 The file is always rewritten before each measurement so that its content
 always reflects the current run parameters.
 
-EIS preset parameter sets
--------------------------
-+----------+--------+----------+----------+-------+-------+-------+
-| Preset   | npts   | f_hi(Hz) | f_lo(mHz)| mVac  | mVdc  | speed |
-+==========+========+==========+==========+=======+=======+=======+
-| Quick    |   10   |  10 000  |   100    |   10  |   0   |   3   |
-| Standard |   20   | 100 000  |   100    |   10  |   0   |   3   |
-| Extended |   30   | 200 000  |    16    |   10  |   0   |   3   |
-| Longest  |   40   | 200 000  |    16    |   10  |   0   |   3   |
-+----------+--------+----------+----------+-------+-------+-------+
+EIS preset parameter sets are defined once, in ``[eis_presets.*]`` of
+``softae_config.toml``; this module only renders the grid it is handed.
 """
 
 from __future__ import annotations
