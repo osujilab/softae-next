@@ -833,7 +833,11 @@ class TestCalibrationAdvisory:
         rc = cli.main(["check", str(_write(tmp_path, DEMO))])
         out = capsys.readouterr().out
 
-        assert rc == cli.EXIT_OK
+        # No calibration loads for the configured fixture, which the Final Check
+        # blocks on (ruling Q4), so `check` exits 3 (ruling 2026-12-09). The
+        # advisory below still stops nothing; the exit is the digest's block.
+        assert "[BLOCK] [eis.fixture] fixture_id" in out
+        assert rc == cli.EXIT_DECLINED
         assert "EIS calibration [advisory]" in out
         assert "uncalibrated channels: 21, 22" in out
 

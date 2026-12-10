@@ -10,11 +10,11 @@ Exit codes: 0 ok · 1 campaign parked or failed · 2 usage/spec error · 3 decli
 
 **3 and 4 are split because a wrapper answers them oppositely.** 3 is a decision —
 a gate was answered no, a projected shortfall was not accepted, the head state was
-not stated — and re-running changes nothing until a person changes something. 4 is
-a schedule collision: another process holds the rig, it will finish, and retrying
-later is exactly right. Unattended overnight running is the production path, so a
-cron wrapper must be able to tell "give up and page me" from "come back in an
-hour" without parsing stdout.
+not stated, ``check`` found a Final-Check BLOCK — and re-running changes nothing
+until a person changes something. 4 is a schedule collision: another process holds
+the rig, it will finish, and retrying later is exactly right. Unattended overnight
+running is the production path, so a cron wrapper must be able to tell "give up and
+page me" from "come back in an hour" without parsing stdout.
 
 **This does not reimplement the campaign.** It calls the same
 :func:`~softae.core.autonomous_wiring.run_autonomous_campaign` the GUI does, so
@@ -420,19 +420,25 @@ def _cmd_check(args) -> int:
     store = DataStore(project) if project is not None else None
     try:
         # The same page `run` shows, and **no prompt**: `check` connects nothing
-        # and moves nothing, so there is no launch here to decline. Whether a
-        # disagreement should also move `check`'s exit code is open with the
-        # operator (spec §7.2); until it is ruled, `check` reports and returns 0,
-        # because a wrapper reading non-zero as "spec broken" would start
-        # reporting a bench state instead.
+        # and moves nothing, so there is no launch here to decline.
+        #
+        # A BLOCK exits EXIT_DECLINED (operator ruling 2026-12-09), after the
+        # whole page. A block is the one finding `run` refuses whatever is
+        # answered (`confirm_final_check`), so a `check` that returned 0 on it
+        # would tell a script the launch is clear when `run` is certain to say
+        # no. 3, not 2: the spec parsed — the file and the bench disagree — and
+        # 3 is what `run` and `py -m softae.core.final_check` return on the same
+        # page. Warnings do not move the code; they are for a person to read.
         #
         # With no `--project` there is no store, and the digest says the board is
-        # *unchecked* rather than clean — the absence is reported, not defaulted.
+        # *unchecked* rather than clean — the absence is reported, not defaulted,
+        # and it is a warning, so it does not move the code either.
         from softae.core.final_check import build_final_check, render_final_check
 
-        print(render_final_check(build_final_check(
+        digest = build_final_check(
             spec, data_store=store, source=str(args.spec),
-            task_catalog=_task_catalog_or_none())))
+            task_catalog=_task_catalog_or_none())
+        print(render_final_check(digest))
 
         if store is not None:
             from softae.core.campaign_resume import describe_resume, load_resume_plan
@@ -444,6 +450,13 @@ def _cmd_check(args) -> int:
     finally:
         if store is not None:
             store.close()
+    if digest.has_block:
+        # Last, on stderr: the page above is unchanged, and a non-zero exit
+        # must not be silent to someone reading only the end of the output.
+        print(f"check: BLOCKED — {digest.n_block} BLOCK finding(s) on the Final "
+              f"Check above; `run` would refuse this launch (exit {EXIT_DECLINED}).",
+              file=sys.stderr)
+        return EXIT_DECLINED
     return EXIT_OK
 
 
