@@ -9,6 +9,7 @@ calibration (``board_baseline_spec.md``). Report only: nothing here gates a cast
     softae-board report --board B7 [--history]
     softae-board adopt --run <run_id> --board B7 --reason "..."
     softae-board retire --board B7 [--reason "..."]
+    softae-board assign --board B7 --board-id 3         # name a board id already reached
 
 A bad sweep is marked with ``softae-commission invalidate --ids ...`` (the one
 invalidation column); ``report`` names it and leaves it out. A channel requested but
@@ -90,17 +91,14 @@ def _store(args: Any) -> Any:
 # ── register / list / retire ─────────────────────────────────────────────────
 
 def _cmd_register(args) -> int:
-    from softae.config import loader
-
-    pcbs = loader.pcb_configs()
-    pcb = args.pcb or loader.default_pcb_name()
-    if pcb not in pcbs:
-        print(f"--pcb {pcb!r} is not a [pcb.*] board type. Configured: "
-              f"{', '.join(sorted(pcbs)) or '(none)'}.", file=sys.stderr)
+    try:
+        pcb = reg.resolve_pcb(args.pcb)     # before the store: a typo opens no project
+    except reg.BoardRegistryError as exc:
+        print(f"--pcb {exc}", file=sys.stderr)
         return EXIT_FAILED
     store = _store(args)
     try:
-        board = reg.register_board(store._conn, args.board, pcb, args.note or "")
+        board = reg.register_plate(store._conn, args.board, pcb, args.note or "")
     except reg.BoardRegistryError as exc:
         print(f"Refused: {exc}. Nothing was changed.", file=sys.stderr)
         return EXIT_FAILED
@@ -142,6 +140,19 @@ def _cmd_retire(args) -> int:
     finally:
         store.close()
     print(f"Retired {board.label!r} at {board.retired_at}; its baselines are kept.")
+    return EXIT_OK
+
+
+def _cmd_assign(args) -> int:
+    store = _store(args)
+    try:
+        board = reg.assign_label(store, args.board, args.board_id)
+    except reg.BoardRegistryError as exc:
+        print(f"Refused: {exc}. Nothing was changed.", file=sys.stderr)
+        return EXIT_FAILED
+    finally:
+        store.close()
+    print(f"Board {args.board_id} is now named {board.label!r}.")
     return EXIT_OK
 
 
@@ -573,6 +584,10 @@ def build_parser() -> argparse.ArgumentParser:
     _cmd("list", _cmd_list, "registered boards and their baselines", board=False)
     rt = _cmd("retire", _cmd_retire, "mark a plate out of service (rows kept)")
     rt.add_argument("--reason", default="")
+    asg = _cmd("assign", _cmd_assign,
+               "name a board id the store has already reached (backfill)")
+    asg.add_argument("--board-id", dest="board_id", type=int, required=True,
+                     help="the occupancy board id this plate is")
     rp = _cmd("report", _cmd_report, "the pre-cast report for a board")
     rp.add_argument("--history", action="store_true", help="also list superseded rows")
 

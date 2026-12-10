@@ -1894,13 +1894,15 @@ class ManualControlTab(QWidget):
                     BoardReplacedDecision,
                     prompt_board_replaced,
                 )
-                decision = prompt_board_replaced(self, board_id, {electrode})
+                decision = prompt_board_replaced(
+                    self, board_id, {electrode}, self._data_store)
                 if decision is BoardReplacedDecision.CANCEL:
-                    return  # do not cast into an occupied well
+                    return  # do not cast (declined, or no name given)
                 if decision is BoardReplacedDecision.FRESH:
                     cast_target = (board_id + 1, electrode)  # fresh board
                     # Persist immediately: the swap must survive even if this
                     # dispense fails or the session ends before it completes.
+                    # A no-op after a named swap, which has already advanced.
                     try:
                         self._data_store.set_active_board(cast_target[0])
                     except Exception:

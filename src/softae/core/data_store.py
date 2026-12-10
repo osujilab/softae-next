@@ -2550,12 +2550,16 @@ class DataStore:
         ).fetchall()
         return {int(r[0]) for r in rows}
 
-    def set_active_board(self, board_id: int) -> None:
+    def set_active_board(self, board_id: int, *, commit: bool = True) -> int:
         """Persist the active board pointer (call on a confirmed replacement).
 
         Durable immediately, so a swap is not lost when the session ends before
         any cast reaches the fresh plate.  Never moves the pointer backwards —
-        board ids are monotonic per project.
+        board ids are monotonic per project. Returns the pointer as written.
+
+        ``commit=False`` leaves the write in the caller's transaction, so a board
+        swap that names its plate commits the pointer and the name together
+        (``board_registry.advance_and_assign``).
         """
         board_id = max(int(board_id), self.current_board_id())
         self._conn.execute(
@@ -2563,7 +2567,9 @@ class DataStore:
             "VALUES (1, ?, ?)",
             (board_id, _now_iso()),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
+        return board_id
 
     # ── Waste + board inventory (physical limits; see core/consumables.py) ────
 

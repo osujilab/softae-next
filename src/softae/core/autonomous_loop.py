@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable
 
 import structlog
 
+from softae.core.board_registry import warn_if_unnamed
 from softae.core.data_store import DataStore
 from softae.core.electrode_allocator import ElectrodeAllocator
 from softae.errors import AbortedError, OptimizerError
@@ -1303,6 +1304,11 @@ class AutonomousLoop:
                 self._data_store.set_active_board(new_board)
             except Exception:
                 logger.warning("active_board_persist_failed", exc_info=True)
+            else:
+                # Nobody named the plate at this advance (no handler collects a
+                # name): say so durably rather than leave the board silently nameless.
+                warn_if_unnamed(self._data_store, new_board,
+                                source="the campaign's board exchange")
 
         # Equilibrate the fresh board before casting on it (best-effort).
         if self._equilibration_builder is not None:

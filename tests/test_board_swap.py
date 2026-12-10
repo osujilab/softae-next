@@ -8,8 +8,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
+from softae.core import board_registry as reg
 from softae.core.data_store import DataStore
 from softae.gui.widgets import occupancy_guard as og
 from softae.gui.widgets.occupancy_guard import (
@@ -27,29 +28,27 @@ def qapp():
 
 
 @pytest.fixture
-def store(tmp_path: Path):
+def store(tmp_path: Path, monkeypatch):
+    from softae.config import loader
+
+    monkeypatch.setattr(loader, "pcb_configs", lambda: {"SoftAE_EIS_4Stripe": {}})
+    monkeypatch.setattr(loader, "default_pcb_name", lambda: "SoftAE_EIS_4Stripe")
     ds = DataStore(tmp_path / "proj")
     yield ds
     ds.close()
 
 
-def _answer(monkeypatch, *, confirm: bool):
-    """Drive the modal by clicking the accept button (or cancelling)."""
+def _answer(monkeypatch, name: str | None):
+    """Drive the name dialog without a modal loop: type *name* and confirm, or cancel."""
     def fake_exec(self):
-        if confirm:
-            for btn in self.buttons():
-                if self.buttonRole(btn) == QMessageBox.ButtonRole.AcceptRole:
-                    self.setProperty("_clicked", btn)
-                    self._picked = btn
-                    return 0
-        self._picked = self.button(QMessageBox.StandardButton.Cancel)
-        return 0
+        if name is not None:
+            self.name_edit.setText(name)
+            self.confirm_button.click()
+        if not self.committed:
+            self.reject()
+        return int(self.committed)
 
-    monkeypatch.setattr(QMessageBox, "exec", fake_exec, raising=False)
-    monkeypatch.setattr(
-        QMessageBox, "clickedButton", lambda self: getattr(self, "_picked", None),
-        raising=False,
-    )
+    monkeypatch.setattr(og.BoardNameDialog, "exec", fake_exec)
 
 
 # ── The store operation ──────────────────────────────────────────────────────
@@ -91,31 +90,36 @@ class TestAdvanceBoard:
 # ── The operator prompt ──────────────────────────────────────────────────────
 
 class TestPrompt:
-    def test_confirming_advances_the_board(self, qapp, store, monkeypatch):
+    def test_prompt_log_board_swap_named_confirm_advances_and_assigns(
+            self, qapp, store, monkeypatch):
         store.record_electrode_cast(1, 5)
-        _answer(monkeypatch, confirm=True)
+        _answer(monkeypatch, "NewBoard1")
 
         assert prompt_log_board_swap(None, store) == 2
         assert store.current_board_id() == 2
+        assert reg.label_for_board(store._conn, 2) == "NewBoard1"
 
-    def test_cancelling_changes_nothing(self, qapp, store, monkeypatch):
+    def test_prompt_log_board_swap_cancel_changes_nothing(self, qapp, store, monkeypatch):
         store.record_electrode_cast(1, 5)
-        _answer(monkeypatch, confirm=False)
+        _answer(monkeypatch, None)
 
         assert prompt_log_board_swap(None, store) is None
         assert store.current_board_id() == 1
         assert store.occupied_electrodes(1) == {5}
+        assert reg.has_tables(store._conn) is False     # nothing registered either
 
-    def test_no_store_is_a_no_op(self, qapp):
+    def test_prompt_log_board_swap_no_store_returns_none(self, qapp):
         assert prompt_log_board_swap(None, None) is None
 
-    def test_swap_is_recorded_as_a_durable_alert(self, qapp, store, monkeypatch):
+    def test_prompt_log_board_swap_alert_records_ids_and_name(self, qapp, store, monkeypatch):
         """Provenance: which physical plate a sample landed on must outlive the session."""
         store.record_electrode_cast(1, 5)
-        _answer(monkeypatch, confirm=True)
+        _answer(monkeypatch, "NewBoard1")
 
         prompt_log_board_swap(None, store)
 
         swaps = [a for a in store.query_alerts() if a["kind"] == "board_swap"]
         assert len(swaps) == 1
-        assert "1" in swaps[0]["message"] and "2" in swaps[0]["message"]
+        assert "board 1 → 2 'NewBoard1'" in swaps[0]["message"]
+        assert swaps[0]["details"]["label"] == "NewBoard1"
+        assert swaps[0]["details"]["adopted"] is False

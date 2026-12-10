@@ -37,6 +37,8 @@ import textwrap
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
+from softae.core.board_registry import board_name
+
 # The projection's duration vocabulary, reused rather than re-invented: a digest
 # printing "4.0 h" beside a projection printing "14400 s" would read as two
 # different quantities.
@@ -337,6 +339,8 @@ def _board_section(spec: Any, data_store: Any) -> Section:
     overlap = sorted(set(occupied) & set(channels))
     rows = [
         ("board id", str(board_id)),
+        # The plate's label, "unnamed", or "unknown" (no registry in this store).
+        ("board name", _try(lambda: board_name(data_store, board_id), "unknown")),
         ("occupied wells", ", ".join(str(e) for e in occupied) or "none recorded"),
         ("spec targets", ", ".join(str(c) for c in channels) or "(none)"),
         ("allocation", f"sequential {getattr(spec, 'electrode_start', 1)}..{capacity} "

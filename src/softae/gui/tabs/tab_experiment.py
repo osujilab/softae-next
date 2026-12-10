@@ -1545,13 +1545,14 @@ class ExperimentBuilderTab(DaemonRunnerMixin, QWidget):
         conflicts = occupied_conflicts(self._data_store, board_id, channels)
         if not conflicts:
             return True
-        decision = prompt_board_replaced(self, board_id, conflicts)
+        decision = prompt_board_replaced(self, board_id, conflicts, self._data_store)
         if decision is BoardReplacedDecision.CANCEL:
             return False
         if decision is BoardReplacedDecision.FRESH:
             self._active_board_id = board_id + 1  # fresh board → empty occupancy
-            # Persist the pointer so the swap survives even if the run is
-            # aborted before any deposit records a cast on the new plate.
+            # The prompt has already advanced and named the board; this write is
+            # a no-op then (the pointer never moves back) and persists the swap
+            # for any answer that did not, so it survives an aborted run.
             try:
                 self._data_store.set_active_board(self._active_board_id)
             except Exception:
