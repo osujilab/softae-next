@@ -3,17 +3,16 @@
 `BOTabBase` already shares the *generic GUI* machinery between the two BO tabs —
 worker lifecycle, convergence plot, log pane, config save/load. What it never
 covered is the machinery for actually preparing an unattended run: the
-head-position start-gate, the board gates, the single-occupancy refusal, the
-overflow pre-flight, and the handover that starts the campaign. All of that lived
-inside ``LiveBOCampaignTab``.
+head-position start-gate, the single-occupancy refusal, the overflow pre-flight,
+and the handover that starts the campaign. All of that lived inside
+``LiveBOCampaignTab``.
 
 That made Live BO the *owner* of autonomous execution rather than one instance of
 it, so a second surface — the general Autonomous tab, or a headless CLI — would
 have had to re-implement the gates, and any one of them could silently acquire a
 weaker safety posture than the others. These gates are not incidental UI: the
-board-freshness prompt is what stops a resumed campaign re-casting into used
-wells, and the bounded waits are what stop an unanswered modal from holding a
-multi-day campaign open forever.
+head gate is what stops the loop's conditional head commands flipping the wrong
+way, and the single-occupancy refusal is what stops two runs sharing one rig.
 
 **The campaign itself no longer runs here.** It is prepared here and then handed
 to a detached child, which owns the rig for the run's whole length and outlives
@@ -29,53 +28,24 @@ This mixin holds that harness so no surface owns it. It deliberately stops short
 of anything Bayesian — no parameter space, optimizer, or convergence plotting —
 because the general façade must be able to run a spec that has none of those.
 
-Host requirements: a ``QWidget`` (Qt signals resolve through the mixin once the
-concrete class inherits ``QObject``), plus ``self._manager``, ``self._data_store``,
-and a ``_sig_log`` signal for worker-thread log lines. Call
-:meth:`_init_autonomous_run` from ``__init__``.
+Host requirements: a ``QWidget``, plus ``self._manager``, ``self._data_store``,
+and a ``_sig_log`` signal for log lines.
 """
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 import structlog
-from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QMessageBox
 
-from softae.core.autonomous_loop import (
-    DEFAULT_GATE_TIMEOUT_S,
-    BoardCheck,
-    BoardDecision,
-)
 from softae.gui.tabs._campaign_handover import CampaignHandoverMixin
 
 logger = structlog.get_logger(__name__)
 
 
 class AutonomousRunMixin(CampaignHandoverMixin):
-    """Head gate, board gates, single occupancy, pre-flight, and the handover."""
-
-    #: Worker → GUI modal marshalling. Declared here so every host gets them.
-    #:
-    #: Kept although the shipped campaign now answers its board gates headlessly
-    #: (a detached child has nobody to prompt, so a full board stops the run):
-    #: the marshalling is what any *attended* surface would need, and deleting it
-    #: would make the next one re-derive a bounded wait whose bound carries
-    #: safety meaning.
-    _sig_board_prompt = Signal(int)          # board index
-    _sig_board_check = Signal(int, object)   # board id, occupied set
-
-    def _init_autonomous_run(self) -> None:
-        """Wire the gate marshalling. Call from the host's ``__init__``."""
-        self._board_decision: BoardDecision | None = None
-        self._board_event = threading.Event()
-        self._sig_board_prompt.connect(self._on_board_prompt)
-
-        self._board_check_decision: BoardCheck | None = None
-        self._board_check_event = threading.Event()
-        self._sig_board_check.connect(self._on_board_check_prompt)
+    """Head gate, single occupancy, pre-flight, and the handover."""
 
     # ── Head-position start-gate ─────────────────────────────────────────────
 
@@ -169,120 +139,8 @@ class AutonomousRunMixin(CampaignHandoverMixin):
 
         return Path(loader.data_root())
 
-    # ── Board-exchange gate (worker thread blocks on the GUI decision) ───────
-
-    def _board_exchange_gate(self, board_index: int) -> BoardDecision:
-        """``on_board_exchange`` callback — runs on the WORKER thread."""
-        # Don't ask for a plate that does not exist (P5.4). When the inventory is
-        # declared and empty, cancel without prompting — an operator woken at
-        # 3 a.m. to install a board they do not have is a worse outcome than a
-        # clean stop with the reason recorded.
-        inventory = getattr(self, "_board_inventory", None)
-        if inventory is not None and inventory.is_managed:
-            if (inventory.remaining() or 0) <= 0:
-                self._sig_log.emit(
-                    "No spare electrode boards declared as remaining — "
-                    "cancelling instead of prompting for a plate that is not there."
-                )
-                return BoardDecision.CANCEL
-
-        self._board_decision = None
-        self._board_event.clear()
-        self._sig_board_prompt.emit(int(board_index))
-        # Bounded: this blocks the worker thread synchronously, so the loop's own
-        # asyncio gate timeout cannot reach it — the wait must bound itself or an
-        # unanswered modal hangs the campaign indefinitely. Timing out is
-        # equivalent to declining, which stops safely without casting.
-        if not self._board_event.wait(timeout=DEFAULT_GATE_TIMEOUT_S):
-            self._sig_log.emit(
-                f"Board-exchange prompt unanswered after "
-                f"{DEFAULT_GATE_TIMEOUT_S:.0f}s - cancelling the run."
-            )
-            return BoardDecision.CANCEL
-        return self._board_decision or BoardDecision.CANCEL
-
-    def _on_board_prompt(self, board_index: int) -> None:
-        """GUI-thread slot: ask the operator to swap the board or cancel."""
-        resp = QMessageBox.question(
-            self,
-            "Electrode board full",
-            f"The current electrode board is full.\n\n"
-            f"Insert fresh board #{board_index} and click Yes to continue the "
-            f"campaign (the new board will be equilibrated first), or No to "
-            f"cancel the run (e.g. if this overflow was unintended).",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        self._board_decision = (
-            BoardDecision.PROCEED
-            if resp == QMessageBox.StandardButton.Yes
-            else BoardDecision.CANCEL
-        )
-        # A confirmed swap consumes a plate. Decremented only on PROCEED, so a
-        # cancelled prompt does not silently spend inventory.
-        if self._board_decision is BoardDecision.PROCEED:
-            inventory = getattr(self, "_board_inventory", None)
-            if inventory is not None and inventory.is_managed:
-                left = inventory.consume()
-                self._sig_log.emit(f"Board installed; {left} spare board(s) left.")
-        self._board_event.set()
-
-    # ── Board-freshness gate (resume safety) ─────────────────────────────────
-
-    def _board_check_gate(self, board_id: int, occupied: set[int]) -> BoardCheck:
-        """``on_board_check`` callback (WORKER thread) — resume-safety prompt."""
-        self._board_check_decision = None
-        self._board_check_event.clear()
-        self._sig_board_check.emit(int(board_id), set(occupied))
-        # Bounded for the same reason as the exchange gate; an unanswered
-        # freshness prompt must not hold the campaign open forever. Timing out
-        # cancels, which is the safe answer (never re-cast into used wells).
-        if not self._board_check_event.wait(timeout=DEFAULT_GATE_TIMEOUT_S):
-            self._sig_log.emit(
-                f"Board-freshness prompt unanswered after "
-                f"{DEFAULT_GATE_TIMEOUT_S:.0f}s - cancelling the run."
-            )
-            return BoardCheck.CANCEL
-        return self._board_check_decision or BoardCheck.CANCEL
-
-    def _on_board_check_prompt(self, board_id: int, occupied: set[int]) -> None:
-        """GUI-thread slot: is the electrode board fresh, the same, or cancel?"""
-        n = len(occupied)
-        box = QMessageBox(self)
-        box.setWindowTitle("Electrode board — recorded occupancy")
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(
-            f"Board #{board_id} already has {n} recorded cast(s) "
-            f"(single-use wells).\n\nIs a freshly replaced board loaded?"
-        )
-        box.setInformativeText(
-            "Fresh board — start clean on a new board.\n"
-            "Same board — resume, skipping the already-used wells.\n"
-            "Cancel — stop (e.g. to avoid an accidental re-cast)."
-        )
-        b_fresh = box.addButton("Fresh board", QMessageBox.ButtonRole.AcceptRole)
-        b_same = box.addButton("Same board (resume)", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is b_fresh:
-            self._board_check_decision = BoardCheck.FRESH
-        elif clicked is b_same:
-            self._board_check_decision = BoardCheck.RESUME
-        else:
-            self._board_check_decision = BoardCheck.CANCEL
-        self._board_check_event.set()
-
-    def _release_board_gates(self) -> None:
-        """Unblock any pending gate so the worker unwinds on abort.
-
-        Both are released as CANCEL: an abort must never be interpreted as
-        consent to keep casting.
-        """
-        self._board_decision = BoardDecision.CANCEL
-        self._board_event.set()
-        self._board_check_decision = BoardCheck.CANCEL
-        self._board_check_event.set()
+    # Board gates retired (operator ruling 2026-12-09): a campaign child has no
+    # board handler, so a board-full exchange cancels the run.
 
     # ── Overflow pre-flight ─────────────────────────────────────────────────
 

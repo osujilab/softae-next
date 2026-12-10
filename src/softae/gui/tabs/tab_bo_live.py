@@ -124,7 +124,7 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
     """Control panel for a live, hardware-in-the-loop BO campaign.
 
     The BO-rich instance of an autonomous run (P2.4): everything about *driving
-    the rig* — head gate, board gates, shutdown blocking, pre-flight, execution —
+    the rig* — head gate, single occupancy, pre-flight, the handover —
     comes from :class:`AutonomousRunMixin`, so this tab owns only the Bayesian
     parts. The general Autonomous façade mixes in the same harness rather than
     re-implementing gates that carry safety meaning.
@@ -147,9 +147,6 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
 
         # Prior hooks (per-instance).
         self._seed_observations: list[tuple[dict[str, Any], float]] = []
-
-        # Head gate, board gates, shutdown blocking, pre-flight, execution.
-        self._init_autonomous_run()
 
         # Run-time convergence bookkeeping (per-instance).
         self._maximize: bool = True
@@ -538,9 +535,8 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
         self._chk_board.setChecked(True)  # electrodes are single-use → on by default
         self._chk_board.setToolTip(
             "Drop-cast wells are single-use: each sample consumes a fresh "
-            "electrode. When a board fills you are prompted to insert a new plate "
-            "(or cancel the run); the fresh board is equilibrated before the "
-            "campaign continues."
+            "electrode. When a board fills, the campaign stops there; nobody is "
+            "prompted to swap the plate."
         )
         self._chk_board.toggled.connect(self._on_board_toggle)
         form.addRow(self._chk_board)
@@ -572,9 +568,6 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
     def _on_board_toggle(self, on: bool) -> None:
         self._spin_capacity.setEnabled(on)
         self._spin_equil.setEnabled(on)
-
-    # Board gates live in AutonomousRunMixin — they carry safety meaning
-    # (resume protection, bounded waits) and must not be per-tab.
 
     def _build_right(self) -> QWidget:
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg

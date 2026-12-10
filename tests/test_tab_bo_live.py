@@ -162,39 +162,6 @@ def test_switching_board_reseeds_capacity(qapp, manager):
     assert spec.electrode_capacity == 16
 
 
-def test_board_check_gate_marshals_and_returns_decision(qapp, manager):
-    from softae.core.autonomous_loop import BoardCheck
-    tab = LiveBOCampaignTab(manager)
-    tab._sig_board_check.disconnect(tab._on_board_check_prompt)
-    for want in (BoardCheck.FRESH, BoardCheck.RESUME, BoardCheck.CANCEL):
-        conn = tab._sig_board_check.connect(
-            lambda bid, occ, w=want: (setattr(tab, "_board_check_decision", w),
-                                      tab._board_check_event.set())
-        )
-        assert tab._board_check_gate(0, {1, 2}) is want
-        tab._sig_board_check.disconnect(conn)
-
-
-def test_board_exchange_gate_marshals_and_returns_decision(qapp, manager, monkeypatch):
-    from softae.core.autonomous_loop import BoardDecision
-    tab = LiveBOCampaignTab(manager)
-    # Simulate the GUI-thread modal answering "Yes" (proceed) by driving the slot
-    # directly when the prompt signal fires.
-    tab._sig_board_prompt.disconnect(tab._on_board_prompt)
-    tab._sig_board_prompt.connect(
-        lambda b: (setattr(tab, "_board_decision", BoardDecision.PROCEED),
-                   tab._board_event.set())
-    )
-    assert tab._board_exchange_gate(1) is BoardDecision.PROCEED
-
-    tab._sig_board_prompt.disconnect()
-    tab._sig_board_prompt.connect(
-        lambda b: (setattr(tab, "_board_decision", BoardDecision.CANCEL),
-                   tab._board_event.set())
-    )
-    assert tab._board_exchange_gate(2) is BoardDecision.CANCEL
-
-
 def test_linear_demo_prior_is_callable_and_numeric(qapp, manager):
     tab = LiveBOCampaignTab(manager)
     assert tab._selected_prior_mean() is None
