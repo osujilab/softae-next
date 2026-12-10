@@ -222,11 +222,12 @@ live position, "Go Home"/"Go Dep-1" move on a background thread. Syringe config:
 Position map: click an electrode to move there.
 
 **Edit Well Occupancy…** (under the position map) pops out a per-well editor for the current board:
-mark a well cast or free by hand, or swap to a fresh board from the same place. Nothing is written
-until **OK** — Cancel means nothing happened — and every override records an `occupancy_override`
-alert carrying the well, the direction, whatever row it displaced and your free-text reason. The
-editor **refuses to open while a campaign holds the rig**, because a running campaign froze its copy
-of occupancy at launch and would not see the edit. If the store cannot delete a well, recorded wells
+mark a well cast or free by hand, or swap to a fresh board from the same place (a swap asks for the
+new board's name, [§13](#bare-board-baseline-softae-board)). Nothing is written until **OK** —
+Cancel means nothing happened — and every override records an `occupancy_override` alert carrying
+the well, the direction, whatever row it displaced and your free-text reason. The editor **refuses
+to open while a campaign holds the rig**, because a running campaign froze its copy of occupancy at
+launch and would not see the edit. If the store cannot delete a well, recorded wells
 are read-only rather than silently unchanged; if it cannot read row detail, the free-confirmation
 says the sample identities could not be read rather than reporting none.
 
@@ -314,10 +315,13 @@ Raw volumes has no stock identity, hence no dry thickness and no σ; composition
 trial a predicted thickness. Stocks and pump assignment come from the persisted pump loadout, so
 declare it in **Instruments → Syringe Stock…** first ([§12](#12-softae-campaign)). A target row with
 `Low == High` is pinned: held constant, kept out of the optimizer. **Direction** defaults to `auto`
-and should stay there ([§12](#12-softae-campaign)). Also here: board-exchange controls and electrode
-capacity, seed observations, an optional prior mean, a pre-run overflow scan, and a projected
-duration plus stock-runway preflight. **Starting a campaign shows the Final-Check digest as a dialog
-before anything is spawned**; on a block, **Proceed** is disabled ([§12](#12-softae-campaign)).
+and should stay there ([§12](#12-softae-campaign)). Also here: the single-use-electrodes switch and
+electrode capacity, seed observations, an optional prior mean, a pre-run overflow scan, and a
+projected duration plus stock-runway preflight. **Starting a campaign shows the Final-Check digest
+as a dialog before anything is spawned**; on a block, **Proceed** is disabled
+([§12](#12-softae-campaign)). A campaign started here runs as a separate `softae-campaign` process;
+when it fills its board the exchange is cancelled, stopping the run with everything already
+measured kept.
 
 **On mock drivers the campaign runs in `<store>/mock`.** The tab launches `softae-campaign run` as a
 separate process, and on mock drivers it passes `--mock --project <store>/mock`, because the CLI
@@ -993,7 +997,7 @@ DEBUG, `rh_duty_sent` included — useful on a misbehaving approach, noisy over 
 | 0 | OK |
 | 1 | Campaign parked or failed |
 | 2 | Usage or spec error |
-| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated |
+| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, or `check` found a block |
 | 4 | Rig busy — another process holds it; retrying later is correct |
 
 `check` prints name, parameters, budget, channels, the preflight projection, the EIS calibration
@@ -1002,6 +1006,11 @@ no prompt, since `check` connects nothing and moves nothing. The digest's Sequen
 run-plan phases in order, each anneal with its effective cure ([Final Check](#final-check)). It does
 **not** emit the rest-equals-cure warning: that is raised during `run`, after hardware connect, when
 the deposition recipe is built.
+
+`check` exits **3** when the Final Check holds a block, the same code `run` returns when it refuses
+that launch. It still prints the whole page first, then one line on stderr saying the check is
+blocked and how many blocks there are. Warnings never change the exit code, and neither does
+leaving out `--project`: the board is then reported as unchecked, which is a warning.
 
 **Head state.** The loop drives the head with conditional commands (raise if down, lower if up), so
 a wrong belief costs one wrong flip. The flag records what is true *now*; an aborted run, a manual
@@ -1020,7 +1029,7 @@ calibration coverage, purge state, and the duration and stock projection. Each f
 |---|---|
 | `softae-campaign run` / `resume` | Prints the digest, then asks `Proceed? [y/N]`. Declining exits **3** |
 | Tab 10 | Shows the digest as a dialog before the campaign is spawned; on a block, **Proceed** is disabled |
-| `softae-campaign check` | Prints the digest and stops — no prompt, and today still exit 0 |
+| `softae-campaign check` | Prints the digest and stops, with no prompt. Exits **3** if the digest holds a block, otherwise 0 |
 | `py -m softae.core.final_check <spec.toml> [--project DIR] [--yes]` | The same digest, standalone, against any spec |
 
 **A block is not overridable.** `--yes` answers warnings; it cannot answer a block, and neither can a
@@ -1140,6 +1149,54 @@ else changes. A **pinned** axis ignores `scale` — its fixed value is used dire
 exponentiated — so a pinned axis may sit at zero while a searched log axis may not (`low > 0`, or
 the spec is refused).
 
+**The deposit scale, and thickness per well.** Every composition campaign states its scale exactly
+once in `[general_formulation]`:
+
+| Write | Every well is cast at |
+|---|---|
+| `target_deposition_uL = 3.0` | The same deposit volume |
+| `thickness_um = 150.0` with `thickness_basis = "dry"` (or `"wet"`) | The same film thickness; the volume is worked out from the board's well area |
+| `thickness_basis` alone, plus a `thickness_um` parameter | The thickness its own suggestion carries |
+
+To vary thickness from well to well, leave out both `target_deposition_uL` and `thickness_um` in
+`[general_formulation]`, keep `thickness_basis`, and add a parameter named `thickness_um`:
+
+```toml
+[general_formulation]
+thickness_basis = "dry"   # beside stocks, pump_assignment and axes as usual
+
+[parameter_space.thickness_um]
+type    = "categorical"
+choices = [150.0, 225.0]
+```
+
+Each well is then solved at the thickness its suggestion carries; that thickness is recorded with the
+well and used for its conductivity. The drying assumption (`[deposition] evaporation_pct`) is read
+once when the run starts and used for every well, so editing it mid-run does not change later
+wells. A resumed run keeps the value it started with and warns if the setting has changed since.
+
+With a categorical `thickness_um`, `softae-campaign check` prices stock for the mix of thicknesses a
+grid actually casts; under other optimizers it prices the most expensive level on every well and
+says that this is an upper bound. A float range is priced at its midpoint, like any other float
+parameter.
+
+Refused when the file loads, so `check` catches it:
+
+- the scale stated twice (`target_deposition_uL` beside `thickness_um`) or not at all;
+- `thickness_basis` beside `target_deposition_uL`;
+- `thickness_basis` alone with no `thickness_um` parameter;
+- a `thickness_um` parameter beside a fixed scale, or on a ternary-preset or raw-volume campaign;
+- a `thickness_um` parameter that is not positive, or not of type `categorical` or `float` (`int`
+  is refused);
+- `optimizer = "bayesian"` with a `thickness_um` parameter; use `grid` or `random`.
+
+A thickness whose solved volume would overflow the well budget is refused for that well rather than
+cast; levels that fit are not affected.
+
+Do not use `softae-equilibration --electrode-t-cm` ([§17](#17-softae-equilibration)) or the
+regime-B replay's `--thickness-um` ([§14](#regime-b-film-arc-route-eis-regime_b)) on a board cast at
+several thicknesses: each applies one thickness to every channel it reads.
+
 ### `[measurement]`
 
 ```toml
@@ -1244,8 +1301,8 @@ scope = "per_batch"
   settling is authoritative because of its role; this block only makes it denser. `Long` is the
   intended production preset, with `[measurement] preset = "Quick"` for the settle rounds. The block
   is read only by that post-settle production read, so it takes effect only when the campaign settles
-  (an `equilibrate` phase, as above); without one it is ignored and every sweep uses
-  `[measurement] preset`.
+  (an `equilibrate` phase, as above, or `equilibration_method = "settle"`); without one it is
+  ignored and every sweep uses `[measurement] preset`.
 
 **Overriding the cure for one run.** `hold_s`, `cure_temp_C` and `ramp_C_per_min` replace the named
 task's values for this spec only; the catalog is not changed. Each is refused when the file is
@@ -1320,12 +1377,15 @@ electrodes still free on the plate, and the unspent budget.
 - A full board is exchanged **before** the round, so no round is split across a plate swap.
 - The final round narrows to the budget: budget 5 with q=4 spends exactly 5 electrodes
   (`replicates = 1`; see below for what `budget` counts when it is not).
-- Board exchange prompts the operator and can be cancelled, stopping the run while keeping
-  everything already measured. With no handler (fully headless) an exchange request stops cleanly
-  rather than assuming a fresh plate.
+- A campaign, including one started from the GUI (it runs as a separate `softae-campaign`
+  process), has nobody to answer a board exchange: when it fills its board the exchange is
+  cancelled, stopping the run while keeping everything already measured, rather than assuming a
+  fresh plate.
 - Drop-cast wells are single-use, so occupancy is persisted per `(board_id, electrode)` and
-  survives a restart. Resuming into recorded occupancy asks fresh / resume / cancel. Wells can also
-  be set by hand between runs, from Tab 1 ([§4](#4-tab-reference)).
+  survives a restart. Starting into recorded occupancy resumes past the wells already cast; when
+  every well is cast the campaign moves to the next board number itself and raises a warning that
+  the board has no name ([§13](#bare-board-baseline-softae-board)). Wells can also be set by hand
+  between runs, from Tab 1 ([§4](#4-tab-reference)).
 - `--resume` is off by default. The checkpoint is fingerprinted against the spec; a changed
   parameter space, objective or optimizer setting is refused rather than continued into.
 - Every proposal is checked against the deposition twin before anything is cast — a draw that
@@ -1768,6 +1828,7 @@ It runs as `python -m softae.tools.board_baseline` until the package is reinstal
 | `report` | `--board` (req), `--history` | The pre-cast report; `--history` also lists superseded rows |
 | `adopt` | `--board`, `--run`, `--reason` (all req), `--fixture` | Records an existing finished open-blank run as this board's baseline |
 | `retire` | `--board` (req), `--reason` | Takes a plate out of service; its baselines are kept |
+| `assign` | `--board` (req), `--board-id` (req) | Names a board number the project has already reached, without moving the board counter. The label must be registered, in service and not already naming another board |
 
 Every subcommand also takes `--project` (an empty value is refused, [§5](#empty-values-and-the-project-directory))
 and prints `store: <project dir>` first. Labels are free
@@ -1810,8 +1871,24 @@ it prints the exact `adopt --run <run_id>` command, which records the rows alrea
 | 2 | Declined at a prompt, rig not armed, or a rejected command line |
 | 4 | Another process holds the rig; nothing written |
 
-Not built yet: the board-swap tie-in (binding a label at **Log Board Swap…**, a Final-Check row)
-and a GUI.
+**Naming a board at a swap.** **Instruments → Log Board Swap…**, and a swap staged in **Edit Well
+Occupancy…** when you press **OK**, ask for the board's name (the label written on the plate) and
+cannot be confirmed until one is entered. The board type defaults to the configured one, with a
+choice only when several are configured; the note is optional. A new name is registered exactly as
+`register` registers it; a name registered earlier and not yet in use is adopted. A name already
+used for another board, or a retired plate, is refused with a message saying which; the dialog
+stays open and the board does not advance. On the HT Experiment and Manual Control tabs, answering
+**Board replaced** to the occupied-well prompt asks for the new board's name the same way, and
+cancelling it cancels the cast.
+
+When a campaign moves to a new board with nobody there to name it, for example when it starts on a
+board whose wells are all cast, it carries on and raises a warning alert naming the board number.
+To name that board later, register the plate if it is not registered yet, then run
+`softae-board assign --board <label> --board-id <n>`. `softae-campaign check --project …` shows the
+board's name in its Board section: `unnamed` when it has none, `unknown` when the project has no
+board registry.
+
+A GUI for `run`, `report`, `adopt` and `retire` is not built yet.
 
 ---
 
@@ -2647,13 +2724,14 @@ the production store, and `--resume` and the closing report read the same place;
 reads it afterwards. A named `--project` is used as given, `--mock` or not. `--project` on `run`
 and `report` follows [§5](#empty-values-and-the-project-directory).
 
-**Resolving window.** `Extended` reaches 1.351 Hz, so its arc closes only for an apex above
-~13.5 Hz; below that its `R1` is an extrapolation. The baseline grid (6.475 Hz on the shipped
+**Resolving window.** `Extended`, the default reference, reaches 1.351 Hz, so its arc closes only
+for an apex above ~13.5 Hz; below that its `R1` is an extrapolation. `Long` (0.5 Hz) lowers that
+edge to ~5 Hz and `Longest` (228 mHz) to ~2.3 Hz. The baseline grid (6.475 Hz on the shipped
 `Quick` preset) returns `ok` for any apex above 64.75 Hz, and on `ok` the two arms are
-byte-identical. So the experiment resolves **only apexes in 13.5–65 Hz**: above it a cell is
-CONTROL, below it UNRESOLVED, and neither carries information about the decision. The **setpoint**
-is the lever that decides how many cells land in that window; the channel count is not. The run
-prints its own apex histogram before every refusal.
+byte-identical. So with the defaults the experiment resolves **only apexes in 13.5–65 Hz**: above
+it a cell is CONTROL, below it UNRESOLVED, and neither carries information about the decision. The
+**setpoint** is the lever that decides how many cells land in that window; the channel count is
+not. The run prints its own apex histogram before every refusal.
 
 **End state and unheated running.** A park drives the heater to its safe setpoint and suspends
 anti-clog purging, so `--resume` **always** re-runs the full approach and settle gate before a
@@ -2687,7 +2765,7 @@ setpoint; that loosens the over-temperature gate for the whole run.
 | `--approach-dwell-s` | `600` | Seconds each axis must stay in band before it counts as arrived; `0` restores first-in-band-poll behaviour |
 | `--rh-approach-timeout-s` / `--temp-approach-timeout-s` | `5400` / `1800` | Ceilings, not expected durations |
 | `--soak-h` | `0` | **Hours**, not seconds. The settle gate proves the rig stopped moving; the soak is the sample's own equilibration. Settle time counts against it |
-| `--reference-preset` | `Extended` | Pass **`Longest`** to widen the resolving window. Preset lookup ignores case (`longest` works); a name matching no preset logs `eis_preset_unknown` and falls back to built-in defaults |
+| `--reference-preset` | `Extended` | Pass **`Long`** or **`Longest`** to widen the resolving window, at a longer reference sweep. Preset lookup ignores case (`longest` works); a name matching no preset logs `eis_preset_unknown` and falls back to built-in defaults |
 | `--baseline` | the modality's configured preset | Not a literal |
 | `--order` | `ref-first` | `alternate` is a diagnostic, not a design element |
 | `--max-follow-ups` | `1` | 1 validates what ships; >1 is exploratory |
