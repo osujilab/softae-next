@@ -151,11 +151,14 @@ _GF_KEYS = frozenset(
     {"stocks", "pump_assignment", "target_deposition_uL", "axes",
      "budget_uL", "dried_frac", "thickness_um", "thickness_basis"})
 
-#: The two keys that fix a formulation's scale. Exactly one may be declared:
-#: both would let a spec state the scale twice and silently prefer one, and
-#: neither leaves the solve under-determined. Conversion between them is
-#: impossible here anyway — the area comes from ``spec.pcb_name``, which this
-#: decoder never sees.
+#: The two keys that fix a formulation's scale. At most one may be declared:
+#: both would let a spec state the scale twice and silently prefer one.
+#: Conversion between them is impossible here anyway — the area comes from
+#: ``spec.pcb_name``, which this decoder never sees. Declaring NEITHER is legal
+#: only beside ``thickness_basis``: that is the third state, "the thickness is
+#: searched per trial" through the reserved ``[parameter_space.thickness_um]``
+#: (``per_well_thickness_spec.md`` rows 5-6). With no basis either, the solve is
+#: under-determined and refused.
 _SCALE_KEYS = ("target_deposition_uL", "thickness_um")
 
 
@@ -178,8 +181,12 @@ def _encode_scale(value: Any) -> dict[str, Any]:
 
     ``thickness_basis`` is written whenever a thickness is, for the reason the
     axis keys are all written: an omitted key would silently take a default and
-    cast a different film.
+    cast a different film. A searched thickness writes the basis alone — the
+    levels live in ``parameter_space``, which the spec writer carries.
     """
+    searched = getattr(value, "searched_thickness_basis", None)
+    if searched is not None:
+        return {"thickness_basis": str(searched)}
     dt = getattr(value, "deposit_target", None)
     if dt is not None and getattr(dt, "kind", None) == "thickness":
         return {"thickness_um": float(dt.value),
@@ -259,14 +266,15 @@ def _axis_from_dict(row: Any, index: int) -> Any:
         raise ValueError(f"axis #{index}: {exc}") from exc
 
 
-def _decode_scale(value: dict) -> tuple[Any, float | None]:
-    """``(DepositTargetSpec, target_deposition_uL)`` from the declared scale key.
+def _decode_scale(value: dict) -> tuple[Any, float | None, str | None]:
+    """``(DepositTargetSpec, target_deposition_uL, searched_basis)`` from the scale keys.
 
     ``target_deposition_uL`` comes back ``None`` for a thickness spec: it has no
     volume until an area is resolved, and a placeholder would be a scale nobody
-    declared travelling into a solve.
+    declared travelling into a solve. ``searched_basis`` is set, and the other
+    two are ``None``, only for the searched state (basis declared, no scale key).
     """
-    from softae.core.deposit_target import DepositTargetSpec
+    from softae.core.deposit_target import BASES, DepositTargetSpec
 
     declared = [k for k in _SCALE_KEYS if k in value]
     if len(declared) > 1:
@@ -275,10 +283,18 @@ def _decode_scale(value: dict) -> tuple[Any, float | None]:
             "the scale of the cast, so a spec carrying both states it twice and "
             "one of them would be silently ignored. Declare exactly one.")
     if not declared:
-        raise ValueError(
-            "declares neither 'target_deposition_uL' nor 'thickness_um' — a "
-            "composition solve with no scale row is under-determined, and a "
-            "substituted default would be a scale nobody declared.")
+        if "thickness_basis" not in value:
+            raise ValueError(
+                "declares neither 'target_deposition_uL' nor 'thickness_um' — a "
+                "composition solve with no scale row is under-determined, and a "
+                "substituted default would be a scale nobody declared. (To search "
+                "the thickness per well, declare 'thickness_basis' here and a "
+                "[parameter_space.thickness_um] parameter.)")
+        basis = value["thickness_basis"]
+        if basis not in BASES:
+            raise ValueError(
+                f"'thickness_basis' must be one of {list(BASES)}, got {basis!r}")
+        return None, None, str(basis)
 
     if declared[0] == "target_deposition_uL":
         if "thickness_basis" in value:
@@ -289,7 +305,7 @@ def _decode_scale(value: dict) -> tuple[Any, float | None]:
             volume_uL = float(value["target_deposition_uL"])
         except (TypeError, ValueError):
             raise ValueError("'target_deposition_uL' must be a number") from None
-        return DepositTargetSpec("volume", volume_uL), volume_uL
+        return DepositTargetSpec("volume", volume_uL), volume_uL, None
 
     try:
         thickness_um = float(value["thickness_um"])
@@ -298,12 +314,10 @@ def _decode_scale(value: dict) -> tuple[Any, float | None]:
     basis = value.get("thickness_basis", "dry")
     if not isinstance(basis, str):
         raise ValueError("'thickness_basis' must be 'dry' or 'wet'")
-    return DepositTargetSpec("thickness", thickness_um, basis), None
+    return DepositTargetSpec("thickness", thickness_um, basis), None, None
 
 
 def decode_general_formulation(value: Any) -> Any:
-    from dataclasses import fields as dataclass_fields
-
     from softae.core.autonomous_wiring import GeneralFormulation
 
     if not isinstance(value, dict):
@@ -314,7 +328,7 @@ def decode_general_formulation(value: Any) -> Any:
     for required in ("stocks", "pump_assignment", "axes"):
         if required not in value:
             raise ValueError(f"'{required}' is required")
-    deposit_target, target_deposition_uL = _decode_scale(value)
+    deposit_target, target_deposition_uL, searched_basis = _decode_scale(value)
 
     raw_axes = value["axes"]
     if not isinstance(raw_axes, list) or not raw_axes:
@@ -354,7 +368,7 @@ def decode_general_formulation(value: Any) -> Any:
             f"list")
 
     dried = value.get("dried_frac")
-    kwargs: dict[str, Any] = dict(
+    return GeneralFormulation(
         stocks=stocks,
         catalog=chem_catalog,
         pump_assignment=pump_assignment,
@@ -364,21 +378,9 @@ def decode_general_formulation(value: Any) -> Any:
         dried_frac=(None if dried is None
                     else {str(k): float(v) for k, v in dried.items()}),
         axes=axes,
+        deposit_target=deposit_target,
+        searched_thickness_basis=searched_basis,
     )
-    # The campaign context grows its ``deposit_target`` field in wave W3
-    # (docs/SubAgent docs/thickness_target_all_paths.md). Until it does, a
-    # thickness must be refused rather than dropped: a spec that decoded
-    # without its scale would run a different experiment from the one the file
-    # describes — the exact silence this module exists to prevent.
-    if any(f.name == "deposit_target" for f in dataclass_fields(GeneralFormulation)):
-        kwargs["deposit_target"] = deposit_target
-    elif deposit_target.kind == "thickness":
-        raise ValueError(
-            "'thickness_um' cannot be carried yet: the campaign's composition "
-            "context has no deposit target field, so the thickness would be "
-            "dropped and the campaign would cast an undeclared volume. Declare "
-            "'target_deposition_uL' until the campaign wiring lands.")
-    return GeneralFormulation(**kwargs)
 
 
 # ── piezo ────────────────────────────────────────────────────────────────────

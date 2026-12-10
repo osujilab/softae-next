@@ -40,16 +40,6 @@ def _table(**scale):
             "axes": [AXIS], **scale}
 
 
-def _supports_deposit_target() -> bool:
-    """Whether the campaign context has grown its field yet (wave W3)."""
-    from dataclasses import fields as dataclass_fields
-
-    from softae.core.autonomous_wiring import GeneralFormulation
-
-    return any(f.name == "deposit_target"
-               for f in dataclass_fields(GeneralFormulation))
-
-
 class TestScaleKeyExclusivity:
     def test_spec_declaring_both_thickness_and_deposition_volume_is_refused(
         self, stub_catalogs
@@ -60,7 +50,12 @@ class TestScaleKeyExclusivity:
                 _table(target_deposition_uL=4.5, thickness_um=60.0))
 
     def test_spec_declaring_neither_scale_key_is_refused(self, stub_catalogs):
-        """D2's other half: a solve with no scale row is under-determined."""
+        """D2's other half: a solve with no scale row is under-determined.
+
+        Premise: no ``thickness_basis`` either — with one, "neither" is the
+        searched state (per-well thickness row 6), which is not this case.
+        """
+        assert "thickness_basis" not in _table()
         with pytest.raises(ValueError, match="neither"):
             decode_general_formulation(_table())
 
@@ -78,9 +73,6 @@ class TestScaleKeyExclusivity:
 
 class TestThicknessDecoding:
     def test_a_thickness_spec_builds_a_thickness_deposit_target(self, stub_catalogs):
-        if not _supports_deposit_target():
-            pytest.skip("campaign context grows 'deposit_target' in wave W3")
-
         gf = decode_general_formulation(
             _table(thickness_um=60.0, thickness_basis="wet"))
 
@@ -88,17 +80,20 @@ class TestThicknessDecoding:
         # D2b: no volume exists until an area is resolved, and a placeholder
         # would be a scale nobody declared travelling into a solve.
         assert gf.target_deposition_uL is None
+        assert gf.searched_thickness_basis is None
 
-    def test_a_thickness_is_refused_rather_than_dropped_before_its_field_exists(
-        self, stub_catalogs
-    ):
-        """A spec that decoded without its scale would run a different
-        experiment from the one the file describes."""
-        if _supports_deposit_target():
-            pytest.skip("the field exists; the thickness is carried, not refused")
+    def test_a_basis_without_a_scale_key_decodes_as_searched(self, stub_catalogs):
+        """Row 6: the third legal state — the thickness is searched per trial."""
+        gf = decode_general_formulation(_table(thickness_basis="dry"))
 
-        with pytest.raises(ValueError, match="thickness_um"):
-            decode_general_formulation(_table(thickness_um=60.0))
+        assert gf.searched_thickness_basis == "dry"
+        assert gf.scale_searched is True
+        assert gf.deposit_target is None
+        assert gf.target_deposition_uL is None
+
+    def test_a_searched_basis_outside_dry_or_wet_is_refused(self, stub_catalogs):
+        with pytest.raises(ValueError, match="thickness_basis"):
+            decode_general_formulation(_table(thickness_basis="damp"))
 
     def test_a_non_numeric_thickness_is_refused(self, stub_catalogs):
         with pytest.raises(ValueError, match="thickness_um"):
@@ -116,9 +111,6 @@ class TestEncoding:
         assert "thickness_um" not in out
 
     def test_a_thickness_context_round_trips_through_the_file(self, stub_catalogs):
-        if not _supports_deposit_target():
-            pytest.skip("campaign context grows 'deposit_target' in wave W3")
-
         gf = decode_general_formulation(
             _table(thickness_um=60.0, thickness_basis="dry"))
 
@@ -133,3 +125,15 @@ class TestEncoding:
             {**_table(), **{k: out[k]
                             for k in ("thickness_um", "thickness_basis")}}
         ).deposit_target == gf.deposit_target
+
+    def test_a_searched_context_writes_the_basis_alone(self, stub_catalogs):
+        """Row 6, encoder half: no scale key is invented on the way out."""
+        gf = decode_general_formulation(_table(thickness_basis="wet"))
+
+        out = encode_general_formulation(gf)
+
+        assert out is not UNREPRESENTABLE
+        assert out["thickness_basis"] == "wet"
+        assert "thickness_um" not in out and "target_deposition_uL" not in out
+        again = decode_general_formulation({**_table(), "thickness_basis": "wet"})
+        assert again.searched_thickness_basis == gf.searched_thickness_basis

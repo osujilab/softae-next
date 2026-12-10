@@ -241,7 +241,8 @@ def spec_from_dict(data: dict[str, Any], *, source: str = "<dict>") -> Any:
     # check at all.
     try:
         check_pinning(spec)
-    except PinnedRecipeError as exc:
+        check_thickness_binding(spec)
+    except (PinnedRecipeError, ThicknessBindingError) as exc:
         raise SpecLoadError(f"{source}: {exc}") from exc
     _check_cure_limits(spec, source)
     # `campaign=` rather than `name=`: the key states what kind of identifier it
@@ -256,6 +257,102 @@ def spec_from_dict(data: dict[str, Any], *, source: str = "<dict>") -> Any:
         n_searched_axes=len(searched_axes(spec)),
     )
     return spec
+
+
+class ThicknessBindingError(ValueError):
+    """A per-trial thickness that binds to nothing, or a searched scale with none.
+
+    A :class:`ValueError` for the reason :class:`PinnedRecipeError` is one: the
+    loaders that funnel ``ValueError`` into their own error type keep working.
+    """
+
+
+#: The parameter types a searched thickness may take (spec row 5). ``int`` is
+#: refused rather than admitted: µm levels are not counts, and a grid would
+#: round them.
+_THICKNESS_PARAM_TYPES = ("categorical", "float")
+
+
+def check_thickness_binding(spec: Any) -> None:
+    """Raise unless the reserved thickness parameter and the scale agree.
+
+    ``check_pinning``'s sibling (``per_well_thickness_spec.md`` rows 7 and 9).
+    ``check_pinning`` refuses a searched axis the optimizer is never asked about;
+    this refuses the converse, a parameter that binds to nothing — which nothing
+    else catches, because ``build_targets`` reads only the axis names and every
+    other key in a suggestion is ignored. Five shapes, each refused:
+
+    * the scale is declared searched (``thickness_basis`` alone) but
+      ``parameter_space`` has no ``thickness_um`` — every trial would raise;
+    * a ``thickness_um`` parameter on a spec with no composition solve, or with
+      the ternary preset — nothing would read it;
+    * a ``thickness_um`` parameter beside a fixed scale key — the fixed scale
+      would be cast and the DOE would record a thickness no well received;
+    * a ``thickness_um`` parameter that is not a positive float range or a list
+      of positive levels;
+    * ``optimizer = "bayesian"`` with a thickness parameter: σ is normalised by
+      thickness, so the model would be handed a nuisance input bounded by the
+      overflow limit. Grid and random are allowed.
+    """
+    from softae.core.autonomous_wiring import THICKNESS_PARAM
+
+    space = getattr(spec, "parameter_space", None) or {}
+    gf = getattr(spec, "general_formulation", None)
+    searched = bool(getattr(gf, "scale_searched", False))
+    if THICKNESS_PARAM not in space:
+        if searched:
+            raise ThicknessBindingError(
+                f"[general_formulation] declares 'thickness_basis' with no scale key, "
+                f"which means the thickness is searched per well — but "
+                f"parameter_space has no '{THICKNESS_PARAM}', so no trial carries one. "
+                f"Add [parameter_space.{THICKNESS_PARAM}], or fix the scale with "
+                f"'thickness_um' / 'target_deposition_uL'.")
+        return
+
+    if gf is None:
+        what = ("the ternary [formulation] preset fixes its own scale"
+                if getattr(spec, "formulation", None) is not None
+                else "this spec has no composition solve (its parameters are raw "
+                     "pump volumes), so there is no dried fraction to scale")
+        raise ThicknessBindingError(
+            f"parameter '{THICKNESS_PARAM}' binds to nothing: {what}. A per-well "
+            f"thickness needs [general_formulation] with 'thickness_basis' and no "
+            f"scale key.")
+    if not searched:
+        raise ThicknessBindingError(
+            f"parameter '{THICKNESS_PARAM}' sits beside a fixed scale "
+            f"('thickness_um' or 'target_deposition_uL' in [general_formulation]), "
+            f"so every well would be cast at the fixed scale while the DOE records "
+            f"the searched value. Remove the scale key and keep 'thickness_basis' "
+            f"to search the thickness, or drop the parameter.")
+    _check_thickness_levels(space[THICKNESS_PARAM])
+    if str(getattr(spec, "optimizer", "")).lower() == "bayesian":
+        raise ThicknessBindingError(
+            f"optimizer = \"bayesian\" with a '{THICKNESS_PARAM}' parameter is "
+            f"refused: σ is normalised by thickness, so the model would be given a "
+            f"nuisance input whose upper bound is the overflow limit. Use \"grid\" "
+            f"or \"random\", or fix the thickness.")
+
+
+def _check_thickness_levels(param: Any) -> None:
+    """A searched thickness is a positive float range or positive levels."""
+    from softae.core.autonomous_wiring import THICKNESS_PARAM
+
+    ptype = param.get("type") if isinstance(param, dict) else None
+    if ptype not in _THICKNESS_PARAM_TYPES:
+        raise ThicknessBindingError(
+            f"parameter '{THICKNESS_PARAM}' must be of type "
+            f"{' or '.join(_THICKNESS_PARAM_TYPES)}, got {ptype!r}")
+    levels = (param.get("choices") or []) if ptype == "categorical" else [
+        param.get("low"), param.get("high")]
+    try:
+        ok = bool(levels) and all(float(v) > 0.0 for v in levels)
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise ThicknessBindingError(
+            f"parameter '{THICKNESS_PARAM}' must name positive thicknesses in µm, "
+            f"got {levels!r}")
 
 
 def _check_cure_limits(spec: Any, source: str) -> None:

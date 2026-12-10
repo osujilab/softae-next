@@ -41,6 +41,7 @@ import structlog
 if TYPE_CHECKING:  # annotation-only; the settle criterion is imported on use
     from softae.analysis.equilibration import RoundFit, WellVerdict
     from softae.core.composition_axes import CompositionAxis
+    from softae.core.deposit_target import DepositTargetSpec
 
 from softae.config import loader
 from softae.core.autonomous_loop import (
@@ -49,6 +50,7 @@ from softae.core.autonomous_loop import (
     BoardDecision,
     LoopState,
 )
+from softae.core.board_registry import warn_if_unnamed
 from softae.core.campaign_events import (
     CampaignNarrator,
     ConditionsPublisher,
@@ -78,7 +80,6 @@ from softae.core.formulation import (
     FormulationPlan,
     FormulationTarget,
     Solution,
-    TotalDepositTarget,
     plan_formulation,
     solve_formulation,
 )
@@ -277,9 +278,20 @@ class GeneralFormulation:
     The general analogue of the ternary :class:`FormulationContext`: instead of the
     fixed ``eo_li_ratio`` / ``silica_vol_frac`` axes, the optimizer searches values
     that ``build_targets`` maps into any mix of composition targets (molar ratio /
-    dried fraction / concentration).  ``TotalDepositTarget(target_deposition_uL)`` is
-    appended automatically, and the per-electrode ``budget_uL`` rides in from the
+    dried fraction / concentration).  The scale row is appended automatically by
+    :func:`trial_scale_target`, and the per-electrode ``budget_uL`` rides in from the
     board (filled in :func:`run_autonomous_campaign` when left ``None``).
+
+    **The scale is stated exactly one way** (``per_well_thickness_spec.md``):
+
+    * ``target_deposition_uL`` — a dried volume, today's spelling;
+    * ``deposit_target`` — a declared volume or a fixed thickness
+      (:class:`~softae.core.deposit_target.DepositTargetSpec`); a thickness has no
+      volume until the board's area is resolved, so ``target_deposition_uL`` is
+      ``None`` beside it;
+    * ``searched_thickness_basis`` — the thickness is **searched per trial**: each
+      suggestion carries the reserved :data:`THICKNESS_PARAM`, and this names its
+      basis. Neither of the other two may be set beside it.
 
     ``build_targets`` maps a suggestion's params → the composition targets, e.g.::
 
@@ -298,17 +310,33 @@ class GeneralFormulation:
     stocks: dict[str, Solution]
     catalog: ChemicalCatalog
     pump_assignment: dict[str, int]        # stock name → pump index
-    target_deposition_uL: float
+    #: Dried-volume scale (µL), or ``None`` when the scale is a thickness — fixed
+    #: (:attr:`deposit_target`) or searched (:attr:`searched_thickness_basis`).
+    target_deposition_uL: float | None
     build_targets: "Callable[[dict[str, Any]], Sequence[FormulationTarget]] | None" = None
     budget_uL: float | None = None
     dried_frac: dict[str, float] | None = None  # per-stock dried-fraction override
     #: The searched composition targets, when this context was built by declaring
     #: them. This — not ``build_targets`` — is what a spec file carries.
     axes: "tuple[CompositionAxis, ...]" = ()
+    #: What the spec declared about the scale, when it declared it through a
+    #: ``DepositTargetSpec`` (the file codec always does). ``None`` keeps the
+    #: pre-thickness behaviour: ``TotalDepositTarget(target_deposition_uL)``.
+    deposit_target: "DepositTargetSpec | None" = None
+    #: ``"dry"`` / ``"wet"`` when the thickness is searched per trial through the
+    #: reserved :data:`THICKNESS_PARAM`; ``None`` otherwise.
+    searched_thickness_basis: str | None = None
+    #: The drying assumption pinned for one run (``[deposition] evaporation_pct``
+    #: captured once at run start by :func:`run_autonomous_campaign`), so trial 1
+    #: and trial 8 solve and predict under one value. ``None`` reads the config at
+    #: each solve, which is what every path outside a run does. Never read from a
+    #: spec file: the file codec neither writes nor accepts it.
+    evaporation_pct: float | None = None
 
     def __post_init__(self) -> None:
         from softae.core.composition_axes import build_targets_from_axes
 
+        _check_one_scale(self)
         self.axes = tuple(self.axes or ())
         #: Whether :attr:`axes` is the *whole* truth about this context's targets
         #: — set only when ``build_targets`` was derived from them here. A spec
@@ -324,6 +352,59 @@ class GeneralFormulation:
                     "explicit 'build_targets' — without one of them a suggestion "
                     "maps to no composition targets at all")
             self.build_targets = build_targets_from_axes(self.axes)
+
+    @property
+    def scale_searched(self) -> bool:
+        """Whether each trial's thickness comes from its own params."""
+        return self.searched_thickness_basis is not None
+
+
+#: The reserved parameter a per-trial thickness (µm) is searched under
+#: (``per_well_thickness_spec.md`` rows 5 and 8). Reserved everywhere:
+#: :func:`~softae.core.campaign_spec_io.check_thickness_binding` refuses it
+#: wherever it would bind to nothing, because an unbound parameter is silently
+#: ignored — the DOE would record a thickness no cast ever used.
+THICKNESS_PARAM = "thickness_um"
+
+
+def _check_one_scale(gf: GeneralFormulation) -> None:
+    """Refuse a context that states its scale twice, or not at all.
+
+    The decoder already refuses both / neither for a file; this is the same rule
+    for a context built in Python, where a second statement of the scale would
+    otherwise be silently outranked by whichever one :func:`trial_scale_target`
+    happens to read first.
+    """
+    from softae.core.deposit_target import BASES
+
+    dt = gf.deposit_target
+    volume = gf.target_deposition_uL
+    searched = gf.searched_thickness_basis
+    if searched is not None:
+        if searched not in BASES:
+            raise ValueError(
+                f"searched_thickness_basis must be one of {BASES}, got {searched!r}")
+        if dt is not None or volume is not None:
+            raise ValueError(
+                "the thickness is searched per trial, so the context must not also "
+                "fix the scale (deposit_target / target_deposition_uL) — one of "
+                "them would be silently ignored")
+        return
+    if dt is None:
+        if volume is None:
+            raise ValueError(
+                "GeneralFormulation states no scale: give target_deposition_uL, a "
+                "deposit_target, or a searched_thickness_basis — a solve with no "
+                "scale row is under-determined")
+        return
+    if dt.is_thickness and volume is not None:
+        raise ValueError(
+            "a thickness deposit_target has no volume until the board's area is "
+            "resolved, so target_deposition_uL must be None beside it")
+    if not dt.is_thickness and volume is not None and float(volume) != float(dt.value):
+        raise ValueError(
+            f"deposit_target declares {dt.value} µL but target_deposition_uL is "
+            f"{volume} µL — the scale is stated twice and disagrees")
 
 
 class _SpecUnset:
@@ -994,7 +1075,8 @@ def _run_plan_digest(run_plan: "RunPlan | None") -> str | None:
 
 
 def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None,
-                            c_cell_rows: Mapping[str, Any] | None = None) -> str:
+                            c_cell_rows: Mapping[str, Any] | None = None,
+                            evaporation_pct: float | None = None) -> str:
     """JSON snapshot of a spec for the resume checkpoint.
 
     *regime* is the launch's ``RegimeSettings`` (R6). When given it is recorded
@@ -1003,6 +1085,8 @@ def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None,
     without rehashing every in-flight checkpoint. *c_cell_rows*
     (:meth:`CellCapacitanceLookup.row_ids`, passed only while the regime-B route is
     live) rides the same way under ``"c_cell_rows"``, for :func:`check_resume_c_cell`.
+    *evaporation_pct* (the drying assumption pinned at launch) rides the same way
+    under ``"evaporation_pct"``, for :func:`resume_evaporation_pct`.
 
     Deliberately **not** a full round-trip. Several fields are live Python
     objects — ``prior_mean`` is an arbitrary callable, ``formulation`` /
@@ -1052,7 +1136,39 @@ def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None,
         payload["regime"] = asdict(regime)
     if c_cell_rows is not None:
         payload["c_cell_rows"] = c_cell_rows
+    if evaporation_pct is not None:
+        payload["evaporation_pct"] = float(evaporation_pct)
     return json.dumps(payload, sort_keys=True)
+
+
+def resume_evaporation_pct(spec_json: str | None, configured: float) -> tuple[float, str | None]:
+    """The drying assumption a resumed run casts under, and a warning or ``None``.
+
+    Pinned at launch (``per_well_thickness_spec.md`` row 3) so every trial of one
+    campaign solves and predicts under one value — a resume included, since its
+    trials belong to the same campaign as those already cast. So the checkpoint's
+    value wins, and a config that has moved since is **warned about, never
+    silently applied and never refused**. A checkpoint that predates the record
+    cannot answer: the configured value is used and that is said too, so "not
+    recorded" is never spelled as "unchanged".
+    """
+    try:
+        recorded = json.loads(spec_json or "{}").get("evaporation_pct")
+    except (TypeError, ValueError, AttributeError):
+        recorded = None
+    if recorded is None:
+        return float(configured), (
+            f"the checkpoint predates a recorded evaporation_pct; resuming at the "
+            f"configured {float(configured):g} %, which cannot be checked against "
+            f"the value the earlier trials were solved under")
+    recorded = float(recorded)
+    if recorded == float(configured):
+        return recorded, None
+    return recorded, (
+        f"[deposition] evaporation_pct is {float(configured):g} % now but was "
+        f"{recorded:g} % at launch; this resume keeps {recorded:g} % so its trials "
+        f"cast the same volumes as the trials already cast. Start a fresh run to "
+        f"cast under the new value")
 
 
 #: ``RegimeSettings`` field -> the ``[eis]`` key an operator edits to change it.
@@ -1340,6 +1456,45 @@ def plan_trial(spec: CampaignSpec, params: dict[str, Any]) -> FormulationPlan:
     return plan_formulation(params, spec.formulation)
 
 
+class TrialThicknessMissing(ValueError):
+    """A searched-thickness trial whose params carry no :data:`THICKNESS_PARAM`.
+
+    Raised rather than defaulted: the only number available would be one nobody
+    declared for this well, and the DOE row would then record a thickness the
+    cast never used.
+    """
+
+
+def trial_scale_target(spec: CampaignSpec, params: Mapping[str, Any]) -> FormulationTarget:
+    """The scale row for one trial of a ``general_formulation`` campaign.
+
+    The single reader of the context's scale (``per_well_thickness_spec.md`` rows
+    2 and 8), shared by :func:`_trial_volumes`, :func:`_trial_total_uL` and
+    :func:`_trial_stock_volumes` so the cast, the feasibility filter and the twin
+    cannot disagree about how big a well's film is.
+
+    A volume spec gets exactly the row it always got —
+    :func:`~softae.core.deposit_target.scale_target` with no target, or a volume
+    target, is ``TotalDepositTarget(target_deposition_uL)`` — so its volumes are
+    unchanged by construction. A searched thickness is read from this trial's
+    params and never falls back.
+    """
+    from softae.core.deposit_target import DepositTargetSpec, scale_target
+
+    gf = spec.general_formulation
+    dt = gf.deposit_target
+    if gf.scale_searched:
+        if THICKNESS_PARAM not in params:
+            raise TrialThicknessMissing(
+                f"campaign '{spec.name}' searches the film thickness per trial, but "
+                f"this trial's params carry no '{THICKNESS_PARAM}' ({sorted(params)}); "
+                f"no default thickness exists to substitute")
+        dt = DepositTargetSpec("thickness", float(params[THICKNESS_PARAM]),
+                               gf.searched_thickness_basis)
+    return scale_target(dt, fallback_uL=gf.target_deposition_uL,
+                        pcb_name=spec.pcb_name, evaporation_pct=gf.evaporation_pct)
+
+
 def _trial_volumes(spec: CampaignSpec, params: dict[str, Any]) -> list[float]:
     """Per-pump dispense volumes for a suggestion.
 
@@ -1361,8 +1516,7 @@ def _trial_volumes(spec: CampaignSpec, params: dict[str, Any]) -> list[float]:
     """
     if spec.general_formulation is not None:
         gf = spec.general_formulation
-        targets = [*gf.build_targets(params),
-                   TotalDepositTarget(gf.target_deposition_uL)]
+        targets = [*gf.build_targets(params), trial_scale_target(spec, params)]
         plan = solve_formulation(
             gf.stocks, gf.catalog, targets,
             pump_assignment=gf.pump_assignment, budget_uL=gf.budget_uL,
@@ -1413,8 +1567,7 @@ def _trial_total_uL(spec: CampaignSpec, params: dict[str, Any]) -> float:
     """
     if spec.general_formulation is not None:
         gf = spec.general_formulation
-        targets = [*gf.build_targets(params),
-                   TotalDepositTarget(gf.target_deposition_uL)]
+        targets = [*gf.build_targets(params), trial_scale_target(spec, params)]
         plan = solve_formulation(
             gf.stocks, gf.catalog, targets,
             pump_assignment=gf.pump_assignment, budget_uL=gf.budget_uL,
@@ -1437,8 +1590,7 @@ def _trial_stock_volumes(
     """
     if spec.general_formulation is not None:
         gf = spec.general_formulation
-        targets = [*gf.build_targets(params),
-                   TotalDepositTarget(gf.target_deposition_uL)]
+        targets = [*gf.build_targets(params), trial_scale_target(spec, params)]
         plan = solve_formulation(
             gf.stocks, gf.catalog, targets,
             pump_assignment=gf.pump_assignment, budget_uL=gf.budget_uL,
@@ -1459,6 +1611,7 @@ def simulate_cast(
     *,
     pcb_name: str | None = None,
     capacity_uL: float | None = None,
+    evaporation_pct: float | None = None,
 ):
     """Run the deposition twin on already-resolved per-stock volumes (P.12).
 
@@ -1478,13 +1631,17 @@ def simulate_cast(
     ``capacity_uL`` overrides the board's own ``well_capacity_uL`` — a campaign
     enforces whatever budget its feasibility gate enforces, which need not be the
     board's brim.
+
+    ``evaporation_pct`` is a campaign's drying assumption pinned at run start (see
+    :attr:`GeneralFormulation.evaporation_pct`); ``None`` reads the config now,
+    which is what the HT tab — one cast per operator action — wants.
     """
     from softae.core.deposition import (
         WellGeometry,
         carrier_component_keys,
-        evaporation_pct,
         simulate_well_deposition,
     )
+    from softae.core.deposition import evaporation_pct as configured_evaporation_pct
     from softae.core.formulation import elution_from_stock_volumes
     from softae.core.geometry import deposit_area_mm2
 
@@ -1501,7 +1658,7 @@ def simulate_cast(
     return simulate_well_deposition(
         elution,
         WellGeometry.from_board(area, capacity),
-        evaporation_pct(),
+        configured_evaporation_pct() if evaporation_pct is None else float(evaporation_pct),
         carrier_keys=carrier_component_keys(stocks),
     )
 
@@ -1527,10 +1684,12 @@ def simulate_trial(spec: CampaignSpec, params: dict[str, Any]):
         return None
     per_stock_uL, stocks, catalog = resolved
 
+    gf = getattr(spec, "general_formulation", None)
     return simulate_cast(
         per_stock_uL, stocks, catalog,
         pcb_name=getattr(spec, "pcb_name", None),
         capacity_uL=campaign_well_capacity_uL(spec),
+        evaporation_pct=getattr(gf, "evaporation_pct", None),
     )
 
 
@@ -3791,12 +3950,14 @@ async def _prepare_electrode_allocator(
         if decision is BoardCheck.FRESH:
             board_id += 1                       # a clean, empty board id
             data_store.set_active_board(board_id)
+            warn_if_unnamed(data_store, board_id, source="campaign start (fresh board answer)")
             occupied = set()
         else:  # RESUME — reuse the same plate, skipping the wells already cast
             free = [e for e in range(start, capacity + 1) if e not in occupied]
             if not free:                        # the board is physically full
                 board_id += 1                   # → treat as a fresh board
                 data_store.set_active_board(board_id)
+                warn_if_unnamed(data_store, board_id, source="campaign start (board full)")
                 occupied = set()
             else:
                 # Hand the occupancy set to the allocator rather than jumping to
@@ -3912,6 +4073,12 @@ async def run_autonomous_campaign(
     # names two different MEASURE blocks is a caller bug, and the place to learn
     # it is now — not after the first trial has already been cast and held.
     production_measurement = production_measurement_override(spec)
+    # And a fourth: a thickness parameter that binds to nothing, or a searched
+    # scale with no parameter, is refused for a spec built in Python exactly as
+    # the loader refuses it for a file — before a run row exists.
+    from softae.core.campaign_spec_io import check_thickness_binding
+
+    check_thickness_binding(spec)
 
     owns_manager = manager is None
     owns_store = data_store is None
@@ -4257,6 +4424,28 @@ async def run_autonomous_campaign(
                 emit("warm_start", n_seed=len(spec.seed_observations))
                 logger.info("optimizer_warm_started",
                             n_seed=len(spec.seed_observations))
+
+        # The drying assumption, pinned once for the run (per-well thickness row 3):
+        # every solve and twin call below reads it off the context instead of
+        # re-reading `[deposition] evaporation_pct`, so an edit mid-run cannot move
+        # a later trial's volumes. A resume keeps the launch's value and warns if
+        # the config has moved. Mutated in place, as the budget fill above is.
+        _evaporation_pct: float | None = None
+        if spec.general_formulation is not None:
+            from softae.core.deposition import evaporation_pct as _configured_evap
+
+            _evaporation_pct = float(_configured_evap())
+            if resume_plan is not None:
+                _evaporation_pct, _evap_note = resume_evaporation_pct(
+                    (data_store.campaign_checkpoint(spec.name) or {}).get("spec_json"),
+                    _evaporation_pct)
+                if _evap_note:
+                    emit("resume_evaporation_changed", campaign=spec.name,
+                         detail=_evap_note)
+                    logger.warning("resume_evaporation_changed", campaign=spec.name,
+                                   detail=_evap_note)
+            spec.general_formulation.evaporation_pct = _evaporation_pct
+            emit("evaporation_pinned", evaporation_pct=_evaporation_pct)
 
         # Twin guardrail (P7.1) — set for resumed runs too, since it is a live
         # callable rebuilt from the spec rather than restored from a checkpoint.
@@ -5324,7 +5513,8 @@ async def run_autonomous_campaign(
                 spec_json=serialize_campaign_spec(
                     spec, regime=_regime,
                     c_cell_rows=(_c_cell_for.row_ids() if regime_b_live(_regime)
-                                 else None)),
+                                 else None),
+                    evaporation_pct=_evaporation_pct),
                 optimizer_json=json.dumps(optimizer.to_dict()),
                 # Deliberately columns and not keys inside `spec_json`: that blob
                 # is fingerprint-verified *spec identity*, and counters that

@@ -676,6 +676,10 @@ class CampaignProjection:
     #: that renders warnings shows them today; kept apart here so the Final-Check
     #: can rank them as a BLOCK (ruling R1) rather than a WARN.
     rate_refusals: list[str] = field(default_factory=list)
+    #: One line saying how the stock draw was priced when a categorical parameter
+    #: means wells differ (:func:`_mix_draw`). Not a warning, for
+    #: :attr:`cast_recipe`'s reason; empty when every well casts one trial.
+    stock_basis: str = ""
 
     @property
     def time_to_budget_s(self) -> float:
@@ -749,6 +753,8 @@ class CampaignProjection:
             )
             # Same pinned label as above: per ROUND for a batched campaign.
             lines.append(f"Stock per iteration: {draw_total:.0f} µL ({per_pump}).")
+            if self.stock_basis:
+                lines.append(f"  {self.stock_basis}")
 
         supported = self.iterations_supported()
         if supported is None:
@@ -1066,6 +1072,103 @@ def _projected_rounds(spec: Any) -> int:
     return wells
 
 
+def _categorical_params(spec: Any) -> list[str]:
+    return [name for name, p in (getattr(spec, "parameter_space", {}) or {}).items()
+            if isinstance(p, dict) and p.get("type") == "categorical"]
+
+
+def _grid_wells(spec: Any) -> list[dict[str, Any]]:
+    """Every well's params, when a grid fixes them before the run starts.
+
+    Walked through :func:`~softae.core.autonomous_wiring.build_optimizer`, the one
+    place the campaign's grid is built, so the projection cannot price a
+    different walk from the one the run takes. Each distinct point fills
+    ``replicates`` wells; the order is irrelevant to a total.
+    """
+    from softae.core.autonomous_wiring import build_optimizer
+
+    optimizer = build_optimizer(spec)
+    points: list[dict[str, Any]] = []
+    for _ in range(max(0, int(getattr(spec, "budget", 0) or 0))):
+        point = optimizer.suggest()
+        if point is None:
+            break
+        points.append(dict(point))
+    replicates = max(1, int(getattr(spec, "replicates", 1) or 1))
+    return [p for p in points for _ in range(replicates)]
+
+
+def _draw_of_wells(spec: Any, wells: list[dict[str, Any]], *, catalog: Any) -> dict[int, float]:
+    """Total stock the run draws casting *wells*, round by round as it will."""
+    from softae.core.autonomous_wiring import build_placement_workflow, build_trial_workflow
+
+    total: dict[int, float] = {}
+
+    def add(wf: Any) -> None:
+        for pid, vol in per_iteration_draw(wf).items():
+            total[pid] = total.get(pid, 0.0) + vol
+
+    channels = list(getattr(spec, "channels", ()) or ())
+    if getattr(spec, "batch", False) and channels:
+        for i in range(0, len(wells), len(channels)):
+            chunk = wells[i:i + len(channels)]
+            add(build_placement_workflow(spec, chunk, channels[:len(chunk)],
+                                         catalog=catalog))
+    else:
+        # Unbatched: one suggestion is cast onto every channel per iteration.
+        for params in wells:
+            add(build_trial_workflow(spec, params, catalog=catalog))
+    return total
+
+
+def _mix_draw(
+    spec: Any, midpoint: dict[str, Any], rounds: int, *, catalog: Any
+) -> tuple[dict[int, float], str] | None:
+    """Per-round stock for the categorical levels actually cast, and how it was priced.
+
+    ``None`` when the space has no categorical parameter: every well then casts
+    the representative trial's volumes as far as this projection can say, and
+    the draw is left exactly as it was. Otherwise the representative trial —
+    ``choices[0]`` on every well — under-prices any other level (the PAA cast's
+    pump 1 by ~590 µL; the reference cast's 225 µm wells by half their stock), so:
+
+    * **grid** — the walk is fixed before the run, so the wells are priced as
+      cast and the round is their total over the rounds;
+    * **any other optimizer** — levels are chosen as the run goes, so each level
+      combination is priced and the most expensive one is billed per pump on
+      every well: an upper bound, and said to be one.
+    """
+    import itertools
+    from collections import Counter
+
+    from softae.core.autonomous_wiring import build_trial_workflow
+
+    names = _categorical_params(spec)
+    if not names:
+        return None
+    space = spec.parameter_space
+    if str(getattr(spec, "optimizer", "")).lower() == "grid":
+        wells = _grid_wells(spec)
+        total = _draw_of_wells(spec, wells, catalog=catalog)
+        per_round = {pid: v / max(1, rounds) for pid, v in total.items()}
+        mix = "; ".join(
+            f"{name} " + ", ".join(f"{level} ×{n}" for level, n in
+                                   Counter(w.get(name) for w in wells).items())
+            for name in names)
+        return per_round, (f"Stock priced as cast: {len(wells)} well(s) over "
+                           f"{rounds} round(s) — {mix}.")
+
+    worst: dict[int, float] = {}
+    for combo in itertools.product(*(space[n].get("choices") or [] for n in names)):
+        wf = build_trial_workflow(spec, {**midpoint, **dict(zip(names, combo))},
+                                  catalog=catalog)
+        for pid, vol in per_iteration_draw(wf).items():
+            worst[pid] = max(worst.get(pid, 0.0), vol)
+    return worst, (f"Stock priced at the most expensive level of {', '.join(names)} "
+                   f"per pump on every well — the optimizer picks levels as it "
+                   f"runs, so this is an upper bound.")
+
+
 def project_campaign(
     spec: Any,
     *,
@@ -1140,6 +1243,23 @@ def project_campaign(
     eis = EISParams.from_preset(preset, **overrides)
     est = estimate_workflow_duration(wf, eis_params=eis)
     draw = per_iteration_draw(wf)
+    # A categorical parameter means wells differ, and `choices[0]` on every well
+    # is not what is cast (per-well thickness row 10). Duration and the rate
+    # check stay on the representative trial; only the stock is re-priced.
+    stock_basis = ""
+    try:
+        mix = _mix_draw(spec, midpoint, rounds, catalog=catalog)
+    except PlanCompileError:
+        raise
+    except Exception as exc:
+        logger.warning("projection_mix_failed", error=str(exc))
+        mix = None
+        warnings.append(
+            f"Stock could not be priced per level ({exc}); it is priced at the "
+            f"first choice of each categorical parameter on every well, which "
+            f"may understate it.")
+    if mix is not None:
+        draw, stock_basis = mix
     # Appended first, so these lead the warnings unless declared stock runs
     # short: that warning is inserted at index 0 below, ahead of them. A step the
     # pump will refuse is certain to stop the run. Only the midpoint trial is
@@ -1220,6 +1340,7 @@ def project_campaign(
         settle_floor_s=settle_floor,
         cast_recipe=cast_recipe,
         rate_refusals=list(rates.refusals),
+        stock_basis=stock_basis,
     )
 
     if projection.stock_sufficient is False:
