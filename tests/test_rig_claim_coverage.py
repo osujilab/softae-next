@@ -65,7 +65,7 @@ SRC_ROOT = REPO_ROOT / "src" / "softae"
 # docs/rig_claim_enforcement_scan.md §2). If the AST scan below finds a different
 # number, something about the codebase or the scan itself has changed enough that
 # blind trust in either number is wrong -- investigate before trusting this test.
-EXPECTED_SITE_COUNT = 12
+EXPECTED_SITE_COUNT = 13
 
 
 # ---------------------------------------------------------------------------
@@ -129,8 +129,8 @@ class ClaimCheck:
 
 
 # ---------------------------------------------------------------------------
-# Claimed sites: one entry per non-exception, non-mock-only site (9 of the
-# 12). Each check is the mechanical proxy used to confirm the spec's §2
+# Claimed sites: one entry per non-exception, non-mock-only site (10 of the
+# 13). Each check is the mechanical proxy used to confirm the spec's §2
 # classification still holds -- see the module docstring for what "textual
 # proxy" does and does not prove.
 # ---------------------------------------------------------------------------
@@ -198,6 +198,14 @@ CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
     # inside _sweep() re-enters that claim rather than taking its own.
     ("tools/board_baseline.py", "_acquire"): ClaimCheck(
         same_function_markers=("foreign_run_lock(", "held_rig_session(")
+    ),
+    # held_run_lock, inline (13th site, 2026-12-10): the adopt command's
+    # _cmd_run() mirrors tools/campaign.py's -- peeks foreign_run_lock() and
+    # claims with held_run_lock() before the DataStore and before
+    # _adopt_on_rig(), the helper that runs connect_all and the reads.
+    ("tools/campaign_adopt.py", "_cmd_run"): ClaimCheck(
+        same_function_markers=("foreign_run_lock(", "held_run_lock("),
+        before=("DataStore(", "_adopt_on_rig("),
     ),
 }
 
@@ -434,13 +442,13 @@ def test_every_call_site_is_mock_only_claimed_or_a_named_exception():
 
     assert not unclassified, "Unclassified create_manager( site(s):\n" + "\n".join(unclassified)
 
-    # Pin the known-good baseline shape too (3 mock-only + 9 claimed + 0
-    # exception == 12), so a site silently sliding from "claimed" to
+    # Pin the known-good baseline shape too (3 mock-only + 10 claimed + 0
+    # exception == 13), so a site silently sliding from "claimed" to
     # "mock-only" (or vice versa) -- which would not trip the assertion
     # above -- is still visible as a bucket-count change. `kinds` has no
     # "exception" key when nothing classified as one, hence the .get().
     assert {k: kinds.get(k, 0) for k in ("mock_only", "claimed", "exception")} == {
-        "mock_only": 3, "claimed": 9, "exception": 0}, kinds
+        "mock_only": 3, "claimed": 10, "exception": 0}, kinds
     assert set(kinds) <= {"mock_only", "claimed", "exception"}, kinds
 
 
@@ -471,8 +479,11 @@ THREE_SITES = (
     ("tools/equilibration.py", "_cmd_run"),
 )
 
+#: Those three plus the adopt command (2026-12-10): every entry with an order proxy.
+ORDER_PROXIED_SITES = THREE_SITES + (("tools/campaign_adopt.py", "_cmd_run"),)
 
-@pytest.mark.parametrize("key", THREE_SITES)
+
+@pytest.mark.parametrize("key", ORDER_PROXIED_SITES)
 def test_scan_claimed_site_missing_its_check_falls_through_to_unclassified(
         monkeypatch, key: tuple[str, str]):
     """Positive control: without its entry, each of the three sites is unclassified.
@@ -604,8 +615,8 @@ def go():
 
 
 def test_scan_three_sites_claim_before_their_side_effects():
-    """Each of the three entries carries an order proxy, and it holds on the real source."""
+    """Each order-proxied entry carries its proxy, and it holds on the real source."""
     sites = {(s.rel_path, s.func_name or ""): s for s in discover_call_sites(SRC_ROOT)}
-    for key in THREE_SITES:
+    for key in ORDER_PROXIED_SITES:
         assert CLAIM_CHECKS[key].before, f"{key} lost its order proxy"
         assert _claims_precede(sites[key].func_source, CLAIM_CHECKS[key]), key
