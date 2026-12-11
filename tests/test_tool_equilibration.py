@@ -2393,11 +2393,19 @@ class TestRigClaim:
         The claim here is a stand-in that writes no lock file, so ``retitle_run_lock``
         finds nothing of ours and returns False. The ``--mock`` half is the control:
         it never claims, so the same False is expected there and is not reported.
+
+        The scope is this test's own: "finds nothing of ours" must not depend on the
+        session-wide scope every other test shares being clean, or a claim leaked by
+        an earlier test in the same process (pid == ours) reads as ours, the retitle
+        succeeds and the line goes missing.
         """
+        from softae.core import run_lock as rl
+
         @contextlib.contextmanager
         def _held(_manager, **_kw):
             yield None
 
+        monkeypatch.setattr(rl, "DEFAULT_SCOPE", tmp_path / "scope")
         monkeypatch.setattr("softae.core.rig_session.held_rig_session", _held)
         _arrange_claimable_run(monkeypatch)
 
