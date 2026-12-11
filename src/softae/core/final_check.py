@@ -48,6 +48,7 @@ __all__ = [
     "OK", "WARN", "BLOCK",
     "Finding", "Section", "FinalCheck",
     "build_final_check", "render_final_check", "confirm_final_check", "main",
+    "board_is_full", "board_full_text",
 ]
 
 OK = "ok"
@@ -313,6 +314,35 @@ def _sequence_section(spec: Any, task_catalog: Any) -> Section:
 
 # ── 4. Board ─────────────────────────────────────────────────────────────────
 
+def board_is_full(occupied: Any, start: int, capacity: int) -> bool:
+    """Whether a board with casts has no free well in ``[start, capacity]``.
+
+    The ONE predicate for "full at launch": this page's BLOCK and the launch's
+    own refusal (``autonomous_wiring.BoardFullAtLaunch``) both ask it, so the
+    page cannot pass a launch the campaign then refuses, or the reverse. An
+    empty board is never full, matching the allocator, which only asks about a
+    board that already has casts. Nor is an empty well range (``start > capacity``,
+    which no spec validation refuses): that is a misconfigured spec, and calling it
+    a full board would send the operator to swap a plate that is not the problem.
+    """
+    used = set(occupied or ())
+    wells = range(int(start), int(capacity) + 1)
+    return bool(used) and bool(wells) and all(e in used for e in wells)
+
+
+def board_full_text(board_id: Any, name: str, start: int, capacity: int) -> str:
+    """The full-board refusal, worded once for the page and the launch alike.
+
+    *name* is :func:`~softae.core.board_registry.board_name`'s answer; only a real
+    label is quoted back — ``unnamed`` and ``unknown`` say nothing about the plate.
+    """
+    named = f" ({name})" if name not in ("unnamed", "unknown", "", None) else ""
+    return (f"Board {board_id}{named} is full: every well {start}..{capacity} is "
+            f"already cast, and nothing confirms a fresh plate is on the stage. "
+            f"Log the board swap (GUI: Instruments → Log Board Swap…), then launch "
+            f"again.")
+
+
 def _board_section(spec: Any, data_store: Any) -> Section:
     channels = sorted(int(c) for c in getattr(spec, "channels", ()) or ())
     capacity = getattr(spec, "electrode_capacity", None)
@@ -337,18 +367,24 @@ def _board_section(spec: Any, data_store: Any) -> Section:
     board_id = _try(lambda: data_store.current_board_id())
     occupied = sorted(_try(lambda: data_store.occupied_electrodes(board_id), set()))
     overlap = sorted(set(occupied) & set(channels))
+    name = _try(lambda: board_name(data_store, board_id), "unknown")
+    start = getattr(spec, "electrode_start", 1)
     rows = [
         ("board id", str(board_id)),
         # The plate's label, "unnamed", or "unknown" (no registry in this store).
-        ("board name", _try(lambda: board_name(data_store, board_id), "unknown")),
+        ("board name", name),
         ("occupied wells", ", ".join(str(e) for e in occupied) or "none recorded"),
         ("spec targets", ", ".join(str(c) for c in channels) or "(none)"),
-        ("allocation", f"sequential {getattr(spec, 'electrode_start', 1)}..{capacity} "
+        ("allocation", f"sequential {start}..{capacity} "
                        f"(skips occupied wells)" if allocates
          else "fixed channel list (no allocator; occupied wells are NOT skipped)"),
     ]
     findings: list[Finding] = []
-    if overlap and allocates:
+    # Ahead of the overlap advisory, which would otherwise promise a resume past
+    # the used wells that the launch refuses (operator ruling 2026-12-09).
+    if allocates and board_is_full(occupied, start, capacity):
+        findings.append(Finding(BLOCK, board_full_text(board_id, name, start, capacity)))
+    elif overlap and allocates:
         findings.append(Finding(
             WARN, f"Wells {overlap} are already cast, and the allocator resumes "
                   f"past them rather than re-casting — the run will land on other "

@@ -3177,11 +3177,11 @@ class CellCapacitanceLookup:
     ``RegimeSettings``.
 
     **The board is ``data_store.current_board_id()`` at the call**, which is the
-    allocator's board after the board check (a FRESH or full board has already moved
-    the pointer) and follows the loop's ``set_active_board`` on a spare-board
-    exchange. C_cell is per board -- not in the hardware hash, so a swapped plate
-    keeps the hash -- and a value resolved at launch would silently apply board 2's
-    capacitance to board 3. Each board is resolved **once**, on first use, and
+    allocator's board after the board check (a FRESH answer has already moved the
+    pointer; a full board is refused) and follows the loop's ``set_active_board``
+    on a spare-board exchange. C_cell is per board -- not in the hardware hash, so a
+    swapped plate keeps the hash -- and a value resolved at launch would silently
+    apply board 2's capacitance to board 3. Each board is resolved **once**, on first use, and
     cached, so a row appended mid-run cannot move the estimator under values already
     told (R6's posture), and each resolution is one ``cell_capacitance`` event.
 
@@ -3915,6 +3915,47 @@ def _resolve_purge_runner(manager: Any) -> Any:
     return runner
 
 
+class BoardFullAtLaunch(RuntimeError):
+    """A launch onto a board whose every well is cast (operator ruling 2026-12-09).
+
+    Raised instead of advancing the board pointer: nobody has confirmed a new
+    plate is on the stage, so casting would land in whatever is physically there.
+    The text is Final Check's own BLOCK sentence, so the page and the refusal say
+    the same thing.
+    """
+
+    def __init__(self, board_id: int, board_name: str, start: int, capacity: int):
+        from softae.core.final_check import board_full_text
+
+        self.board_id = board_id
+        self.board_name = board_name
+        super().__init__(board_full_text(board_id, board_name, start, capacity))
+
+
+def _refuse_full_board(spec: CampaignSpec, data_store: DataStore,
+                       emit: Callable[..., None]) -> None:
+    """Raise :class:`BoardFullAtLaunch`, after one event, if the current board is full.
+
+    Reads only; the pointer is never moved. A no-op without ``electrode_capacity``,
+    where no allocator runs and the question does not arise.
+    """
+    from softae.core.board_registry import board_name
+    from softae.core.final_check import board_is_full
+
+    if spec.electrode_capacity is None:
+        return
+    capacity, start = int(spec.electrode_capacity), int(spec.electrode_start)
+    board_id = data_store.current_board_id()
+    occupied = data_store.occupied_electrodes(board_id)
+    if not board_is_full(occupied, start, capacity):
+        return
+    refusal = BoardFullAtLaunch(board_id, board_name(data_store, board_id), start, capacity)
+    emit("board_full_at_launch", board_id=board_id, board_name=refusal.board_name,
+         occupied=sorted(occupied), detail=str(refusal))
+    logger.error("board_full_at_launch", board_id=board_id, detail=str(refusal))
+    raise refusal
+
+
 async def _prepare_electrode_allocator(
     spec: CampaignSpec,
     data_store: DataStore,
@@ -3928,6 +3969,10 @@ async def _prepare_electrode_allocator(
     (start a clean new board id), the same one (resume past the used wells), or
     to cancel.  Without a handler the safe headless default is **resume** — never
     silently re-cast.  Returns ``None`` when the operator cancels.
+
+    RESUME onto a board with no free well raises :class:`BoardFullAtLaunch` and
+    leaves the pointer where it is: only a FRESH answer, or a logged board swap,
+    moves it at launch.
     """
     capacity = int(spec.electrode_capacity)
     start = int(spec.electrode_start)
@@ -3953,17 +3998,20 @@ async def _prepare_electrode_allocator(
             warn_if_unnamed(data_store, board_id, source="campaign start (fresh board answer)")
             occupied = set()
         else:  # RESUME — reuse the same plate, skipping the wells already cast
+            # A full board is refused, not advanced: nobody confirmed a new plate.
+            # `run_autonomous_campaign` already refused it before the run row when
+            # no handler was supplied, so this call is reached by a board-check
+            # handler that answered RESUME -- or, without one, by a caller passing
+            # `project_dir` instead of `data_store`, whose store that guard skips.
+            _refuse_full_board(spec, data_store, emit)
             free = [e for e in range(start, capacity + 1) if e not in occupied]
-            if not free:                        # the board is physically full
-                board_id += 1                   # → treat as a fresh board
-                data_store.set_active_board(board_id)
-                warn_if_unnamed(data_store, board_id, source="campaign start (board full)")
-                occupied = set()
-            else:
-                # Hand the occupancy set to the allocator rather than jumping to
-                # max(occupied)+1: a channel skipped by error recovery leaves a
-                # *free* well behind, and skipping past it wastes a single-use
-                # site plus the anneal time already invested in that board.
+            # Hand the occupancy set to the allocator rather than jumping to
+            # max(occupied)+1: a channel skipped by error recovery leaves a
+            # *free* well behind, and skipping past it wastes a single-use
+            # site plus the anneal time already invested in that board.
+            # `free` is empty only for start > capacity, which the allocator
+            # below refuses with its own message.
+            if free:
                 emit("resume_free_wells", board_id=board_id, n_free=len(free),
                      first=free[0], last=free[-1])
 
@@ -4079,6 +4127,16 @@ async def run_autonomous_campaign(
     from softae.core.campaign_spec_io import check_thickness_binding
 
     check_thickness_binding(spec)
+    # And a fifth: a full board (operator ruling 2026-12-09). Asked here only when
+    # no handler can answer FRESH — the headless default, and the CLI's — so the
+    # refusal costs no run row and this function issues no abort park (the CLI's
+    # own unwinding park still runs). With a handler the question waits for
+    # its answer in `_prepare_electrode_allocator`, which refuses the same board.
+    # A store this call would create is empty, so there is nothing to ask of it.
+    if on_board_check is None and data_store is not None:
+        _refuse_full_board(
+            spec, data_store,
+            lambda t, **p: on_event({"type": t, **p}) if on_event else None)
 
     owns_manager = manager is None
     owns_store = data_store is None
@@ -4694,7 +4752,7 @@ async def run_autonomous_campaign(
             emit("electrode_mode", capacity=spec.electrode_capacity,
                  start=allocator.start, board_id=allocator.board_index,
                  batch_size=batch_size)
-        # The board is settled now (a FRESH or full board has moved the pointer), so
+        # The board is settled now (a FRESH answer has moved the pointer), so
         # this is the launch's one `cell_capacitance` event; an exchange later
         # resolves the new board on its first analysis and announces it the same way.
         _c_cell_for.resolve()

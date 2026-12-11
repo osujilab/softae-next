@@ -1362,24 +1362,32 @@ async def test_fresh_board_pointer_persists_without_casts(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_full_board_resume_persists_advanced_pointer(tmp_path: Path):
-    """RESUME onto a physically full board advances *and* persists the pointer."""
+async def test_prepare_allocator_full_board_resume_refused_pointer_not_persisted(
+        tmp_path: Path):
+    """RESUME onto a physically full board is refused, and nothing is persisted.
+
+    Operator ruling 2026-12-09: the launch no longer advances to a board nobody
+    confirmed is on the stage. Reopening the store is the durable half — an
+    in-memory pointer that rolled back would pass a same-handle check.
+    """
     from softae.core.autonomous_loop import BoardCheck
-    from softae.core.autonomous_wiring import _prepare_electrode_allocator
+    from softae.core.autonomous_wiring import BoardFullAtLaunch, _prepare_electrode_allocator
 
     store = DataStore(tmp_path / "proj")
     for e in range(1, 5):                      # fill a 4-electrode board
         store.record_electrode_cast(0, e)
 
     spec = _spec(budget=2, electrode_capacity=4, equilibration_s=0.0)
-    alloc = await _prepare_electrode_allocator(
-        spec, store,
-        lambda bid, occ: BoardCheck.RESUME,
-        lambda *a, **k: None,
-    )
-    assert alloc is not None and alloc.board_index == 1  # rolled to a fresh board
-    assert store.current_board_id() == 1
+    with pytest.raises(BoardFullAtLaunch):
+        await _prepare_electrode_allocator(
+            spec, store,
+            lambda bid, occ: BoardCheck.RESUME,
+            lambda *a, **k: None,
+        )
     store.close()
+
+    with DataStore(tmp_path / "proj") as ds2:
+        assert ds2.current_board_id() == 0
 
 
 @pytest.mark.asyncio

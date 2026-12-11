@@ -1,7 +1,9 @@
-"""The campaign start guard's unattended board advances warn when the new board has no name.
+"""The campaign start guard's board advances warn when the new board has no name.
 
 Operator ruling (board_swap_name_spec N6): an advance with nobody there to name the plate
-proceeds nameless, with a WARN ``board_unnamed`` alert naming the board id. These tests
+proceeds nameless, with a WARN ``board_unnamed`` alert naming the board id. Since the
+2026-12-09 ruling the only advance at campaign start is the FRESH answer; a full board
+under RESUME is refused (``BoardFullAtLaunch``) and warns about nothing. These tests
 drive ``_prepare_electrode_allocator`` directly on a temp ``DataStore``; nothing touches
 the production project and nothing actuates.
 """
@@ -15,7 +17,7 @@ import pytest
 
 from softae.core import board_registry as reg
 from softae.core.autonomous_loop import BoardCheck
-from softae.core.autonomous_wiring import _prepare_electrode_allocator
+from softae.core.autonomous_wiring import BoardFullAtLaunch, _prepare_electrode_allocator
 from softae.core.data_store import DataStore
 
 PCB = "SoftAE_EIS_4Stripe"
@@ -65,37 +67,33 @@ def _unnamed_alerts(store: DataStore) -> list[dict]:
 
 
 @pytest.mark.parametrize("registry", [False, True], ids=["no_registry", "registry"])
-def test_prepare_allocator_full_board_auto_advance_warns_once_naming_board(store, registry):
+def test_prepare_allocator_full_board_resume_refused_no_unnamed_alert(store, registry):
+    # Operator ruling 2026-12-09: a launch onto a full board is refused, so there is
+    # no unattended advance at campaign start left to warn about. The refusal itself
+    # and the unmoved pointer are asserted in test_launch_full_board.py and
+    # test_autonomous_wiring.py; this file owns only the alert half.
     if registry:
         reg.register_plate(store._conn, "Spare")              # a registry, board 1 unnamed
     _fill_board(store)
-    assert store.current_board_id() == 0
 
-    alloc = _prepare(store, BoardCheck.RESUME)
+    with pytest.raises(BoardFullAtLaunch):
+        _prepare(store, BoardCheck.RESUME)
 
-    assert alloc is not None and alloc.board_index == 1
-    assert store.current_board_id() == 1                       # premise: it advanced
-    (alert,) = _unnamed_alerts(store)
-    assert alert["severity"] == "warning"
-    assert "Board 1 has no name" in alert["message"]
-    assert "campaign start (board full)" in alert["message"]
-    assert alert["details"]["board_id"] == 1
+    assert _unnamed_alerts(store) == []
 
 
-def test_prepare_allocator_full_board_auto_advance_named_board_no_alert(store):
-    # No production path names a board id ahead of the pointer (assign_label refuses
-    # one), so the name is written straight into the registry's assignment table.
-    reg.register_plate(store._conn, "NewBoard1")
-    with store._conn:
-        store._conn.execute(
-            "INSERT INTO board_assignments (board_id, label, assigned_at) "
-            "VALUES (1, 'NewBoard1', 'now')")
-    assert reg.board_name(store, 1) == "'NewBoard1'"           # premise: board 1 is named
+def test_prepare_allocator_full_named_board_refusal_names_the_board(store):
+    # Board 0 is the one reached, so the operator's backfill can name it directly.
+    reg.register_plate(store._conn, "B7")
+    reg.assign_label(store, "B7", 0)
+    assert reg.board_name(store, 0) == "'B7'"                  # premise: board 0 is named
     _fill_board(store)
 
-    alloc = _prepare(store, BoardCheck.RESUME)
+    with pytest.raises(BoardFullAtLaunch) as refused:
+        _prepare(store, BoardCheck.RESUME)
 
-    assert alloc is not None and store.current_board_id() == 1  # premise: it advanced
+    assert str(refused.value).startswith("Board 0 ('B7') is full")
+    assert store.current_board_id() == 0
     assert _unnamed_alerts(store) == []
 
 
