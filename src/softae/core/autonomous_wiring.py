@@ -105,6 +105,7 @@ from softae.core.phase_setpoints import PhaseSetpoints, baseline_event_payload
 from softae.core.production_read import take_production_read
 from softae.core.run_lock import held_run_lock, retitle_run_lock, rig_is_simulated
 from softae.core.run_plan import PhaseKind, RunPlan, SettlePlan
+from softae.core.run_summary import write_run_summary_safely
 from softae.core.alerts import CRITICAL, WARNING, Alert, raise_alert
 from softae.core.safe_park import safe_park
 from softae.core.shutdown import park_on_shutdown
@@ -5804,3 +5805,6 @@ async def run_autonomous_campaign(
             # someone else before that finishes is the window the lock exists to
             # close.
             rig_claim.close()
+        # Last of all: transcript closed, row final, rig released. Never raises
+        # Exception, so it cannot replace the result or the error unwinding.
+        write_run_summary_safely(getattr(data_store, "project_dir", None), run_id)

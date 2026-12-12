@@ -947,7 +947,13 @@ pump controls) opens from Tab 5. Editing anywhere refreshes Tabs 11 and 12 live.
   blank name produces a Proceed/Cancel prompt and tints the offending cells. Blank molar mass or
   viscosity are legitimate and are not flagged.
 - Every chemical field round-trips, including viscosity and the particulate flag, as does each
-  component's calc mode.
+  component's calc mode. Fields the table does not show (such as `provides`) are kept on Save and on
+  Copy to New.
+- **Label** (optional last column of `chemicals.csv`, shown in the editor and the read-only catalog
+  browser): a short display name. Blank means the chemical's name. Run summaries use it as the
+  composition column header, so `Acrylic acid` with label `PAA` reads `PAA (dried vol. fraction)`.
+  It is display only and never changes a calculation. A file without the column loads with blank
+  labels; add one through the editor, not by hand-editing the CSV.
 
 ---
 
@@ -1412,6 +1418,52 @@ count or layout, because the layout decides which physical well holds which comp
 in the Final-Check digest are all per **round** — one full-channel cast — since that is the unit a
 projected trial prices. On a batched campaign a round is `len(channels)` wells, so reading those
 figures as per-well overstates the run by that factor.
+
+### Run summary
+
+When a campaign run or an adoption finishes (any status, including an error), the run directory gains
+two files beside the raw data: `run_summary.md`, a per-well conductivity table with notes and
+sources, and `run_summary.csv`, the same wells at full precision with the per-well details. Nothing
+in the DataStore is written or changed.
+
+| Column | Meaning |
+|---|---|
+| Well | The channel the well was cast on. A pointwise trial shows as `trial <n>` |
+| Composition columns | One per composition axis, headed with the chemical's label (see Catalogs in section 11); a pinned axis is named in the notes instead |
+| Conductivity (S/cm) | `4.95 ×10⁻⁶` for a value (3 figures); `≤ 8.1 ×10⁻⁶` or `≥ 3.0 ×10⁻⁶` for a bound (2 figures); `—` when nothing was measured |
+| Kind | `Value`, `Upper bound`, `Lower bound`, or `Not measured` |
+| Above instrument ceiling? | `No`, or `Yes (k of n points)`: how many stored points have \|Z\| above the instrument ceiling (`[eis.instrument] z_max_ohm`) recorded in **that run's** `config_snapshot.toml`, never today's config. `Unknown` means the spectrum or the threshold could not be read; it never means `No` |
+
+A line under the table gives the stage temperature and humidity at the reads (range, with setpoints),
+taken from the per-well conditions rows. The summary reports what the run stored; it never re-fits a
+spectrum.
+
+**Never overwritten.** If either file already exists, the pair is refused and neither is written; a
+leftover `.tmp` from an interrupted write is named and left in place. To regenerate, remove the old
+pair by hand first.
+
+**Regenerating from the command line** (also covers a run that was interrupted):
+
+```bash
+softae-run-summary <run_id> --project <dir> [--out DIR | --stdout]
+```
+
+`--out` writes into another directory; `--stdout` prints without writing (the only way to preview a run
+that is still running). The store is opened read-only. Run `pip install -e .` once so the console
+script exists; `python -m softae.tools.run_summary` works without it.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Written (paths printed) or printed |
+| 1 | A stored record could not be read; the message names the row or file |
+| 2 | Usage: unknown `run_id`, or no `--project` |
+| 3 | Refused, with the reason on the line (see below) |
+
+**Refused runs.** Not a campaign or adoption run; objective is not conductivity; the run predates
+per-well observation records (2026-10-02), so no summary is possible or back-filled; no wells were cast;
+still running (CLI, without `--stdout`); or the pair already exists. The finish hook applies the same
+rules and logs the reason instead of failing the run. Runs scored on a non-conductivity metric are not
+covered.
 
 ### `SOFTAE_SEED_DATASET`
 

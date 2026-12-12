@@ -24,6 +24,7 @@ Design rules (see the catalog/deposition spec §Extraction):
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -46,7 +47,6 @@ from PySide6.QtWidgets import (
 
 from softae.config import loader
 from softae.core.formulation import (
-    Chemical,
     ChemicalCatalog,
     Solution,
     SolutionCatalog,
@@ -119,11 +119,11 @@ class CatalogEditorMixin:
     # -- Widget builders -------------------------------------------------------
 
     def _build_chem_group(self) -> QGroupBox:
-        """Build the Chemical Catalog group (7-col table + Add/Copy/Remove)."""
+        """Build the Chemical Catalog group (8-col table + Add/Copy/Remove)."""
         chem_grp = QGroupBox("Chemical Catalog")
         chem_lay = QVBoxLayout(chem_grp)
 
-        self._chem_table = QTableWidget(0, 7)
+        self._chem_table = QTableWidget(0, 8)
         self._chem_table.setHorizontalHeaderLabels(
             [
                 "Name",
@@ -133,6 +133,7 @@ class CatalogEditorMixin:
                 "Viscosity (mPa·s)",
                 "Particulate",
                 "Notes",
+                "Label",
             ]
         )
         chem_lay.addWidget(self._chem_table)
@@ -300,15 +301,7 @@ class CatalogEditorMixin:
         while new_name in cat._chemicals:
             new_name = f"{base} {n}"
             n += 1
-        copy = Chemical(
-            name=new_name,
-            formula=src.formula,
-            density_g_per_mL=src.density_g_per_mL,
-            molar_mass_g_per_mol=src.molar_mass_g_per_mol,
-            notes=src.notes,
-            viscosity_mPa_s=src.viscosity_mPa_s,
-            is_particulate=src.is_particulate,
-        )
+        copy = dataclasses.replace(src, name=new_name)  # every field, label + provides
         fio.add_chem_row(self._chem_table, copy)
         self._refresh_component_chemical_options()
 
@@ -679,7 +672,7 @@ class CatalogEditorMixin:
 
     def _chem_row_has_data(self, row: int) -> bool:
         """True if any non-name chem cell holds data (so a blank name is a mistake)."""
-        for col in (1, 2, 3, 4, 6):
+        for col in (1, 2, 3, 4, 6, fio.LABEL_COL):
             item = self._chem_table.item(row, col)
             if item is not None and item.text().strip():
                 return True

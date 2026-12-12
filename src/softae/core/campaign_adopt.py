@@ -58,6 +58,7 @@ from softae.core.campaign_adopt_plan import (
     plan_adoption,
 )
 from softae.core.campaign_events import open_conditions_publisher, open_narrator
+from softae.core.run_summary import write_run_summary_safely
 
 __all__ = [  # the plan half's public names, then the run half's
     "ADOPT_MODE", "ADOPTED_FROM_EVENT", "ANNEAL_DEVIATION_EVENT", "ANNEAL_SOURCE_OPERATOR",
@@ -498,3 +499,5 @@ async def run_adoption(
         if emit.narrator is not None:
             await emit.narrator.aclose()
         rig_claim.close()
+        # Last: never raises Exception, so the result or the error stands (no run id: skip).
+        write_run_summary_safely(getattr(data_store, "project_dir", None), run_id)

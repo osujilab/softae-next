@@ -65,6 +65,12 @@ class Chemical:
     # unit of a species named after the chemical itself" — so a 1:1 salt/polymer
     # needs no annotation and ``eo_li_ratio`` == a ``PEO``:``LiCl`` molar ratio.
     provides: dict[str, float] = field(default_factory=dict)
+    # Short display label (e.g. "PAA" for "Acrylic acid"); blank → the name.
+    label: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.label.strip() or self.name
 
     @property
     def has_molar_mass(self) -> bool:
@@ -224,6 +230,7 @@ class ChemicalCatalog:
                     "is_particulate",
                     "provides",
                     "notes",
+                    "label",
                 ]
             )
             for name in self.list_names():
@@ -238,6 +245,7 @@ class ChemicalCatalog:
                         int(c.is_particulate),
                         _format_provides(c.provides),
                         c.notes,
+                        c.label,
                     ]
                 )
 
@@ -261,6 +269,7 @@ class ChemicalCatalog:
                         viscosity_mPa_s=_opt_float(row.get("viscosity_mPa_s")),
                         is_particulate=_as_bool(row.get("is_particulate")),
                         provides=_parse_provides(row.get("provides")),
+                        label=row.get("label") or "",
                     )
                 )
         return cat

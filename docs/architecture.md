@@ -202,6 +202,18 @@ graph TD
     ADMIT -- SigmaReport, NOT_JUDGED, headroom sources --> REPORT
     ADMIT -. lazy U_SHAPE_REASONS .-> OBS
     DROPCAST --> CHSPEC
+
+    AUTOWIRE[core.autonomous_wiring]
+    ADOPT[core.campaign_adopt]
+    RSUM[core.run_summary]
+    RSUM_RENDER[core.run_summary_render]
+    RSUM_SRC[core.run_summary_sources]
+    RSUM_CLI["tools.run_summary (softae-run-summary)"]
+    AUTOWIRE -- write_run_summary_safely --> RSUM
+    ADOPT -- write_run_summary_safely --> RSUM
+    RSUM --> RSUM_RENDER
+    RSUM --> RSUM_SRC
+    RSUM_CLI --> RSUM
 ```
 
 **Commissioning and board baseline (added 2026-12-03).** The diagram's other nodes are package families; this cluster goes down to individual modules because the 2026-12-03 split (`76c3d56`) is a module-level structure. Edges come from the `import` statements. Notes:
@@ -243,6 +255,8 @@ graph TD
 | Imported by | `analysis.eis.engine` | `CHECK_NOT_APPLICABLE`, `apply_conductance_check`, `judgement_of`, `not_judged_sigma`, `note_not_judged` | Module load |
 
 `analysis.eis.gates` now imports `headroom_numerator`, `DEFAULT_HEADROOM_WINDOW` and the `Z_LOOKUP_*` tokens from `analysis.eis.report` lazily, so the `phase_noise_extrapolated` gate looks the floor up at the same reading point as the label. `core.data_store` gains no import edge: it reads the new columns through `observation.bound_provenance`, already drawn.
+
+**Run summary (2026-12-11, uncommitted).** Reads a finished campaign run's stored records and writes `run_summary.md` / `run_summary.csv` beside the raw data; no DataStore write. `core.run_summary` collects and writes (`write_run_summary_safely` is the hook entry, never raises `Exception`), `core.run_summary_sources` holds the read-only readers, `core.run_summary_render` the Markdown/CSV formatting. Both campaign finish paths call it as the last statement of their outer `finally`, after the rig claim is released; `tools.run_summary` is the regeneration CLI and shares the exit codes of `tools.campaign`. The catalog gains an optional `Chemical.label` (`core.formulation`), which the render step reads for composition column headers. Edges checked against the `import` statements in the working tree: the two finish paths import `write_run_summary_safely` at module load and call it from the `finally`; `run_summary_render` imports `RunSummary` / `WellSummary` for type checking only (no runtime edge back) and `core.composition_axes._slug`; `core.formulation` is imported lazily.
 
 ## Workflow Execution Flowchart (DAG-Tier Executor)
 

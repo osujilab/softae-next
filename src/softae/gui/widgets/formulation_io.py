@@ -9,6 +9,8 @@ core uses, and no function here raises on malformed cell text.
 
 from __future__ import annotations
 
+import dataclasses
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QTableWidget, QTableWidgetItem
 
@@ -20,6 +22,11 @@ from softae.core.formulation import (
 )
 
 CALC_MODES = ["Volume-based", "Mass-based"]
+
+# The loaded ``Chemical`` rides on the name item so fields the table does not show
+# (``provides``, and any added later) survive an editor save.
+CHEM_ROLE = Qt.UserRole + 1
+LABEL_COL = 7
 
 
 def _text(table: QTableWidget, row: int, col: int) -> str:
@@ -117,7 +124,7 @@ def make_chemical_combo(names: list[str], current: str = "") -> QComboBox:
 
 
 def add_chem_row(table: QTableWidget, chem: Chemical | None = None) -> int:
-    """Append one 7-column chemical row; a blank row still gets a check item."""
+    """Append one 8-column chemical row; a blank row still gets a check item."""
     row = table.rowCount()
     table.insertRow(row)
     if chem is None:
@@ -125,6 +132,7 @@ def add_chem_row(table: QTableWidget, chem: Chemical | None = None) -> int:
         return row
     name_item = QTableWidgetItem(chem.name)
     name_item.setData(Qt.UserRole, chem.name)  # pre-edit baseline for rename detection
+    name_item.setData(CHEM_ROLE, chem)
     table.setItem(row, 0, name_item)
     table.setItem(row, 1, QTableWidgetItem(chem.formula))
     table.setItem(row, 2, QTableWidgetItem(str(chem.density_g_per_mL)))
@@ -133,6 +141,7 @@ def add_chem_row(table: QTableWidget, chem: Chemical | None = None) -> int:
     table.setItem(row, 4, QTableWidgetItem(visc))
     table.setItem(row, 5, make_check_item(chem.is_particulate))
     table.setItem(row, 6, QTableWidgetItem(chem.notes))
+    table.setItem(row, LABEL_COL, QTableWidgetItem(chem.label))
     return row
 
 
@@ -174,10 +183,12 @@ def populate_comp_table(
 
 
 def build_chem_catalog(table: QTableWidget) -> ChemicalCatalog:
-    """Rebuild a :class:`ChemicalCatalog` from the 7-column chem table.
+    """Rebuild a :class:`ChemicalCatalog` from the 8-column chem table.
 
-    Round-trips every field; blank-name rows are skipped; numeric cells default
-    per the core (density→1.0, mw→0.0, viscosity→None).  Never raises.
+    Each row starts from the ``Chemical`` it was loaded from (a new row from
+    ``Chemical(name)``) and overwrites only the displayed fields, so undisplayed
+    ones survive.  Blank-name rows are skipped; numeric cells default per the core
+    (density→1.0, mw→0.0, viscosity→None).  Never raises.
     """
     cat = ChemicalCatalog()
     for row in range(table.rowCount()):
@@ -188,8 +199,11 @@ def build_chem_catalog(table: QTableWidget) -> ChemicalCatalog:
         is_particulate = (
             part_item is not None and part_item.checkState() == Qt.CheckState.Checked
         )
+        loaded = table.item(row, 0).data(CHEM_ROLE)
+        base = loaded if isinstance(loaded, Chemical) else Chemical(name=name)
         cat.add(
-            Chemical(
+            dataclasses.replace(
+                base,
                 name=name,
                 formula=_text(table, row, 1),
                 density_g_per_mL=_parse_float(_text(table, row, 2), 1.0),
@@ -197,6 +211,7 @@ def build_chem_catalog(table: QTableWidget) -> ChemicalCatalog:
                 notes=_text(table, row, 6),
                 viscosity_mPa_s=_opt_float(_text(table, row, 4)),
                 is_particulate=is_particulate,
+                label=_text(table, row, LABEL_COL).strip(),
             )
         )
     return cat

@@ -64,9 +64,10 @@ class CatalogBrowser(QWidget):
         # === Chemicals ===
         chem_grp = QGroupBox("Chemicals")
         chem_lay = QVBoxLayout(chem_grp)
-        self._chem_table = QTableWidget(0, 6)
+        self._chem_table = QTableWidget(0, 7)
         self._chem_table.setHorizontalHeaderLabels(
-            ["Name", "Formula", "Density (g/mL)", "MW (g/mol)", "Viscosity", "Particulate"]
+            ["Name", "Formula", "Density (g/mL)", "MW (g/mol)", "Viscosity", "Particulate",
+             "Label"]
         )
         self._chem_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         chem_lay.addWidget(self._chem_table)
@@ -139,6 +140,7 @@ class CatalogBrowser(QWidget):
                 f"{c.molar_mass_g_per_mol}",
                 visc,
                 "Yes" if c.is_particulate else "",
+                c.label,
             ]
             for col, text in enumerate(cells):
                 self._chem_table.setItem(row, col, QTableWidgetItem(text))
