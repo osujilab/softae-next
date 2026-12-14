@@ -1999,3 +1999,60 @@ class TestMscrIsolation:
         paths = [step.params["mscrpath"] for step in workflow.setup]
         assert paths == [mscr_path(1, KIND_SERIES, "RUN_A"),
                          mscr_path(2, KIND_SERIES, "RUN_A")]
+
+
+class TestRhRunsThroughTheTemperatureApproach:
+    """Operator ruling 2026-12-14: RH control is active while the temperature
+    approach is in effect; only the RH *approach* (the gate) waits for it."""
+
+    @staticmethod
+    def _log_calls(run, temp, rh, log):
+        write_sp, start, approach = temp.write_sp, rh.start, run._approach
+
+        def _write_sp(T_SP, print_flag=1):
+            log.append(("write_sp", float(T_SP)))
+            return write_sp(T_SP, print_flag)
+
+        def _start():
+            log.append(("rh_start",))
+            return start()
+
+        async def _approach(read_pv, target, **kw):
+            log.append(("approach", kw["axis"]))
+            return await approach(read_pv, target, **kw)
+
+        temp.write_sp, rh.start, run._approach = _write_sp, _start, _approach
+
+    @pytest.mark.asyncio
+    async def test_setpoint_rh_started_before_temperature_approach_rh_approach_after(
+            self, tmp_path):
+        run, temp, rh, _ex = _runner([45.0], ON_RH, tmp_path)
+        log: list[tuple] = []
+        self._log_calls(run, temp, rh, log)
+        await run.run()
+
+        head = log[:4]
+        assert head == [("write_sp", 45.0), ("rh_start",),
+                        ("approach", "temperature"), ("approach", "humidity")], log
+        assert rh.setpoint == pytest.approx(ON_RH[0])
+
+    @pytest.mark.asyncio
+    async def test_interrupt_during_temperature_approach_rh_stopped_by_teardown(
+            self, tmp_path):
+        # A Ctrl-C during a multi-hour cool-down is the realistic shape: RH is
+        # already running, and the teardown must stop it like any later failure.
+        run, temp, rh, _ex = _runner([45.0], ON_RH, tmp_path)
+        approach = run._approach
+
+        async def _interrupted(read_pv, target, **kw):
+            if kw["axis"] == "temperature":
+                raise KeyboardInterrupt()
+            return await approach(read_pv, target, **kw)
+
+        run._approach = _interrupted
+        with pytest.raises(KeyboardInterrupt):
+            await run.run()
+
+        assert rh.started is True and rh.stopped is True
+        assert run.restored_ambient is True
+        assert temp.setpoints[-1] == pytest.approx(run.config.ambient_C)

@@ -610,3 +610,69 @@ def test_settle_plan_label_names_the_criterion_and_band(criterion):
 
     assert label.startswith("≤4h, ≥25min, every 4min, ")
     assert label.endswith(f"{criterion} ≤0.05 dec/h")
+
+
+# ── a settle phase starts RH on the ramp (operator ruling 2026-12-14) ──────────
+
+_CAST_C = PhaseSetpoints("cast", temp_setpoint_C=25.0, rh_setpoint_pct=40.0)
+_REST_C = PhaseSetpoints("rest", temp_setpoint_C=25.0, rh_setpoint_pct=22.0)
+_HOLD_C = PhaseSetpoints("hold", temp_setpoint_C=25.0, rh_setpoint_pct=22.0,
+                         approach_timeout_s=10800.0)
+
+
+def _ramp_flags(plan: RunPlan) -> list:
+    return [p.conditions.rh_with_ramp if p.conditions is not None else None
+            for p in plan.phases]
+
+
+def test_run_plan_equilibrate_conditions_marked_rh_with_ramp_others_not():
+    """Only the settle phase: not the cast, not the anneal's own (pre-cure) rest
+    conditions, not a measure phase."""
+    plan = RunPlan((
+        RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE, conditions=_CAST_C),
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, conditions=_REST_C),
+        RunPhase(PhaseKind.EQUILIBRATE, PhaseScope.PER_BATCH, settle=_settle(),
+                 conditions=_HOLD_C),
+        RunPhase(PhaseKind.MEASURE, PhaseScope.PER_BATCH, conditions=_CAST_C),
+    ))
+    assert _ramp_flags(plan) == [False, False, True, False]
+    settle = plan.phases[2].conditions.establish_steps("all")
+    assert [s.method for s in settle] == ["write_sp", "set_setpoint", "start",
+                                          "wait", "wait"]
+    rest = plan.phases[1].conditions.establish_steps("all")
+    assert [(s.instrument, s.method) for s in rest][:2] == [
+        ("temp_controller", "write_sp"), ("temp_controller", "wait")]
+
+
+def test_run_plan_equilibrate_without_anneal_still_marked():
+    """Whatever precedes it: a settle straight after the cast is still a settle."""
+    plan = RunPlan((
+        RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+        RunPhase(PhaseKind.EQUILIBRATE, PhaseScope.PER_SAMPLE, settle=_settle(),
+                 conditions=_HOLD_C),
+    ))
+    assert _ramp_flags(plan) == [None, True]
+
+
+def test_run_plan_non_equilibrate_premarked_conditions_cleared():
+    """Derived from the phase kind on every construction, never carried in."""
+    import dataclasses
+
+    premarked = dataclasses.replace(_HOLD_C, rh_with_ramp=True)
+    plan = RunPlan((
+        RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE, conditions=premarked),
+        RunPhase(PhaseKind.ANNEAL, PhaseScope.PER_BATCH, conditions=premarked),
+        RunPhase(PhaseKind.MEASURE, PhaseScope.PER_BATCH, conditions=premarked),
+    ))
+    assert _ramp_flags(plan) == [False, False, False]
+
+
+def test_run_plan_marking_changes_no_phase_equality():
+    phases = (
+        RunPhase(PhaseKind.FORMULATE, PhaseScope.PER_SAMPLE),
+        RunPhase(PhaseKind.EQUILIBRATE, PhaseScope.PER_BATCH, settle=_settle(),
+                 conditions=_HOLD_C),
+    )
+    plan = RunPlan(phases)
+    assert plan.phases[1].conditions.rh_with_ramp is True
+    assert plan.phases == phases and plan == RunPlan(phases)

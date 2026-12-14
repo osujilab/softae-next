@@ -30,7 +30,7 @@ chosen so that the collapse is mechanical rather than a redesign.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from softae.workflows.workflow_model import WorkflowStep
@@ -143,6 +143,13 @@ class PhaseSetpoints:
     rh_tolerance_pct: float = DEFAULT_RH_TOLERANCE_PCT
     approach_timeout_s: float = DEFAULT_APPROACH_TIMEOUT_S
     rh_approach_timeout_s: float = DEFAULT_RH_APPROACH_TIMEOUT_S
+    #: Start RH control with the temperature command rather than after the
+    #: temperature wait — settle (equilibration) approaches only (operator ruling
+    #: 2026-12-14). Set by :class:`~softae.core.run_plan.RunPlan` on every
+    #: EQUILIBRATE phase and by the adopt path; never read from a spec file. ``compare=False`` because it changes *when* RH is commanded, not
+    #: *what* is commanded: the engine's "already established?" test compares
+    #: setpoints, and a marking must not make an unchanged setpoint re-emit.
+    rh_with_ramp: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -202,6 +209,18 @@ class PhaseSetpoints:
         alone actuates nothing* — ``data/tasks.toml``'s ``rh_start`` says so, and
         a wait before it would poll a stationary reading until it timed out.
         Temperature comes first because the attainable RH floor depends on it.
+
+        **A settle approach is the one exception** (operator ruling 2026-12-14).
+        With ``rh_with_ramp`` set, RH control starts together with the
+        temperature command::
+
+            temp write_sp → rh set_setpoint → rh start → temp wait → rh wait
+
+        so the humidity loop runs while the temperature wait is in effect and the
+        sample spends as much of the approach as possible near the conditions it
+        will be read at. The RH *wait* stays last either way: what depends on
+        temperature is whether the RH *gate* can be met, not when control may
+        begin. Every other approach keeps the order above.
 
         An axis whose setpoint is ``None`` contributes **no steps**, so a phase
         that only sets temperature is two steps and one that drives neither is
@@ -263,11 +282,14 @@ class PhaseSetpoints:
         tags = {"phase": CONDITIONS_PHASE_TAG, "condition": self.name}
         if not wait:
             tags[BASELINE_TAG] = "true"
-        steps: list[WorkflowStep] = []
+        temp_cmd: list[WorkflowStep] = []
+        temp_wait: list[WorkflowStep] = []
+        rh_cmd: list[WorkflowStep] = []
+        rh_wait: list[WorkflowStep] = []
 
         if self.temp_setpoint_C is not None:
             temp_tags = {**tags, "axis": "temperature"}
-            steps.append(WorkflowStep(
+            temp_cmd.append(WorkflowStep(
                 name=f"conditions_{self.name}_temp_sp_{suffix}",
                 instrument=TEMP_INSTRUMENT,
                 method="write_sp",
@@ -285,7 +307,7 @@ class PhaseSetpoints:
                 # timed-out cool-down at the reading reached (within 5 °C) rather
                 # than leaving the stage chasing a setpoint it cannot reach
                 # (temp_wait_commanded_band_spec.md W1, W3).
-                steps.append(WorkflowStep(
+                temp_wait.append(WorkflowStep(
                     name=f"conditions_{self.name}_temp_wait_{suffix}",
                     instrument=TEMP_INSTRUMENT,
                     method="wait",
@@ -299,7 +321,7 @@ class PhaseSetpoints:
 
         if self.rh_setpoint_pct is not None:
             rh_tags = {**tags, "axis": "humidity"}
-            steps.append(WorkflowStep(
+            rh_cmd.append(WorkflowStep(
                 name=f"conditions_{self.name}_rh_sp_{suffix}",
                 instrument=RH_INSTRUMENT,
                 method="set_setpoint",
@@ -307,7 +329,7 @@ class PhaseSetpoints:
                 timeout_s=30.0,
                 tags=rh_tags,
             ))
-            steps.append(WorkflowStep(
+            rh_cmd.append(WorkflowStep(
                 name=f"conditions_{self.name}_rh_start_{suffix}",
                 instrument=RH_INSTRUMENT,
                 method="start",
@@ -316,7 +338,7 @@ class PhaseSetpoints:
                 tags=rh_tags,
             ))
             if wait:
-                steps.append(WorkflowStep(
+                rh_wait.append(WorkflowStep(
                     name=f"conditions_{self.name}_rh_wait_{suffix}",
                     instrument=RH_INSTRUMENT,
                     method="wait",
@@ -328,7 +350,9 @@ class PhaseSetpoints:
                     tags=rh_tags,
                 ))
 
-        return steps
+        if self.rh_with_ramp:
+            return temp_cmd + rh_cmd + temp_wait + rh_wait
+        return temp_cmd + temp_wait + rh_cmd + rh_wait
 
 
 # ── the run-start transcript ─────────────────────────────────────────────────

@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -535,6 +535,32 @@ class RunPhase:
         return name if rest is None else f"{name} → rests at {rest:g} °C"
 
 
+def _mark_settle_conditions(phases: tuple[RunPhase, ...]) -> tuple[RunPhase, ...]:
+    """*phases* with ``conditions.rh_with_ramp`` set exactly on EQUILIBRATE phases.
+
+    Operator ruling 2026-12-14: a settle phase has RH control running while its
+    temperature wait is in effect, so the sample spends as much of the approach
+    as possible near the conditions it will be read at. Every other kind keeps the
+    default order -- including an ANNEAL phase's rest conditions, established
+    *before* the cure, and the FORMULATE / MEASURE phases' own conditions.
+
+    Derived from the phase kind, never read from a file, and recomputed on every
+    construction. The flag is ``compare=False`` on :class:`PhaseSetpoints`, so
+    marking changes no phase's equality and no plan's -- which also means an
+    EQUILIBRATE phase whose setpoints equal the standing ones emits nothing, as
+    before, and so has no order to change.
+    """
+    out = list(phases)
+    for i, phase in enumerate(out):
+        cond = phase.conditions
+        if cond is None:
+            continue
+        settle = phase.kind is PhaseKind.EQUILIBRATE
+        if cond.rh_with_ramp is not settle:
+            out[i] = replace(phase, conditions=replace(cond, rh_with_ramp=settle))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class RunPlan:
     """An ordered sequence of :class:`RunPhase` a deposition run executes."""
@@ -561,6 +587,7 @@ class RunPlan:
                     f"{phase.kind.name} carries a SettlePlan; only EQUILIBRATE "
                     f"terminates on evidence"
                 )
+        object.__setattr__(self, "phases", _mark_settle_conditions(self.phases))
 
     # ── queries ───────────────────────────────────────────────────────────
 

@@ -9,7 +9,15 @@ run A, with the sheet's reference wells kept out of the settle criterion (Q11).
 The operator's own anneal is recorded on run A (:data:`HANDCAST_ANNEAL_EVENT`) and
 carried into run B's anneal record by ``campaign_adopt_plan._anneal_record`` (E1).
 
-The ``run`` route (anneal on the rig) is build step 2 and is absent here.
+On the ``run`` route (build step 2, H9) run A goes on, after registering, to
+command the ANNEAL phase's rest conditions, retract the head if the registered
+belief says lowered, and execute the anneal steps the plan compiled
+(:func:`~softae.core.campaign_handcast_plan.anneal_phase_steps`, a mirror of the
+campaign engine's). The driver's ``anneal_*`` events land in run A's transcript,
+which is where run B's anneal record reads the hold from (E1, source run-record).
+A failure there PARKS (the heater may be at the cure temperature) and no run B
+follows; a failure during registration still does not. The anneal half lives in
+:mod:`softae.core.campaign_handcast_anneal`.
 """
 
 from __future__ import annotations
@@ -25,7 +33,13 @@ from softae.core import campaign_adopt as adopt
 from softae.core.campaign_adopt import _Emitter
 from softae.core.campaign_adopt_plan import HANDCAST_ANNEAL_EVENT
 from softae.core.campaign_events import open_narrator, read_events
-from softae.core.campaign_handcast_plan import HANDCAST_MODE, HandcastPlan
+from softae.core.campaign_handcast_anneal import (  # AnnealFailed re-exported for the CLI
+    ANNEAL_FAILED_EVENT,
+    AnnealFailed,
+    anneal_or_park,
+    parked_by_run_a,
+)
+from softae.core.campaign_handcast_plan import HANDCAST_MODE, ROUTE_RUN, HandcastPlan
 from softae.core.handcast_sheet import ROLE_REFERENCE, HandcastSheet
 
 logger = structlog.get_logger(__name__)
@@ -147,11 +161,11 @@ def _anneal_events(plan: HandcastPlan, env: dict[str, Any], emit: Callable) -> N
              hold_ended_at=anneal.hold_ended_at, stage_temp_sp_C=sp)
 
 
-def _finalise_error(data_store: Any, run_id: str, emit: Callable,
-                    exc: BaseException) -> None:
+def _finalise_error(data_store: Any, run_id: str, emit: Callable, exc: BaseException,
+                    event: str = "handcast_registration_failed") -> None:
     """Close run A ``error`` and say why. Never raises."""
     try:
-        emit("handcast_registration_failed", error=f"{type(exc).__name__}: {exc}"[:300])
+        emit(event, error=f"{type(exc).__name__}: {exc}"[:300])
         if run_id and not (data_store.run_outcome(run_id) or {}).get("finished", True):
             data_store.finish_run(run_id, "error")
     except Exception:
@@ -161,12 +175,14 @@ def _finalise_error(data_store: Any, run_id: str, emit: Callable,
 async def run_handcast_register(plan: HandcastPlan, *, manager: Any, data_store: Any,
                                 on_event: Callable[[dict[str, Any]], Any] | None = None
                                 ) -> str:
-    """Run A on a CONNECTED manager (measure route): register, record, finish ``done``.
+    """Run A on a CONNECTED manager: register, record, (route ``run``) anneal, ``done``.
 
-    Run A writes records and moves nothing, so a failure here does NOT park: a
-    safe-park would change heater, lamp and valve state on a rig whose conditions
-    the operator set by hand. The row is finalised ``error``, the failure is an
-    event, and :class:`RegistrationFailed` is raised.
+    Registration writes records and moves nothing, so a failure there does NOT
+    park: a safe-park would change heater, lamp and valve state on a rig whose
+    conditions the operator set by hand. The row is finalised ``error``, the
+    failure is an event, and :class:`RegistrationFailed` is raised. A failure in the
+    anneal (route ``run``) has moved the rig: it parks, finalises ``error`` and
+    raises :class:`AnnealFailed`.
     """
     from softae.core.conditions_capture import read_environment
     from softae.core.run_lock import held_run_lock, retitle_run_lock, rig_is_simulated
@@ -195,14 +211,22 @@ async def run_handcast_register(plan: HandcastPlan, *, manager: Any, data_store:
         _register_wells(plan, data_store, run_id, emit)
         _record_thickness_plan(plan, data_store, run_id)
         _anneal_events(plan, env, emit)
+        if plan.route == ROUTE_RUN:
+            await anneal_or_park(plan, manager=manager, data_store=data_store,
+                                 run_id=run_id, emit=emit)
         data_store.finish_run(run_id, "done")
         emit("run_finished", run_id=run_id, status="done", n_wells=len(plan.wells))
         return run_id
+    except AnnealFailed as exc:
+        _finalise_error(data_store, run_id, emit, exc.__cause__ or exc, ANNEAL_FAILED_EVENT)
+        raise
     except Exception as exc:
         _finalise_error(data_store, run_id, emit, exc)
         raise RegistrationFailed(run_id, exc) from exc
-    except BaseException as exc:            # an interrupt: recorded, never parked here
-        _finalise_error(data_store, run_id, emit, exc)
+    except BaseException as exc:            # an interrupt: recorded; parked only if annealing
+        _finalise_error(data_store, run_id, emit, exc,
+                        ANNEAL_FAILED_EVENT if parked_by_run_a(exc) else
+                        "handcast_registration_failed")
         raise
     finally:
         if emit.narrator is not None:
@@ -251,10 +275,18 @@ async def run_read(sheet: HandcastSheet, adoption: Any, *, manager: Any, data_st
         sleep=sleep, now=now, settle_exclude=sheet.reference_channels)
 
 
+class HandcastReadRefused(adopt.AdoptionRefused):
+    """Run A registered the wells, but run B's plan refused; ``read`` finishes later."""
+
+    def __init__(self, run_a: str, adoption: Any) -> None:
+        super().__init__("; ".join(adoption.refusals))
+        self.run_a, self.adoption = run_a, adoption
+
+
 async def run_handcast(plan: HandcastPlan, *, manager: Any, data_store: Any,
                        on_event: Callable | None = None, sleep: Any = None,
                        now: Any = None) -> HandcastResult:
-    """``measure``: run A, then run B. A run-B plan refusal raises after run A is ``done``."""
+    """Run A (on the plan's route), then run B. A run-B plan refusal raises after run A."""
     run_a = await run_handcast_register(plan, manager=manager, data_store=data_store,
                                         on_event=on_event)
     adoption = plan_read(plan.sheet, data_store, run_a)
@@ -265,9 +297,12 @@ async def run_handcast(plan: HandcastPlan, *, manager: Any, data_store: Any,
     return HandcastResult(run_a=run_a, adoption=result)
 
 
-class HandcastReadRefused(adopt.AdoptionRefused):
-    """Run A registered the wells, but run B's plan refused; ``read`` finishes later."""
-
-    def __init__(self, run_a: str, adoption: Any) -> None:
-        super().__init__("; ".join(adoption.refusals))
-        self.run_a, self.adoption = run_a, adoption
+async def run_handcast_full(plan: HandcastPlan, *, manager: Any, data_store: Any,
+                            on_event: Callable | None = None, sleep: Any = None,
+                            now: Any = None) -> HandcastResult:
+    """``run``: run A registers AND anneals, then run B reads. Refuses a measure plan."""
+    if plan.route != ROUTE_RUN:
+        raise adopt.AdoptionRefused(f"run_handcast_full needs a {ROUTE_RUN!r} plan, "
+                                    f"got {plan.route!r}")
+    return await run_handcast(plan, manager=manager, data_store=data_store,
+                              on_event=on_event, sleep=sleep, now=now)

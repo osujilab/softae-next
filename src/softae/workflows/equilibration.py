@@ -2106,6 +2106,14 @@ class EquilibrationRun:
         # what the chamber might be sitting at.
         self.last_commanded_C = float(temperature_C)
         await asyncio.to_thread(temp_ctl.write_sp, temperature_C, 0)
+        # RH control runs WHILE the temperature approach is in effect (operator
+        # ruling 2026-12-14), so the films spend as much of the approach as
+        # possible near the humidity they are read at. Only the RH *approach*
+        # (the gate) waits for temperature, because the attainable RH floor
+        # moves with it. `_rh_started_by_run` is set the moment `start` lands,
+        # so a temperature approach that raises still has teardown stop RH.
+        if rh_ctl is not None:
+            await self._start_rh(rh_ctl)
         t_approach = await self._approach(
             temp_ctl.get_pv, temperature_C, axis="temperature",
             instrument=cfg.temp_instrument, tolerance=cfg.tolerance_C,
@@ -2116,7 +2124,6 @@ class EquilibrationRun:
 
         rh_approach = None
         if rh_ctl is not None:
-            await self._start_rh(rh_ctl)
             rh_approach = await self._approach(
                 rh_ctl.get_H, cfg.rh_setpoint_pct, axis="humidity",
                 instrument=cfg.rh_instrument, tolerance=cfg.rh_tolerance_pct,

@@ -95,13 +95,16 @@ def _settings(**kw) -> PurgeSettings:
 
 
 def _due_runner(manager, *, settings=None, waste=None, park=None, at_rest=True,
-                activity=None):
+                activity=None, rest_head="down"):
+    """A runner with a purge due. ``rest_head`` is pinned, never read from the
+    shipped config: these tests are about the lowered rest, and the raised one
+    (``"up"``) is covered in ``test_rest_head_flag``."""
     clock = _Clock()
     sched = PurgeScheduler(settings or _settings(), now=clock)
     clock.t = 1000.0                      # past the interval → due
     runner = PurgeRunner(manager, sched, waste_ledger=waste, park_reason=park,
                          idle_rest=IdleRestState(at_rest), activity=activity,
-                         flush_xy=FLUSH)
+                         flush_xy=FLUSH, rest_head=rest_head)
     return runner, sched, clock
 
 
@@ -335,10 +338,16 @@ class TestActuating:
 # ── Idle rest ────────────────────────────────────────────────────────────────
 
 class TestIdleRest:
+    """The lowered rest (``rest_head="down"``), pinned on every entry so the
+    shipped config cannot turn these into tests of the raised rest — under which
+    a failed move or a parked rig would pass without ever being reached. The
+    raised rest is covered in ``test_rest_head_flag``."""
+
     def test_entering_moves_to_flush_and_lowers_the_head(self):
         syringe, stage = _Syringe(head_up=True), _Stage()
 
-        result = enter_idle_rest(_Manager(syringe, stage), flush_xy=(-50.0, 50.0))
+        result = enter_idle_rest(_Manager(syringe, stage), flush_xy=(-50.0, 50.0),
+                                 rest_head="down")
 
         assert result.entered
         assert stage.moves == [(-50.0, 50.0)]
@@ -350,7 +359,7 @@ class TestIdleRest:
 
         result = enter_idle_rest(
             _Manager(syringe, stage), park_reason=lambda: "hard fault",
-            flush_xy=(-50.0, 50.0))
+            flush_xy=(-50.0, 50.0), rest_head="down")
 
         assert not result.entered
         assert "parked" in result.reason
@@ -365,7 +374,8 @@ class TestIdleRest:
 
         syringe = _Syringe(head_up=True)
         result = enter_idle_rest(
-            _Manager(syringe, _BadStage()), flush_xy=(-50.0, 50.0))
+            _Manager(syringe, _BadStage()), flush_xy=(-50.0, 50.0),
+            rest_head="down")
 
         assert not result.entered
         assert syringe.is_head_up() is True
@@ -379,7 +389,8 @@ class TestIdleRest:
         state = IdleRestState()
         manager = _Manager(_Syringe(head_up=True), _Stage())
 
-        enter_idle_rest(manager, state=state, flush_xy=(-50.0, 50.0))
+        enter_idle_rest(manager, state=state, flush_xy=(-50.0, 50.0),
+                        rest_head="down")
         assert state.at_rest is True
 
         leave_idle_rest(manager, state=state)
@@ -393,7 +404,7 @@ class TestIdleRest:
 
         state = IdleRestState()
         enter_idle_rest(_Manager(_Syringe(head_up=True), _BadStage()),
-                        state=state, flush_xy=(-50.0, 50.0))
+                        state=state, flush_xy=(-50.0, 50.0), rest_head="down")
         assert state.at_rest is False
 
     def test_a_failed_retract_still_clears_the_flag(self):
@@ -414,7 +425,7 @@ class TestIdleRest:
         state = IdleRestState()
         enter_idle_rest(_Manager(_Syringe(head_up=True), _Stage()),
                         park_reason=lambda: "hard fault", state=state,
-                        flush_xy=(-50.0, 50.0))
+                        flush_xy=(-50.0, 50.0), rest_head="down")
         assert state.at_rest is False
 
     def test_leaving_reports_failure_rather_than_raising(self):

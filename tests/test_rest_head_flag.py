@@ -46,7 +46,9 @@ WELL = (43.5, 50.0)
 def rest_head_config(monkeypatch):
     """Return a setter that makes ``loader.load()`` report a ``[purge] rest_head``.
 
-    ``_ABSENT`` removes the key, which is the pre-flag file shape.
+    ``_ABSENT`` removes the key, which is the pre-flag file shape. Imported by
+    name into the compile tests (deposition recipe, plan structure) so they pin
+    the pose they assert rather than inheriting the shipped one.
     """
     base = copy.deepcopy(loader.load())
 
@@ -165,10 +167,14 @@ def test_load_purge_settings_rest_head_not_a_rig_state_override(rest_head_config
     assert load_purge_settings(_Store()).rest_head == "down"
 
 
-def test_shipped_config_rest_head_is_down():
+def test_shipped_config_rest_head_is_up():
+    """The one test that pins the SHIPPED pose (operator ruling 2026-12-14, after
+    5de26a6). Every behavioural test pins the pose it is about instead, so a
+    future flip of this value fails here and nowhere else.
+    """
     shipped = Path(loader.__file__).resolve().parents[3] / "softae_config.toml"
     doc = tomllib.loads(shipped.read_text(encoding="utf-8"))
-    assert doc["purge"]["rest_head"] == "down"
+    assert doc["purge"]["rest_head"] == "up"
 
 
 # ── R2/R3: the compiled anneal ───────────────────────────────────────────────

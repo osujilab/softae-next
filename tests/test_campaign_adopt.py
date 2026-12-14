@@ -669,3 +669,31 @@ def test_cli_parser_head_flags_absent():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["run", "s.toml", "--project", "p", "--run", "r",
                                        "--head-up"])
+
+
+# ── RH on the ramp (operator ruling 2026-12-14) ──────────────────────────────
+
+def test_establish_conditions_unmarked_conditions_rh_started_before_temp_wait(monkeypatch):
+    """Run B's cool-down always follows a cure, so the adopt path marks it itself:
+    conditions handed over UNMARKED (as from a plan with no anneal phase) still
+    start RH with the temperature command, and the RH wait stays last."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from softae.core.phase_setpoints import PhaseSetpoints
+
+    ran: list[tuple[str, str]] = []
+
+    async def _capture(manager, data_store, run_id, wf):
+        ran.extend((s.instrument, s.method) for s in wf.setup)
+        return {}
+
+    monkeypatch.setattr(core, "_run_workflow", _capture)
+    cond = PhaseSetpoints("equilibrate", temp_setpoint_C=25.0, rh_setpoint_pct=22.0)
+    assert cond.rh_with_ramp is False
+    asyncio.run(core._establish_conditions(
+        SimpleNamespace(conditions=cond), SimpleNamespace(name="adopt_test"),
+        manager=None, data_store=None, run_id="r", emit=lambda *a, **k: None))
+    assert ran == [("temp_controller", "write_sp"), ("rh_controller", "set_setpoint"),
+                   ("rh_controller", "start"), ("temp_controller", "wait"),
+                   ("rh_controller", "wait")]

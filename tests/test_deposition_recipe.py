@@ -19,6 +19,10 @@ from softae.core.deposition_recipe import (
 )
 from softae.workflows.workflow_model import WorkflowStep
 from softae.core.task_catalog import Task, TaskCatalog
+# Bound, not redefined: the anneal-bracket tests below pin `[purge] rest_head`
+# explicitly instead of inheriting whatever the shipped config says. They are
+# about the "down" bracket; the "up" compile is covered in test_rest_head_flag.
+from tests.test_rest_head_flag import rest_head_config  # noqa: F401
 
 PCB = {"grid": [8, 4], "spacing_mm": [10, 10]}
 
@@ -280,7 +284,8 @@ def test_default_run_plan_interleaves_deposit_and_eis_per_channel():
     assert wf.metadata["deferred_measurement"] is False
 
 
-def test_pointwise_anneal_interleaves_per_channel():
+def test_pointwise_anneal_interleaves_per_channel(rest_head_config):
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21], {21: [10.0, 30.0, 0.0]},
                      RunPlan.pointwise(anneal=True))
     names = [s.name for s in wf.setup]
@@ -297,7 +302,8 @@ def test_pointwise_anneal_interleaves_per_channel():
     assert anneal.tags["channel"] == "21"
 
 
-def test_two_phase_pointwise_anneal_order():
+def test_two_phase_pointwise_anneal_order(rest_head_config):
+    rest_head_config("down")
     wf = _build_plan("two_phase", [21], {21: [10.0, 30.0, 0.0]},
                      RunPlan.pointwise(anneal=True))
     names = [s.name for s in wf.setup]
@@ -307,7 +313,8 @@ def test_two_phase_pointwise_anneal_order():
                      "measure_eis_ch21"]
 
 
-def test_batch_formulate_all_then_anneal_all_then_measure_all():
+def test_batch_formulate_all_then_anneal_all_then_measure_all(rest_head_config):
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21, 22], {21: [10.0, 30.0, 0.0], 22: [5.0, 5.0, 5.0]},
                      RunPlan.batch(anneal=True))
     names = [s.name for s in wf.setup]
@@ -322,12 +329,13 @@ def test_batch_formulate_all_then_anneal_all_then_measure_all():
     assert wf.metadata["deferred_measurement"] is True
 
 
-def test_the_anneal_bracket_parks_the_tip_in_the_flush_basin():
+def test_the_anneal_bracket_parks_the_tip_in_the_flush_basin(rest_head_config):
     """The hold is the longest stretch of a run; the tip must not sit in air.
 
     It is also the only stretch where no pump moves *and* where a purge costs
     nothing, which is why the rig is parked exactly where it purges.
     """
+    rest_head_config("down")
     from softae.core.deposition_steps import deposition_positions
 
     wf = _build_plan("single_drop", [21], {21: [10.0, 30.0, 0.0]},
@@ -344,8 +352,9 @@ def test_the_anneal_bracket_parks_the_tip_in_the_flush_basin():
     assert by_name["anneal_leave_rest_ch21"].method == "head_retract"
 
 
-def test_the_bracket_travels_before_it_lowers():
+def test_the_bracket_travels_before_it_lowers(rest_head_config):
     """Reversed, the move would be refused by the head guard."""
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21], {21: [1.0, 1.0, 1.0]},
                      RunPlan.pointwise(anneal=True))
     names = [s.name for s in wf.setup]
@@ -446,7 +455,8 @@ def _condition_names(wf) -> list[str]:
     return [s.name for s in wf.setup if s.tags.get("phase") == "conditions"]
 
 
-def test_conditions_emitted_at_each_boundary_in_phase_order():
+def test_conditions_emitted_at_each_boundary_in_phase_order(rest_head_config):
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21, 22], {21: [1, 1, 1], 22: [2, 2, 2]},
                      _batch_plan_with_conditions())
     names = [s.name for s in wf.setup]
@@ -462,8 +472,8 @@ def test_conditions_emitted_at_each_boundary_in_phase_order():
         "conditions_curing_rh_wait_all",
         "anneal_to_flush_all", "anneal_rest_all",
         "anneal_all", "anneal_leave_rest_all",
-        "conditions_holding_temp_sp_all", "conditions_holding_temp_wait_all",
-        "conditions_holding_rh_sp_all", "conditions_holding_rh_start_all",
+        "conditions_holding_temp_sp_all", "conditions_holding_rh_sp_all",
+        "conditions_holding_rh_start_all", "conditions_holding_temp_wait_all",
         "conditions_holding_rh_wait_all",
         "measure_eis_ch21", "measure_eis_ch22",
     ]
@@ -530,19 +540,20 @@ def test_conditions_same_name_different_setpoints_get_distinct_step_names():
     assert len(names) == len(set(names))
 
 
-def test_equilibrate_per_batch_emits_its_conditions_and_no_measurement_steps():
+def test_equilibrate_per_batch_emits_its_conditions_and_no_measurement_steps(rest_head_config):
     """The phase terminates on evidence, so the engine lays out no steps for it.
 
     Everything after the cure is asserted, not just the window before the first
     measure step: an arm that wrongly emitted a sweep of its own would sit
     *inside* that window and move the boundary with it.
     """
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21, 22], {21: [1, 1, 1], 22: [2, 2, 2]},
                      _batch_plan_with_conditions())
     names = [s.name for s in wf.setup]
     assert names[names.index("anneal_leave_rest_all") + 1:] == [
-        "conditions_holding_temp_sp_all", "conditions_holding_temp_wait_all",
-        "conditions_holding_rh_sp_all", "conditions_holding_rh_start_all",
+        "conditions_holding_temp_sp_all", "conditions_holding_rh_sp_all",
+        "conditions_holding_rh_start_all", "conditions_holding_temp_wait_all",
         "conditions_holding_rh_wait_all",
         "measure_eis_ch21", "measure_eis_ch22",
     ]
@@ -559,8 +570,8 @@ def test_equilibrate_per_sample_emits_its_conditions_and_no_measurement_steps():
     names = [s.name for s in wf.setup]
     assert names == [
         "startup_flush", "deposit_ch21",
-        "conditions_holding_temp_sp_ch21", "conditions_holding_temp_wait_ch21",
-        "conditions_holding_rh_sp_ch21", "conditions_holding_rh_start_ch21",
+        "conditions_holding_temp_sp_ch21", "conditions_holding_rh_sp_ch21",
+        "conditions_holding_rh_start_ch21", "conditions_holding_temp_wait_ch21",
         "conditions_holding_rh_wait_ch21",
         "measure_eis_ch21",
     ]
@@ -578,7 +589,7 @@ def test_equilibrate_without_conditions_emits_nothing_at_all():
         "startup_flush", "deposit_ch21", "measure_eis_ch21"]
 
 
-def test_conditions_free_plan_emits_the_pre_conditions_workflow_unchanged():
+def test_conditions_free_plan_emits_the_pre_conditions_workflow_unchanged(rest_head_config):
     """Byte-identity pin: a plan with no `conditions` is untouched by B1.
 
     The full ordered shape of every step — name, instrument, method, tags — plus
@@ -586,6 +597,7 @@ def test_conditions_free_plan_emits_the_pre_conditions_workflow_unchanged():
     pinned by the recipe tests above and are not reachable from the conditions
     walk, which only ever *appends* steps.
     """
+    rest_head_config("down")
     wf = _build_plan("single_drop", [21, 22],
                      {21: [10.0, 30.0, 0.0], 22: [5.0, 5.0, 5.0]},
                      RunPlan.batch(anneal=True))

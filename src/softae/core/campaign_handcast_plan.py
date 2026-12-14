@@ -1,9 +1,11 @@
-"""The read-only half of ``softae-campaign-handcast``: what ``measure`` would do.
+"""The read-only half of ``softae-campaign-handcast``: what ``measure`` or ``run`` would do.
 
-``docs/SubAgent docs/handcast_adopt_spec.md`` §3 H1-H4 (rulings 2026-12-14).
-:func:`plan_handcast` opens no instrument and writes nothing; both ``plan`` and
-``measure`` call it before anything is asked or touched. The run half is
-:mod:`softae.core.campaign_handcast`.
+``docs/SubAgent docs/handcast_adopt_spec.md`` §3 H1-H4, H9 (rulings 2026-12-14).
+:func:`plan_handcast` opens no instrument and writes nothing; ``plan``, ``measure``
+and ``run`` call it before anything is asked or touched. On the ``run`` route it
+also compiles the anneal steps (:func:`anneal_phase_steps`, a MIRROR of the
+campaign engine's), so the page shows exactly what run A will execute. The run
+half is :mod:`softae.core.campaign_handcast`.
 """
 
 from __future__ import annotations
@@ -45,6 +47,11 @@ class HandcastPlan:
     refusals: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     objective: str | None = None
+    #: Route ``run`` only: the spec's ANNEAL phase, the steps compiled from it, and
+    #: the ``[purge] rest_head`` they were compiled under (read once, here).
+    anneal_phase: Any = None
+    anneal_steps: tuple[Any, ...] = ()
+    rest_head: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -92,12 +99,31 @@ class HandcastPlan:
                         f"{self.confound.correlation:+.3f}, {self.confound.verdict}")
         return rows
 
+    def _run_a_lines(self) -> list[str]:
+        if self.route != ROUTE_RUN:
+            anneal = self.sheet.anneal
+            return ["Run A (registration): occupancy, formulations (no pump volumes), "
+                    "suggestion + well_cast events; NO anneal, NO motion, NO dispense",
+                    f"   anneal (operator-reported, NOT performed): "
+                    f"{anneal.describe() if anneal else 'not stated'}"]
+        rp, lines = self.anneal_phase, ["Run A (registration, then ANNEAL ON THE RIG): "
+                                        "occupancy, formulations (no pump volumes), "
+                                        "suggestion + well_cast events, then"]
+        if rp is not None and rp.conditions is not None:
+            lines.append(f"   rest conditions {rp.conditions.label()}: written and waited "
+                         "for first; the anneal restores them when its hold ends")
+        lines.append("   head retracted if the registered belief says lowered")
+        for step in self.anneal_steps:
+            p = step.params
+            what = (f"{p.get('target_temp_C')} C, hold {p.get('hold_time_s')} s, ramp "
+                    f"{p.get('ramp_rate_C_per_min')} C/min, timeout {step.timeout_s:g} s"
+                    if step.method == "anneal" else "")
+            lines.append(f"   {step.name}: {step.instrument}.{step.method} {what}".rstrip())
+        lines.append(f"   head rests '{self.rest_head}' during the hold ([purge] rest_head)")
+        return lines
+
     def _sequence_lines(self) -> list[str]:
-        s, lines = self.sheet, []
-        lines.append("Run A (registration): occupancy, formulations (no pump volumes), "
-                     "suggestion + well_cast events; NO anneal, NO motion, NO dispense")
-        lines.append(f"   anneal (operator-reported, NOT performed): "
-                     f"{s.anneal.describe() if s.anneal else 'not stated'}")
+        lines = self._run_a_lines()
         c, st = self.conditions, self.settle
         lines.append("Run B (adopt read of run A): conditions "
                      + (c.label() if c is not None else "none driven")
@@ -143,11 +169,99 @@ def _board_refusals(sheet: HandcastSheet, data_store: Any, channels: list[int]) 
 def _route_refusals(sheet: HandcastSheet, route: str) -> tuple[list[str], list[str]]:
     if route == ROUTE_MEASURE:
         return [], ([] if sheet.anneal else [_NO_ANNEAL])
-    out = ["the `run` route (anneal on the rig) is not built yet (build step 2)"]
+    if route != ROUTE_RUN:
+        return [f"unknown route {route!r} (expected {ROUTE_MEASURE!r} or {ROUTE_RUN!r})"], []
     if sheet.anneal is not None:
-        out.append("the file declares a manual anneal ([handcast.anneal]); `run` would "
-                   "cure the board a second time — use `measure` (ruling Q13)")
-    return out, []
+        return ["the file declares a manual anneal ([handcast.anneal]); `run` would cure "
+                "the board a second time — use `measure` (ruling Q13)"], []
+    return [], []
+
+
+def resolve_rest_head() -> str:
+    """``[purge] rest_head``; an invalid value refuses. MIRRORS the engine's ``_rest_head``."""
+    from softae.core.deposition_recipe import PlanCompileError
+    from softae.core.purge import purge_settings
+
+    try:
+        return purge_settings().rest_head
+    except ValueError as exc:
+        raise PlanCompileError(
+            f"cannot decide where the head rests during the anneal: {exc}") from exc
+
+
+def anneal_phase_steps(rp: Any, catalog: Any, rest_head: str) -> list[Any]:
+    """The whole-plate anneal steps for ANNEAL phase *rp*.
+
+    MIRRORS ``deposition_recipe._anneal_steps(rp, None)``, a closure inside
+    ``build_recipe_deposition_workflow`` that cannot be imported (D2 lifts it to a
+    public function and this mirror goes). The order is the engine's and is the
+    safety claim: the run's cure overrides are written BEFORE the ceiling is derived
+    from them. ``rest_head == "up"`` emits the anneal alone; otherwise the hold is
+    bracketed by travel to the flush basin + head descend, and a trailing retract.
+    ``tests/test_handcast_anneal_mirror.py`` pins this to the engine's compile.
+    """
+    from softae.core.deposition_recipe import (
+        PlanCompileError,
+        _require_task,
+        anneal_timeout_s,
+        warn_if_resting_at_the_cure_temperature,
+    )
+    from softae.core.deposition_steps import deposition_positions
+    from softae.workflows.workflow_model import WorkflowStep
+
+    if not rp.anneal_task:
+        raise PlanCompileError(
+            "the ANNEAL phase over the whole plate names no task, so nothing would "
+            "hold the plate at temperature — refusing to compile a cure that would "
+            "silently not happen")
+    step = _require_task(catalog, rp.anneal_task,
+                         phase="anneal phase over the whole plate").to_step("anneal_all")
+    step = step.with_params(**rp.cure_overrides())
+    step = step.with_timeout(anneal_timeout_s(step.params, step.timeout_s))
+    warn_if_resting_at_the_cure_temperature(rp, step, None)
+    tags = {"phase": "anneal"}
+    if rest_head == "up":
+        return [step.with_tags(**tags, purge_window="concurrent")]
+    flush = deposition_positions().flush
+    return [
+        WorkflowStep(name="anneal_to_flush_all", instrument="stage", method="move_to",
+                     params={"x": flush[0], "y": flush[1]}).with_tags(**tags),
+        WorkflowStep(name="anneal_rest_all", instrument="syringe", method="head_descend",
+                     params={}).with_tags(**tags),
+        step.with_tags(**tags, purge_window="concurrent"),
+        WorkflowStep(name="anneal_leave_rest_all", instrument="syringe",
+                     method="head_retract", params={}).with_tags(**tags),
+    ]
+
+
+def _anneal_plan(spec: Any, tasks: Any) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Route ``run``, H3: one ANNEAL phase, a catalogued task, rest conditions; compiled."""
+    from softae.core.deposition_recipe import PlanCompileError
+    from softae.core.run_plan import PhaseKind, PhaseScope
+
+    run_plan = getattr(spec, "run_plan", None)
+    phases = [p for p in (run_plan.phases if run_plan else ()) if p.kind is PhaseKind.ANNEAL]
+    if len(phases) != 1:
+        return {}, [f"the `run` route needs exactly one ANNEAL phase in [spec] run_plan; "
+                    f"it has {len(phases)}"], []
+    rp, refusals, warnings = phases[0], [], []
+    if rp.conditions is None:
+        refusals.append("the ANNEAL phase names no rest conditions: the anneal restores "
+                        "the setpoint it finds, which would be whatever the stage holds "
+                        "at launch")
+    if rp.scope is not PhaseScope.PER_BATCH:
+        warnings.append("the ANNEAL phase is per-sample; a hand cast is annealed once, "
+                        "over the whole plate")
+    if tasks is None:
+        return {"anneal_phase": rp}, refusals + ["the task catalog cannot be read, so the "
+                                                 "anneal task cannot be resolved"], warnings
+    try:
+        rest_head = resolve_rest_head()
+        steps = tuple(anneal_phase_steps(rp, tasks, rest_head))
+    except PlanCompileError as exc:
+        return {"anneal_phase": rp}, refusals + [str(exc)], warnings
+    return ({"anneal_phase": rp, "anneal_steps": steps, "rest_head": rest_head},
+            refusals, warnings)
 
 
 def _read_settings(spec: Any) -> tuple[Any, Any, list[str]]:
@@ -189,16 +303,24 @@ def _confounding(wells: tuple[HandcastWell, ...]) -> Any:
     return detect_confounding([w.electrode for w in sample], [w.target_um for w in sample])
 
 
-def handcast_final_check(spec: Any, data_store: Any, source: str | None = None) -> Any:
-    """``build_final_check`` narrowed to the sections that fit a hand cast (BLOCKs kept)."""
+def load_tasks() -> Any:
+    """The task catalog, or ``None`` when it cannot be read (as ``softae-campaign``)."""
     from softae.config import loader
-    from softae.core.final_check import FinalCheck, build_final_check
     from softae.core.task_catalog import TaskCatalog
 
-    try:                       # as `softae-campaign`: an unreadable catalog costs a row
-        tasks = TaskCatalog.load_toml(loader.tasks_toml_path())
-    except Exception:  # noqa: BLE001
-        tasks = None
+    try:
+        return TaskCatalog.load_toml(loader.tasks_toml_path())
+    except Exception:  # noqa: BLE001 - an unreadable catalog costs a row, not the page
+        return None
+
+
+def handcast_final_check(spec: Any, data_store: Any, source: str | None = None,
+                         tasks: Any = None) -> Any:
+    """``build_final_check`` narrowed to the sections that fit a hand cast (BLOCKs kept)."""
+    from softae.core.final_check import FinalCheck, build_final_check
+
+    if tasks is None:
+        tasks = load_tasks()
     full = build_final_check(spec, data_store=data_store, source=source, task_catalog=tasks)
     return FinalCheck(title=full.title, sections=tuple(
         s for s in full.sections if s.title in FINAL_CHECK_SECTIONS))
@@ -206,10 +328,11 @@ def handcast_final_check(spec: Any, data_store: Any, source: str | None = None) 
 
 def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_MEASURE,
                   now: datetime | None = None, chem: Any = None,
-                  sols: Any = None) -> HandcastPlan:
-    """H1-H4: everything ``measure`` would do, decided from the sheet and the store.
+                  sols: Any = None, tasks: Any = None) -> HandcastPlan:
+    """H1-H4: everything ``measure`` or ``run`` would do, from the sheet and the store.
 
     **Writes nothing, opens nothing.** Every problem is a refusal on one page.
+    *tasks* is the task catalog (loaded from ``data/tasks.toml`` when omitted).
     """
     from softae.core.anneal_override import cure_setpoint_limits
     from softae.core.campaign_adopt_plan import measure_conditions
@@ -224,6 +347,13 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
     refusals += list(res.refusals)
     route_refusals, warnings = _route_refusals(sheet, route)
     refusals += route_refusals
+    if tasks is None:
+        tasks = load_tasks()
+    anneal: dict[str, Any] = {}
+    if route == ROUTE_RUN:
+        anneal, anneal_refusals, anneal_warnings = _anneal_plan(spec, tasks)
+        refusals += anneal_refusals
+        warnings += anneal_warnings
     refusals += _board_refusals(sheet, data_store, sheet.electrodes)
     settle, production, read_refusals = _read_settings(spec)
     refusals += read_refusals
@@ -240,5 +370,5 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
         route=route, sheet=sheet, wells=res.wells, labels=res.labels,
         board_id=sheet.board_id, settle=settle, production_measurement=production,
         conditions=measure_conditions(spec), confound=confound,
-        final_check=handcast_final_check(spec, data_store, str(sheet.path)),
-        refusals=tuple(refusals), warnings=tuple(warnings), objective=objective)
+        final_check=handcast_final_check(spec, data_store, str(sheet.path), tasks),
+        refusals=tuple(refusals), warnings=tuple(warnings), objective=objective, **anneal)

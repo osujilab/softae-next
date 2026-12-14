@@ -227,3 +227,32 @@ def make_board(store: Any, *, board_id: int = BOARD, label: str = LABEL) -> int:
     claim_label(store._conn, label, "SoftAE_EIS_4Stripe")
     store._conn.commit()
     return advance_and_assign(store, label, board_id)
+
+
+def anneal_task_catalog() -> Any:
+    """A task catalog holding the sheet's cure (``anneal_95C_2h``, as data/tasks.toml
+    carried it on 2026-12-14) and a short task whose hand-set ceiling a long hold outgrows."""
+    from softae.core.task_catalog import Task, TaskCatalog
+
+    cat = TaskCatalog()
+    cat.add(Task(name="anneal_95C_2h", instrument="temp_controller", method="anneal",
+                 timeout_s=10200.0,
+                 params={"target_temp_C": 95, "hold_time_s": 7200,
+                         "ramp_rate_C_per_min": 4, "tolerance": 1.0}))
+    cat.add(Task(name="anneal_150C_5min", instrument="temp_controller", method="anneal",
+                 timeout_s=600.0,
+                 params={"target_temp_C": 150, "hold_time_s": 300,
+                         "ramp_rate_C_per_min": 300, "tolerance": 1.0}))
+    return cat
+
+
+def pin_rest_head(monkeypatch: Any, value: str) -> None:
+    """Make ``loader.load()`` report ``[purge] rest_head = value`` for one test, so a
+    compile asserts the pose it names rather than inheriting the shipped one."""
+    import copy
+
+    from softae.config import loader
+
+    cfg = copy.deepcopy(loader.load())
+    cfg.setdefault("purge", {})["rest_head"] = value
+    monkeypatch.setattr(loader, "load", lambda *a, **k: cfg)

@@ -364,8 +364,18 @@ class AsyncRHController(BaseInstrument):
         logger.info("rh_pid_loop_stopped", exit_duty=exit_duty)
 
     def _start_pid_loop(self) -> None:
+        """Start a fresh PID thread; a no-op (and no reset) if one is running.
+
+        The PID is reset here because the one instance outlives every loop:
+        simple-pid integrates ``Ki*error*dt`` with ``dt`` measured from its last
+        call (or from construction at ``connect``), so without a reset the first
+        tick of a new loop integrates the whole idle gap and inherits the last
+        session's integral — the valve starts on a rail (2026-12-14 finding).
+        """
         if self._running:
             return
+        if self._pid is not None:
+            self._pid.reset()
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._pid_loop, daemon=True)
         self._thread.start()

@@ -422,3 +422,52 @@ def test_first_phase_axes_reports_each_driven_axis_separately():
         "formulate", PhaseSetpoints("damp", rh_setpoint_pct=0.0)))) == ["humidity"]
     assert first_phase_axes(_Plan()) == []
     assert first_phase_axes(None) == []
+
+
+# ── RH on the ramp: settle approaches (operator ruling 2026-12-14) ───────
+
+def test_phase_setpoints_rh_with_ramp_starts_rh_before_the_temp_wait():
+    """Both axes commanded before either wait; the RH wait stays LAST."""
+    sp = PhaseSetpoints("settle", temp_setpoint_C=25.0, rh_setpoint_pct=22.0,
+                        rh_with_ramp=True)
+    assert _by_method(sp.establish_steps("all")) == [
+        ("temp_controller", "write_sp"),
+        ("rh_controller", "set_setpoint"),
+        ("rh_controller", "start"),
+        ("temp_controller", "wait"),
+        ("rh_controller", "wait"),
+    ]
+
+
+def test_phase_setpoints_rh_with_ramp_moves_steps_never_changes_them():
+    """Same five rows as the default -- name, params, ceiling, tags -- reordered only."""
+    import dataclasses
+
+    marked = dataclasses.replace(_tuned(), rh_with_ramp=True)
+    assert sorted(_rows(marked.establish_steps("ch3")), key=repr) == sorted(
+        _HEAD_ESTABLISH_STEPS, key=repr)
+
+
+def test_phase_setpoints_rh_with_ramp_default_false_keeps_temperature_first():
+    assert PhaseSetpoints("x").rh_with_ramp is False
+    assert _rows(_tuned().establish_steps("ch3")) == _HEAD_ESTABLISH_STEPS
+
+
+def test_phase_setpoints_rh_with_ramp_single_axis_and_command_steps_unchanged():
+    """With one axis, or with no waits, there is nothing to reorder."""
+    import dataclasses
+
+    for sp in (PhaseSetpoints("t", temp_setpoint_C=25.0),
+               PhaseSetpoints("h", rh_setpoint_pct=22.0)):
+        marked = dataclasses.replace(sp, rh_with_ramp=True)
+        assert _rows(marked.establish_steps("b")) == _rows(sp.establish_steps("b"))
+    marked = dataclasses.replace(_tuned(), rh_with_ramp=True)
+    assert _rows(marked.command_steps("b")) == _rows(_tuned().command_steps("b"))
+
+
+def test_phase_setpoints_rh_with_ramp_excluded_from_equality():
+    """The engine's "already established?" test is ``==``: a marking must not
+    turn an unchanged setpoint into a re-emitted approach."""
+    import dataclasses
+
+    assert dataclasses.replace(_tuned(), rh_with_ramp=True) == _tuned()

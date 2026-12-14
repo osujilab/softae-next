@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable
 
 import structlog
@@ -144,9 +144,11 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
     """A6, first half: pick up the cool-down and the humidity, and WAIT for both.
 
     The steps are :meth:`PhaseSetpoints.establish_steps`, the call the deposition
-    engine makes at the ANNEAL→EQUILIBRATE boundary: ``write_sp``, a temperature
-    ``wait`` bounded by ``approach_timeout_s``, then RH setpoint, ``start`` (re-starts
-    the PID a recovery park's dry purge stopped) and an RH ``wait`` that raises.
+    engine makes at the ANNEAL→EQUILIBRATE boundary. This is the settle phase, so
+    ``rh_with_ramp`` is set here whatever the plan carried (operator ruling
+    2026-12-14): ``write_sp``, RH setpoint, ``start`` (re-starts the PID a recovery
+    park's dry purge stopped), a temperature ``wait`` bounded by
+    ``approach_timeout_s``, then an RH ``wait`` that raises.
 
     Stricter than the campaign, on purpose: the temperature ``wait`` *returns*
     ``False`` on a timeout and the campaign proceeds; here that raises
@@ -173,7 +175,7 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
          start_rh_pv_pct=before.get("rh_pv_pct"),
          approach_timeout_s=cond.approach_timeout_s,
          rh_approach_timeout_s=cond.rh_approach_timeout_s)
-    steps = cond.establish_steps("adopt")
+    steps = replace(cond, rh_with_ramp=True).establish_steps("adopt")
     wf = Workflow(name=f"{spec.name}_adopt_conditions",
                   description="Adopt: establish the measure conditions",
                   setup=steps, iterations=1,

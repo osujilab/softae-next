@@ -23,6 +23,7 @@ import pytest
 
 from tests.support import fixture_catalog
 from tests.support.fixture_catalog import compile_example
+from tests.test_rest_head_flag import rest_head_config  # noqa: F401
 
 #: Bound, not redefined: the fixture lives once in the helper module, and pytest
 #: finds a fixture by name in whatever namespace it is bound to.
@@ -33,7 +34,9 @@ Step = tuple[str, str, str]
 
 #: The sequence a four-well plate campaign compiles to: baseline conditions,
 #: startup flush, casting conditions, four casts, the cure, the settle
-#: conditions, then the four reads.
+#: conditions, then the four reads. Only the EQUILIBRATE block (`equilibrate`)
+#: starts RH with the temperature command, ahead of the temp wait (operator
+#: ruling 2026-12-14); every other block waits on temperature first.
 _PLATE_SETUP: tuple[Step, ...] = (
     ("conditions_baseline_temp_sp_baseline", "temp_controller", "write_sp"),
     ("conditions_baseline_rh_sp_baseline", "rh_controller", "set_setpoint"),
@@ -58,9 +61,9 @@ _PLATE_SETUP: tuple[Step, ...] = (
     ("anneal_all", "temp_controller", "anneal"),
     ("anneal_leave_rest_all", "syringe", "head_retract"),
     ("conditions_equilibrate_temp_sp_all", "temp_controller", "write_sp"),
-    ("conditions_equilibrate_temp_wait_all", "temp_controller", "wait"),
     ("conditions_equilibrate_rh_sp_all", "rh_controller", "set_setpoint"),
     ("conditions_equilibrate_rh_start_all", "rh_controller", "start"),
+    ("conditions_equilibrate_temp_wait_all", "temp_controller", "wait"),
     ("conditions_equilibrate_rh_wait_all", "rh_controller", "wait"),
     ("measure_eis_ch1", "pico1", "sendscript_getdata"),
     ("measure_eis_ch2", "pico1", "sendscript_getdata"),
@@ -86,9 +89,9 @@ _PRECAST_SETUP: tuple[Step, ...] = (
     ("anneal_all", "temp_controller", "anneal"),
     ("anneal_leave_rest_all", "syringe", "head_retract"),
     ("conditions_equilibrate_temp_sp_all", "temp_controller", "write_sp"),
-    ("conditions_equilibrate_temp_wait_all", "temp_controller", "wait"),
     ("conditions_equilibrate_rh_sp_all", "rh_controller", "set_setpoint"),
     ("conditions_equilibrate_rh_start_all", "rh_controller", "start"),
+    ("conditions_equilibrate_temp_wait_all", "temp_controller", "wait"),
     ("conditions_equilibrate_rh_wait_all", "rh_controller", "wait"),
     ("measure_eis_ch1", "pico1", "sendscript_getdata"),
     ("measure_eis_ch11", "pico1", "sendscript_getdata"),
@@ -251,8 +254,17 @@ def tagged_params(workflow: Any, phase: str) -> dict[str, dict[str, Any]]:
 
 
 @pytest.fixture
-def compiled(request, task_catalog, monkeypatch):
-    """The compiled workflow for the parametrised example."""
+def compiled(request, task_catalog, monkeypatch, rest_head_config):
+    """The compiled workflow for the parametrised example.
+
+    ``[purge] rest_head`` is a per-rig setting, not part of an example spec, so
+    it is pinned to ``"down"`` (the code default, absent key) rather than read
+    from the shipped config: the recorded sequences above are what each spec
+    compiles to on any checkout, flush-basin bracket included. The ``"up"``
+    compile — the same plan with only the bracket dropped — is pinned in
+    ``test_rest_head_flag``.
+    """
+    rest_head_config("down")
     return compile_example(request.param, task_catalog, monkeypatch)
 
 
