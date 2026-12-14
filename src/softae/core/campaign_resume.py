@@ -78,7 +78,12 @@ def load_resume_plan(
         :class:`ResumeMismatchError`. Pass ``False`` only for inspection — never
         to force a resume onto a changed spec.
     """
-    from softae.core.autonomous_wiring import _run_plan_digest, campaign_spec_fingerprint
+    from softae.core.autonomous_wiring import (
+        DEPOSIT_SCALE_MARKER,
+        _run_plan_digest,
+        campaign_spec_fingerprint,
+        deposit_scale_identity,
+    )
 
     cp = data_store.campaign_checkpoint(spec.name)
     if cp is None:
@@ -92,20 +97,44 @@ def load_resume_plan(
     # verifies here without special-casing. `campaign_spec_fingerprint` omits the
     # block from its payload whenever the modality is the default, so the hash of
     # every spec that could exist before T2.4 is byte-identical to what it was,
-    # and a legacy `eis_*` spec hashes the same as its new-form equivalent. No
-    # dual-accept fallback is needed; if one ever is, it belongs here.
+    # and a legacy `eis_*` spec hashes the same as its new-form equivalent.
+    #
+    # The deposit scale is the one dual-accept fallback (B1): it rehashes every
+    # spec with a `general_formulation`. A checkpoint without the marker carries
+    # no scale in its fingerprint — written before that, or for a spec with no
+    # `general_formulation` — so it is verified against the fingerprint without
+    # one, and resumed with a warning whenever a scale went unverified.
     stored = json.loads(cp.get("spec_json") or "{}")
     stored_fp = stored.get("fingerprint")
-    current_fp = campaign_spec_fingerprint(spec)
+    marked = DEPOSIT_SCALE_MARKER in stored
+    current_scale = deposit_scale_identity(spec)
+    current_fp = campaign_spec_fingerprint(spec, include_deposit_scale=marked)
     if stored_fp and stored_fp != current_fp:
+        causes = ("parameter space, objective, optimizer settings, or deposit scale "
+                  "(fixed thickness and its basis, searched thickness basis, or "
+                  "fixed deposit volume)" if marked
+                  else "parameter space, objective, or optimizer settings")
         msg = (
             f"Checkpoint for '{spec.name}' was written for a different search "
-            f"(fingerprint {stored_fp} != {current_fp}). The parameter space, "
-            f"objective, or optimizer settings have changed since it was saved."
+            f"(fingerprint {stored_fp} != {current_fp}). The {causes} have "
+            f"changed since it was saved."
         )
+        recorded_scale = stored.get(DEPOSIT_SCALE_MARKER)
+        if marked and recorded_scale != current_scale:
+            msg += (f" The deposit scale was {recorded_scale or 'none'} and is "
+                    f"{current_scale or 'none'} now.")
         if strict:
             raise ResumeMismatchError(msg)
         warnings.append(msg)
+    elif stored_fp and not marked and (
+            current_scale is not None
+            or (stored.get("requires") or {}).get("general_formulation")):
+        warnings.append(
+            f"Checkpoint for '{spec.name}' records no deposit scale in its "
+            f"fingerprint (it predates the scale's place there, or its spec had "
+            f"none), so the deposit "
+            f"scale is unverified: the rest of the search matches, and the run "
+            f"resumes at this spec's deposit scale ({current_scale or 'none'}).")
 
     # 2. Rebuild the optimizer (history + RNG; see optimizers/base.to_dict).
     opt_json = cp.get("optimizer_json")

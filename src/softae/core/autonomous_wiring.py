@@ -914,7 +914,18 @@ _SPEC_IDENTITY_FIELDS = (
 )
 
 
-def campaign_spec_fingerprint(spec: "CampaignSpec") -> str:
+#: Top-level key of a checkpoint's ``spec_json`` saying its fingerprint covers the
+#: deposit scale, holding the recorded :func:`deposit_scale_identity`. Written only
+#: when that is not ``None``, since only then does the fingerprint carry it. A
+#: checkpoint without it — written before the scale joined the fingerprint, or for
+#: a spec with no ``general_formulation``, which hash alike —
+#: :func:`~softae.core.campaign_resume.load_resume_plan` verifies against
+#: ``campaign_spec_fingerprint(spec, include_deposit_scale=False)``.
+DEPOSIT_SCALE_MARKER = "deposit_scale"
+
+
+def campaign_spec_fingerprint(spec: "CampaignSpec", *,
+                              include_deposit_scale: bool = True) -> str:
     """Stable hash of the search-defining fields of *spec*.
 
     Resuming a checkpoint under a spec with a different parameter space or
@@ -930,6 +941,13 @@ def campaign_spec_fingerprint(spec: "CampaignSpec") -> str:
     omission is load-bearing, not an oversight: a defaulted
     ``{"modality": "eis"}`` key would have changed the hashed JSON of every
     campaign in existence and made every in-flight checkpoint unresumable.
+
+    **The deposit scale is the one deliberate exception** (B1, ruled
+    2026-12-10): it moves the hash of every spec with a ``general_formulation``,
+    because an edited volume or thickness is a different experiment. The legacy
+    path is *include_deposit_scale=False* — the payload exactly as it was before
+    the scale joined it — used only to verify a checkpoint that carries no
+    :data:`DEPOSIT_SCALE_MARKER`.
     """
     payload = {
         f: _jsonable(getattr(spec, f, None)) for f in _SPEC_IDENTITY_FIELDS
@@ -946,6 +964,9 @@ def campaign_spec_fingerprint(spec: "CampaignSpec") -> str:
     grid_order = grid_order_identity(spec)
     if grid_order is not None:
         payload.update(grid_order)
+    scale = deposit_scale_identity(spec) if include_deposit_scale else None
+    if scale is not None:
+        payload["deposit_scale"] = scale
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -1024,6 +1045,35 @@ def grid_order_identity(spec: "CampaignSpec") -> dict[str, Any] | None:
     Read through ``getattr``: a checkpoint's spec may predate the field.
     """
     return {"grid_shuffle": True} if getattr(spec, "grid_shuffle", False) else None
+
+
+def deposit_scale_identity(spec: "CampaignSpec") -> dict[str, Any] | None:
+    """The deposit scale's contribution to the resume fingerprint, or ``None``.
+
+    ``None`` — no key — for a spec with no ``general_formulation``, so those hash
+    exactly as before. Otherwise the one scale the context states
+    (:func:`_check_one_scale`): a searched thickness's basis (its levels are
+    already hashed, in ``parameter_space``), a fixed thickness and its basis, or
+    a fixed volume. A volume declared through ``DepositTargetSpec("volume", v)``
+    contributes exactly what a bare ``target_deposition_uL=v`` does, since the two
+    cast the same thing. ``evaporation_pct``, ``stocks``, ``pump_assignment`` and
+    ``budget_uL`` do not contribute: the first is pinned at launch and restored
+    from the checkpoint, the others are rig settings, not the deposit's size.
+
+    Spelled here rather than borrowed from the spec-file codec, so a change to
+    the file's spelling can never move a fingerprint.
+    """
+    gf = getattr(spec, "general_formulation", None)
+    if gf is None:
+        return None
+    searched = getattr(gf, "searched_thickness_basis", None)
+    if searched is not None:
+        return {"searched_thickness_basis": str(searched)}
+    dt = getattr(gf, "deposit_target", None)
+    if dt is not None and dt.is_thickness:
+        return {"thickness_um": float(dt.value), "thickness_basis": str(dt.basis)}
+    volume = dt.value if dt is not None else gf.target_deposition_uL
+    return {"target_deposition_uL": float(volume)}
 
 
 def _jsonable(value: Any) -> Any:
@@ -1133,6 +1183,12 @@ def serialize_campaign_spec(spec: "CampaignSpec", *, regime: Any = None,
             "seed_observations": len(spec.seed_observations),
         },
     }
+    # Present exactly when the fingerprint carries a deposit scale, so a spec with
+    # no `general_formulation` snapshots byte-identically to before; the value is
+    # the scale a refusal reports as changed. See DEPOSIT_SCALE_MARKER.
+    scale = deposit_scale_identity(spec)
+    if scale is not None:
+        payload[DEPOSIT_SCALE_MARKER] = scale
     if regime is not None:
         payload["regime"] = asdict(regime)
     if c_cell_rows is not None:
