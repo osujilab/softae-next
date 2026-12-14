@@ -57,6 +57,49 @@ ANNEAL_DESCENT_TIMEOUT_S = 10_800.0
 
 ASCENDING, DESCENDING, IN_BAND = "ascending", "descending", "in_band"
 
+#: How far above its commanded target a timed-out cool-down may be held (ruled
+#: 2026-12-14, temp_wait_commanded_band_spec.md §4.2). Beyond it the timeout stands.
+COOLDOWN_HOLD_LIMIT_C = 5.0
+#: What :meth:`AsyncTempController.wait` returns when it held a cool-down. Truthy, so
+#: an ``is False`` caller proceeds, and deliberately not ``True``: a held cool-down
+#: did not reach the commanded band and must not be spelled like one that did. Only
+#: a caller passing ``hold_on_cooldown_timeout=True`` can ever receive it.
+COOLDOWN_HELD = "cooldown_held"
+#: Read-back tolerance between a commanded target and the controller's setpoint.
+#: The setpoint register holds tenths and ``write_sp`` truncates, so an honest
+#: read-back can sit up to 0.1 °C under what was written; anything wider is a change.
+SETPOINT_MATCH_TOL_C = 0.15
+
+
+def setpoint_matches(target_C: float, sp_C: float) -> bool:
+    """Whether the controller's setpoint *sp_C* still reads the commanded *target_C*."""
+    return math.isfinite(sp_C) and abs(sp_C - target_C) <= SETPOINT_MATCH_TOL_C
+
+
+def cooldown_hold_setpoint(target_C: float, start_pv_C: float | None,
+                           pv_C: float | None, within: float) -> float | None:
+    """The setpoint a timed-out wait holds at, or ``None`` for an ordinary timeout.
+
+    Only a cool-down (the wait *started* above the band, :func:`anneal_direction`)
+    that is still above ``target + within`` and no more than
+    :data:`COOLDOWN_HOLD_LIMIT_C` above the target is held, at the reading rounded to
+    0.1 °C. A heat-up, a reading inside or below the band, or an unreadable PV is not.
+    """
+    if start_pv_C is None or pv_C is None or not math.isfinite(pv_C):
+        return None
+    if anneal_direction(target_C, start_pv_C, within) != DESCENDING:
+        return None
+    if not target_C + within < pv_C <= target_C + COOLDOWN_HOLD_LIMIT_C:
+        return None
+    return round(pv_C, 1)
+
+
+def check_hold_request(target: float | None, hold_on_cooldown_timeout: bool) -> None:
+    """Refuse a hold with no target: there would be no nominal setpoint to hold against."""
+    if hold_on_cooldown_timeout and target is None:
+        raise ValueError("wait(hold_on_cooldown_timeout=True) needs a target: the hold "
+                         "is judged against the commanded setpoint, not the read-back")
+
 
 def anneal_direction(target_C: float, pv_C: float, tolerance: float) -> str:
     """Which way the anneal's approach runs from *pv_C*, read once at the start.
@@ -144,6 +187,14 @@ class AsyncTempController(BaseInstrument):
         #: it reach temperature?" from). Called from the I/O worker thread.
         #: ``None`` leaves every method exactly as it was.
         self.on_event: Callable[[str, dict[str, Any]], Any] | None = None
+        #: ``{"nominal_sp_C", "held_sp_C"}`` of the last cool-down :meth:`wait` held,
+        #: or ``None``. Read by :func:`softae.core.conditions_capture.read_environment`
+        #: so a later conditions row carries the nominal beside the held setpoint; it
+        #: applies only while the controller's setpoint still reads the held value.
+        self.cooldown_hold: dict[str, float] | None = None
+        # Counts write_sp calls, so a hold can tell whether anything (a park, a ramp)
+        # wrote the setpoint while its wait was polling.
+        self._sp_writes = 0
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -246,12 +297,15 @@ class AsyncTempController(BaseInstrument):
         validate_temp_setpoint(T_SP, self.config, self.name)
         with self._sp_write_lock:
             cur_sp = self.get_sp()
+            self._sp_writes += 1
             self._with_retry(self._instrument.write_register, self._reg_sp, int(T_SP * 10))
         if print_flag:
             logger.info("temp_setpoint_changed", old=cur_sp, new=T_SP)
 
-    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> bool:
-        """Block until PV is within *within* °C of the setpoint.
+    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900, *,
+             target: float | None = None,
+             hold_on_cooldown_timeout: bool = False) -> bool | str:
+        """Block until PV is within *within* °C of the setpoint (or of *target*).
 
         Parameters
         ----------
@@ -261,6 +315,20 @@ class AsyncTempController(BaseInstrument):
             Extra hold time (seconds) after reaching band.
         timeout : float
             Maximum wait (seconds). ``None`` → infinite.
+        target : float, optional
+            The commanded setpoint. Given one, the band is judged against it rather
+            than the controller's read-back setpoint, so a setpoint changed by hand
+            mid-wait no longer moves the band; the first poll that finds the two
+            disagreeing reports ``temp_wait_setpoint_changed`` once, and the wait
+            neither rewrites the setpoint nor stops. Without one, behaviour and
+            events are exactly what they always were.
+        hold_on_cooldown_timeout : bool
+            Needs *target*. On a timeout of a wait that started above the band and
+            is still above it, no more than :data:`COOLDOWN_HOLD_LIMIT_C` over the
+            target, write the setpoint to the reading reached (see
+            :func:`cooldown_hold_setpoint`), report ``temp_wait_cooldown_held`` and
+            return :data:`COOLDOWN_HELD`. Phase condition steps opt in;
+            :meth:`anneal` does not.
 
         Returns ``True`` when the band was reached and ``False`` on a timeout or an
         abort; a caller that must tell those two apart reads ``_stop_wait``. Still
@@ -268,16 +336,34 @@ class AsyncTempController(BaseInstrument):
         missed band means is the caller's to decide, and :meth:`anneal` decides it
         is a fault. Every outcome is also reported through :attr:`on_event` as
         ``temp_wait_reached`` / ``temp_wait_timeout`` / ``temp_wait_aborted``, so
-        it outlives the process log.
+        it outlives the process log (with a ``target_C`` field when a target was
+        given).
         """
+        check_hold_request(target, hold_on_cooldown_timeout)
         t0 = time.time()
         deadline = None if timeout is None else t0 + timeout
+        commanded = {} if target is None else {"target_C": float(target)}
 
         def _outcome(event: str, sp: float, pv: float | None) -> None:
             self._note(event, sp_C=sp, pv_C=pv, within_C=within,
-                       timeout_s=timeout, waited_s=round(time.time() - t0, 1))
+                       timeout_s=timeout, waited_s=round(time.time() - t0, 1), **commanded)
 
-        while abs(self.get_sp() - self.get_pv()) > within:
+        if target is not None:
+            self.cooldown_hold = None        # a new commanded setpoint supersedes a hold
+        writes_at_start = self._sp_writes
+        start_pv: float | None = None
+        sp_change_noted = False
+        while True:
+            sp, pv = self.get_sp(), self.get_pv()
+            if start_pv is None:
+                start_pv = pv
+            if target is not None and not sp_change_noted and not setpoint_matches(target, sp):
+                sp_change_noted = True
+                logger.warning("temp_wait_setpoint_changed", target=target, sp=sp, pv=pv)
+                self._note("temp_wait_setpoint_changed", target_C=float(target),
+                           sp_C=sp, pv_C=pv)
+            if not abs((sp if target is None else target) - pv) > within:
+                break
             if self._stop_wait.is_set():
                 sp = self.get_sp()
                 logger.info("temp_wait_aborted", sp=sp)
@@ -285,6 +371,10 @@ class AsyncTempController(BaseInstrument):
                 return False
             if deadline is not None and time.time() >= deadline:
                 sp, pv = self.get_sp(), self.get_pv()
+                if hold_on_cooldown_timeout and self._hold_cooldown(
+                        target, start_pv, pv, within, writes_at_start,
+                        timeout=timeout, waited_s=round(time.time() - t0, 1)):
+                    return COOLDOWN_HELD
                 logger.warning("temp_wait_timeout", timeout=timeout, sp=sp, pv=pv)
                 _outcome("temp_wait_timeout", sp, pv)
                 return False
@@ -297,6 +387,39 @@ class AsyncTempController(BaseInstrument):
         sp, pv = self.get_sp(), self.get_pv()
         logger.info("temp_ready", pv=pv, sp=sp)
         _outcome("temp_wait_reached", sp, pv)
+        return True
+
+    def _hold_cooldown(self, target: float, start_pv: float | None, pv: float,
+                       within: float, writes_at_start: int, *, timeout: float,
+                       waited_s: float) -> bool:
+        """Hold a timed-out cool-down at the reading reached; whether it was held.
+
+        The check and the write share ``_sp_write_lock`` with every other setpoint
+        writer, and the hold is declined unless the setpoint is still the one this
+        wait was commanded to: a park, a ramp or a hand edit that wrote it meanwhile
+        is never overwritten (W7, and W2's "the wait does not rewrite the setpoint").
+        A refused or failed write falls back to the ordinary timeout.
+        """
+        held = cooldown_hold_setpoint(target, start_pv, pv, within)
+        if held is None:
+            return False
+        with self._sp_write_lock:
+            sp = self.get_sp()
+            if self._sp_writes != writes_at_start or not setpoint_matches(target, sp):
+                logger.warning("temp_wait_cooldown_hold_declined", target=target, sp=sp,
+                               pv=pv, wrote_meanwhile=self._sp_writes != writes_at_start)
+                return False
+            try:
+                self.write_sp(held, print_flag=0)
+            except Exception:
+                logger.warning("temp_wait_cooldown_hold_failed", target=target,
+                               held=held, exc_info=True)
+                return False
+        self.cooldown_hold = {"nominal_sp_C": float(target), "held_sp_C": held}
+        logger.warning("temp_wait_cooldown_held", target=target, held=held, pv=pv,
+                       waited_s=waited_s)
+        self._note("temp_wait_cooldown_held", nominal_sp_C=float(target), held_sp_C=held,
+                   pv_C=pv, within_C=within, timeout_s=timeout, waited_s=waited_s)
         return True
 
     def _note(self, event_type: str, **payload: Any) -> None:

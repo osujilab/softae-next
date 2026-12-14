@@ -1279,7 +1279,13 @@ class ConditionsPublisher:
         self._read_ms = int(round(max(0.0, self._now() - self._read_began) * 1000))
         # A failed read publishes nulls rather than the previous value: an old
         # number carrying a fresh stamp is the one lie this file must not tell.
-        self._env = dict(env) if isinstance(env, dict) else _null_environment()
+        # Exactly the five keys: a held cool-down's `notes` rides the read but
+        # is DB-only, so it must not change this file's published shape. Deferred
+        # for the reason `_read_manager` gives below.
+        from softae.core.conditions_capture import ENV_KEYS
+
+        self._env = ({key: env.get(key) for key in ENV_KEYS}
+                     if isinstance(env, dict) else _null_environment())
         self._write()
 
     def _read_manager(self) -> Any:

@@ -247,8 +247,12 @@ _HEAD_ESTABLISH_STEPS = [
     ("conditions_anneal_temp_sp_ch3", "temp_controller", "write_sp",
      {"T_SP": 85.0, "print_flag": 0}, 30.0,
      {"axis": "temperature", "condition": "anneal", "phase": "conditions"}),
+    # `target` and `hold_on_cooldown_timeout` are the ONLY change since that read:
+    # added by temp_wait_commanded_band_spec.md W1/W3 (the wait judges the band on
+    # the commanded setpoint and holds a timed-out cool-down). Nothing else moved.
     ("conditions_anneal_temp_wait_ch3", "temp_controller", "wait",
-     {"timeout": 2400.0, "within": 1.5}, 3060.0,
+     {"timeout": 2400.0, "within": 1.5, "target": 85.0,
+      "hold_on_cooldown_timeout": True}, 3060.0,
      {"axis": "temperature", "condition": "anneal", "phase": "conditions"}),
     ("conditions_anneal_rh_sp_ch3", "rh_controller", "set_setpoint",
      {"val": 20.0}, 30.0,

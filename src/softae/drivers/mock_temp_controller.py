@@ -14,9 +14,13 @@ from typing import Any, Callable
 from softae.drivers.async_temp_controller import (
     ANNEAL_APPROACH_TIMEOUT_S,
     ANNEAL_DESCENT_TIMEOUT_S,
+    COOLDOWN_HELD,
     anneal_direction,
     approach_timed_out,
     approach_timeout_for,
+    check_hold_request,
+    cooldown_hold_setpoint,
+    setpoint_matches,
 )
 from softae.drivers.contracts import validate_temp_setpoint
 from softae.drivers.temp_ramp import (
@@ -57,6 +61,10 @@ class MockTempController(BaseInstrument):
         #: ceiling does, so :meth:`anneal`'s refusal is reachable on a mock rig.
         #: Applies to every wait, the phase-conditions approach included.
         self.never_arrives: bool = False
+        #: As on the real driver: the host's event sink, and the last held cool-down.
+        #: The mock reports only the two commanded-band events through it.
+        self.on_event: Callable[[str, dict[str, Any]], Any] | None = None
+        self.cooldown_hold: dict[str, float] | None = None
 
     async def connect(self) -> None:
         logger.info("mock_temp_connect", port=self.config.get("port", "SIM"))
@@ -93,24 +101,62 @@ class MockTempController(BaseInstrument):
         if print_flag:
             logger.info("mock_temp_setpoint", old=old, new=T_SP)
 
-    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900) -> bool:
-        """Block until PV is within *within* °C of setpoint (instant in mock).
+    def wait(self, within: float, equilibration_time: float = 0, timeout: float = 900, *,
+             target: float | None = None,
+             hold_on_cooldown_timeout: bool = False) -> bool | str:
+        """Block until PV is within *within* °C of setpoint, or *target* (instant in mock).
 
         Returns ``True`` when reached, ``False`` on an abort or under
         :attr:`never_arrives`, as the real driver's ``wait`` does; never raises.
+        *target* and *hold_on_cooldown_timeout* mirror the real driver: PV snaps to
+        the target rather than the setpoint, a setpoint that disagrees with the
+        target is reported once, and under :attr:`never_arrives` a cool-down within
+        the hold limit is held at the current PV and returns :data:`COOLDOWN_HELD`.
         """
+        check_hold_request(target, hold_on_cooldown_timeout)
+        if target is not None:
+            self.cooldown_hold = None
         if self._stop_wait.is_set():
             logger.info("mock_temp_wait_aborted")
             return False
+        if target is not None and not setpoint_matches(target, self._sp):
+            self._note("temp_wait_setpoint_changed", target_C=float(target),
+                       sp_C=self._sp, pv_C=self.get_pv())
         if self.never_arrives:
+            if hold_on_cooldown_timeout and self._hold_cooldown(target, within, timeout):
+                return COOLDOWN_HELD
             logger.warning("mock_temp_wait_timeout", sp=self._sp, pv=self._pv,
                            timeout=timeout)
             return False
-        # In mock, just snap PV to setpoint
-        self._pv = self._sp + random.gauss(0, within * 0.3)
+        # In mock, just snap PV to the band's centre
+        centre = self._sp if target is None else float(target)
+        self._pv = centre + random.gauss(0, within * 0.3)
         self._pv_surf = self._pv - 0.5
         logger.debug("mock_temp_wait_done", pv=self._pv)
         return True
+
+    def _hold_cooldown(self, target: float, within: float, timeout: float) -> bool:
+        """The real driver's hold, on a mock that never moves: PV now is PV at the start."""
+        pv = self.get_pv()
+        held = cooldown_hold_setpoint(target, pv, pv, within)
+        if held is None or not setpoint_matches(target, self._sp):
+            return False
+        self.write_sp(held, print_flag=0)
+        self.cooldown_hold = {"nominal_sp_C": float(target), "held_sp_C": held}
+        logger.warning("mock_temp_wait_cooldown_held", target=target, held=held, pv=pv)
+        self._note("temp_wait_cooldown_held", nominal_sp_C=float(target), held_sp_C=held,
+                   pv_C=pv, within_C=within, timeout_s=timeout, waited_s=0.0)
+        return True
+
+    def _note(self, event_type: str, **payload: Any) -> None:
+        """Report one event to :attr:`on_event`, if set. Never raises (as the real driver)."""
+        hook = self.on_event
+        if hook is None:
+            return
+        try:
+            hook(event_type, payload)
+        except Exception:
+            logger.warning("temp_event_hook_failed", event_type=event_type, exc_info=True)
 
     def ramp_linear(
         self,

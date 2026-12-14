@@ -214,7 +214,10 @@ class PhaseSetpoints:
         ``anneal_recipe_long_hold.md`` §4 already argues; this only carries it
         onto the campaign path. Temperature has no equivalent flag because the
         driver's ``wait`` does not offer one — it logs ``temp_wait_timeout`` and
-        returns — which is a real asymmetry and not an oversight here.
+        returns — which is a real asymmetry and not an oversight here. A timed-out
+        *cool-down* within 5 °C of its target is instead held at the reading reached
+        and reported as ``temp_wait_cooldown_held`` (the wait's
+        ``hold_on_cooldown_timeout``, which only these steps pass).
 
         Steps are built **directly rather than looked up in the catalog**: the
         values belong to the phase, not to a named catalog entry, which is the
@@ -277,12 +280,19 @@ class PhaseSetpoints:
                 tags=temp_tags,
             ))
             if wait:
+                # `target` judges the band on the commanded setpoint, not the
+                # controller's read-back, and `hold_on_cooldown_timeout` holds a
+                # timed-out cool-down at the reading reached (within 5 °C) rather
+                # than leaving the stage chasing a setpoint it cannot reach
+                # (temp_wait_commanded_band_spec.md W1, W3).
                 steps.append(WorkflowStep(
                     name=f"conditions_{self.name}_temp_wait_{suffix}",
                     instrument=TEMP_INSTRUMENT,
                     method="wait",
                     params={"within": float(self.tolerance_C),
-                            "timeout": float(self.approach_timeout_s)},
+                            "timeout": float(self.approach_timeout_s),
+                            "target": float(self.temp_setpoint_C),
+                            "hold_on_cooldown_timeout": True},
                     timeout_s=_step_ceiling(float(self.approach_timeout_s)),
                     tags=temp_tags,
                 ))

@@ -24,12 +24,21 @@ used — it returns ``NaN`` when no DAQ thermocouple is wired, which is the rig'
 configuration.  Every read is best-effort: a missing controller, a driver
 error, or a NaN reading maps to ``None`` so a snapshot is always safe to record
 and never blocks a run.
+
+**A held cool-down rides the row's** ``notes`` (temp_wait_commanded_band_spec.md
+W6). When the temperature wait held a timed-out cool-down off its commanded
+setpoint and the stage setpoint still reads the held value, the snapshot gains a
+sixth key, ``notes``: JSON naming the nominal and held setpoints. ``notes`` is a
+``record_conditions`` keyword and an existing column, so every ``**env`` writer
+carries it with no schema change; with no hold in force the snapshot is the five
+keys exactly as before.
 """
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import structlog
 
@@ -47,6 +56,12 @@ class Environment(TypedDict):
     stage_temp_pv_C: float | None
     rh_sp_pct: float | None
     rh_pv_pct: float | None
+    #: Present only while a held cool-down is in force; see the module docstring.
+    notes: NotRequired[str]
+
+
+#: The ``notes`` key's one field, so a reader can find the hold without parsing prose.
+COOLDOWN_HOLD_NOTE = "temp_cooldown_held"
 
 
 # Keys mirror ``DataStore.record_conditions`` keyword arguments exactly.
@@ -82,8 +97,9 @@ def _get(manager: Any, name: str) -> Any | None:
 def read_environment(manager: Any) -> Environment:
     """Read the five temp/humidity SP/PVs off *manager*.
 
-    Returns an :class:`Environment` (all five keys always present); any value
-    that can't be read is ``None``.  Never raises.
+    Returns an :class:`Environment` (all five keys always present, plus ``notes``
+    while a held cool-down is in force); any value that can't be read is
+    ``None``.  Never raises.
     """
     env: Environment = {
         "stage_temp_sp_C": None,
@@ -97,6 +113,9 @@ def read_environment(manager: Any) -> Environment:
     if temp is not None:
         env["stage_temp_sp_C"] = _safe_call(temp, "get_sp")  # stage SP
         env["stage_temp_pv_C"] = _safe_call(temp, "get_pv")  # stage PV (Modbus)
+        note = cooldown_hold_note(temp, env["stage_temp_sp_C"])
+        if note is not None:
+            env["notes"] = note
 
     rh = _get(manager, RH_CONTROLLER)
     if rh is not None:
@@ -105,6 +124,28 @@ def read_environment(manager: Any) -> Environment:
         env["rh_sp_pct"] = _rh_setpoint(rh)                  # RH SP
 
     return env
+
+
+def cooldown_hold_note(temp: Any, stage_sp_C: float | None) -> str | None:
+    """The ``notes`` value for a held cool-down still in force, else ``None``.
+
+    In force means the controller recorded a hold (``cooldown_hold``) and the
+    setpoint just read is still the held one: a park, a new phase or a hand edit
+    that moved the setpoint ends it without anything having to clear the record.
+    """
+    hold = getattr(temp, "cooldown_hold", None)
+    if not isinstance(hold, dict) or stage_sp_C is None:
+        return None
+    nominal, held = _clean(hold.get("nominal_sp_C")), _clean(hold.get("held_sp_C"))
+    if nominal is None or held is None:
+        return None
+    # Deferred: only reached once a driver has recorded a hold, so the driver is loaded.
+    from softae.drivers.async_temp_controller import setpoint_matches
+
+    if not setpoint_matches(held, stage_sp_C):
+        return None
+    return json.dumps({COOLDOWN_HOLD_NOTE: {"nominal_sp_C": nominal, "held_sp_C": held}},
+                      sort_keys=True)
 
 
 def _safe_call(obj: Any, method: str) -> float | None:

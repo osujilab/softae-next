@@ -151,10 +151,14 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
     Stricter than the campaign, on purpose: the temperature ``wait`` *returns*
     ``False`` on a timeout and the campaign proceeds; here that raises
     :class:`ConditionsNotReached`, parking before any spectrum at the wrong temperature.
+    A cool-down the wait *held* (:data:`COOLDOWN_HELD`, within 5 °C above target) is
+    the campaign's rule too and is not a miss: conditions are established
+    off-nominal, and ``conditions_established`` says so with both setpoints.
     """
     import time
 
     from softae.core.conditions_capture import read_environment
+    from softae.drivers.async_temp_controller import COOLDOWN_HELD
     from softae.workflows.workflow_model import Workflow
 
     cond = plan.conditions
@@ -194,9 +198,12 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
         raise ConditionsNotReached(
             f"{cond.label()}: stage did not reach {cond.temp_setpoint_C:g} C within "
             f"{cond.approach_timeout_s:g} s (PV {after.get('stage_temp_pv_C')})")
+    held = any(results.get(name) == COOLDOWN_HELD for name in temp_waits)
+    off_nominal = ({"nominal_temp_sp_C": cond.temp_setpoint_C,
+                    "held_temp_sp_C": after.get("stage_temp_sp_C")} if held else {})
     emit("conditions_established", condition=cond.name, label=cond.label(),
          waited_s=waited, stage_pv_C=after.get("stage_temp_pv_C"),
-         rh_pv_pct=after.get("rh_pv_pct"))
+         rh_pv_pct=after.get("rh_pv_pct"), off_nominal=held, **off_nominal)
 
 
 async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *,
