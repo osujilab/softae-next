@@ -41,7 +41,14 @@ class MockSyringe(ParallelSyringeMixin, BaseInstrument):
         self._max_rate: float = float(self.config.get("max_rate", 2120.0))
         self._min_rate: float = float(self.config.get("min_rate", 0.001))
         self._init_parallel_syringes(self.config)
-        self._is_up: bool = True  # head retracted
+        self._is_up: bool = True  # head retracted (the software's belief)
+        # --- Simulated head line (no sensor on the real rig) ---
+        # The belief above and the physical head below are separate so a test can
+        # show them diverge. The head toggles on each high-to-low edge of the line;
+        # ``head_line_high`` starts the line idling high, the suspected state after
+        # a DAQ power-up, in which the first unprimed flip moves the head twice.
+        self._head_line_high: bool = bool(self.config.get("head_line_high", False))
+        self._physical_head_up: bool = True
         self._dispensed: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0}  # uL per pump
         #: Pump IDs passed to :meth:`halt_pump`, in order — the mock's record of
         #: what a park actually stopped.
@@ -136,10 +143,24 @@ class MockSyringe(ParallelSyringeMixin, BaseInstrument):
                      rate=HALT_RATE_UL_PER_MIN, vol=HALT_VOLUME_UL,
                      svolume_mL=HALT_SVOLUME_ML)
 
+    def _drive_head_line(self, high: bool) -> None:
+        if self._head_line_high and not high:
+            self._physical_head_up = not self._physical_head_up
+        self._head_line_high = high
+
     def head_flip(self) -> None:
-        """Toggle head position."""
+        """Toggle the believed head position; pulse the simulated line 0, 1, 0."""
+        for level in (False, True, False):
+            self._drive_head_line(level)
         self._is_up = not self._is_up
-        logger.debug("mock_head_flip", is_up=self._is_up)
+        logger.debug("mock_head_flip", is_up=self._is_up,
+                     physical_up=self._physical_head_up)
+
+    def prime_head_line(self) -> str:
+        """Drive the simulated line low; moves the physical head only if it was high."""
+        self._drive_head_line(False)
+        logger.debug("mock_head_line_primed", physical_up=self._physical_head_up)
+        return "mock"
 
     def head_check(self, confirm_fn=None) -> None:
         """Confirm head position via callback (no ``input()`` in mock)."""

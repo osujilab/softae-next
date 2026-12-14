@@ -13,12 +13,17 @@ Hardware Requirements
 Configuration (``softae_config.toml``)::
 
     [instruments.syringe]
-    port     = "ASRL4::INSTR"
-    baud     = 115_200
-    diameter = 14.4
+    port         = "ASRL4::INSTR"
+    baud         = 115_200
+    diameter     = 14.4
+    head_channel = "Dev1/port0/line0:7"   # NI-DAQ DO lines for the head
 
-    [instruments.pneumatic_head]
-    channel  = "Dev1/port0"
+Head line
+---------
+``head_flip`` pulses the head channel 0, 1, 0; the head toggles on an edge.
+``prime_head_line`` writes a single 0 before the operator is asked where the
+head is, so a line idling high cannot turn the first flip into two
+(:mod:`softae.core.head_line`).
 
 Anti-patterns fixed vs. legacy
 ------------------------------
@@ -36,6 +41,7 @@ from typing import Any, Callable
 
 import structlog
 
+from softae.core.head_line import PRIME_EVENT
 from softae.drivers.contracts import ParallelSyringeMixin
 from softae.errors import CommunicationError, ConnectionError_
 from softae.server.base_instrument import BaseInstrument, InstrumentState
@@ -82,6 +88,12 @@ HALT_VOLUME_UL = 0.001
 #: ``int``: the write is ``f"{ID} svolume {HALT_SVOLUME_ML} ml"``, and this
 #: reproduces the exact byte string the park has always sent.
 HALT_SVOLUME_ML = 1000
+
+#: Hold (s) after :meth:`AsyncSyringe.prime_head_line` drives the head line low.
+#: If the line idled high (suspected after a DAQ power-up), that write is itself
+#: an edge and the head moves; the hold lets the motion finish before the operator
+#: is asked where the head is.
+HEAD_PRIME_SETTLE_S = 1.0
 
 
 class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
@@ -351,6 +363,37 @@ class AsyncSyringe(ParallelSyringeMixin, BaseInstrument):
                 f"Head flip failed: {exc}",
                 instrument=self.name,
             ) from exc
+
+    def prime_head_line(self) -> str:
+        """Drive the head line low once, so the next flip is exactly one edge.
+
+        Called immediately before the operator is asked where the head is: if the
+        line idled high, this write is the stray edge and moves the head, and the
+        answer that follows describes the head *after* it. Never touches the
+        belief (``_is_up``) and never raises — a refusal to start is the caller's
+        decision, made from the returned outcome: ``driven_low``, ``no_channel``,
+        ``no_nidaqmx`` or ``failed:<reason>``.
+        """
+        outcome = self._drive_head_line_low()
+        logger.info(PRIME_EVENT, outcome=outcome, channel=self._head_channel)
+        return outcome
+
+    def _drive_head_line_low(self) -> str:
+        channel = self._head_channel
+        if channel is None:
+            return "no_channel"
+        try:
+            import nidaqmx
+        except ImportError:
+            return "no_nidaqmx"
+        try:
+            with nidaqmx.Task() as task:
+                task.do_channels.add_do_chan(channel)
+                task.write(0)
+                time.sleep(HEAD_PRIME_SETTLE_S)
+        except Exception as exc:
+            return f"failed:{type(exc).__name__}: {exc}"[:160]
+        return "driven_low"
 
     def head_check(self, confirm_fn: Callable[[str], bool] | None = None) -> None:
         """Confirm and set the dispenser head position.

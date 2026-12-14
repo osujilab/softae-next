@@ -702,6 +702,18 @@ startup and gates stage motion. The answer is authoritative and is not overwritt
 reconnecting instruments; both `softae-campaign` and the GUI re-confirm it before a run that moves
 the stage.
 
+**The head line is driven low before the question.** The head toggles on a pulse written to the DAQ
+line `[instruments.syringe] head_channel`. After a PC restart or a DAQ re-plug that line is
+suspected (not proven) to idle high, so the first flip would move the head twice and leave the
+software believing the opposite of the truth. Before the head question at GUI startup, at the GUI's
+run start gates and at the `softae-campaign` terminal prompt, the software therefore drives the line
+low once and waits one second (the *prime*). When the line was high, the prime can itself move the
+head once, so **look at the head when the question appears, not before.** The prime never changes
+what the software believes about the head; your answer does. On a real rig it is skipped, and
+recorded as skipped, when hardware is not armed or when another process holds the rig. The E-Stop
+dialog's head question is not preceded by a prime. The GUI logs the outcome (at WARNING unless the line was driven
+low) and asks the question either way.
+
 **Faults, consumables, purge, alerts.** A failing trial is retried; a systematic-looking fault parks
 the run, keeping its checkpoint. **A safety refusal is never retried:** a limit or reservoir hard
 stop, a rig that was never armed, an anneal that never reached its band, or a run plan that cannot
@@ -988,7 +1000,7 @@ softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 | `--resume` | run | Continue a saved checkpoint; off by default |
 | `--mock` | run, resume | Mock instruments for a full dry rehearsal. **Refused (exit 2) when `--project` is the production store** (`[data] project_dir`, compared after resolving `~`, `.` and case), and when that path cannot be read; use `<project_dir>/mock` or any other directory. A simulated run writes rows tagged like real ones, so nothing in the production store would mark them as simulated |
 | `--project DIR` | check, run, resume | The project store. **Required** for `run`/`resume`, where it also decides where the resume checkpoint lives; optional for `check`. Empty is refused ([§5](#empty-values-and-the-project-directory)) |
-| `--head-up` / `--head-down` | run, resume | Mutually exclusive; prompted on the terminal if omitted |
+| `--head-up` / `--head-down` | run, resume | Mutually exclusive. At a terminal the head question is still asked, with the flag as the default answer, and `--yes` does not skip it. Without a terminal the flag is taken as given and the head line is not primed. With neither flag, a terminal asks and a launch without one is declined (see **Head state** below) |
 | `--verbose` / `-v` | all | DEBUG logging. Accepted before *or* after the verb |
 
 Campaigns filter their log stream at `[logging] level` (INFO by default), which keeps the milestones,
@@ -1003,7 +1015,7 @@ DEBUG, `rh_duty_sent` included — useful on a misbehaving approach, noisy over 
 | 0 | OK |
 | 1 | Campaign parked or failed |
 | 2 | Usage or spec error |
-| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, or `check` found a block |
+| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, the head line could not be driven low, or `check` found a block |
 | 4 | Rig busy — another process holds it; retrying later is correct |
 
 `check` prints name, parameters, budget, channels, the preflight projection, the EIS calibration
@@ -1020,9 +1032,35 @@ leaving out `--project`: the board is then reported as unchecked, which is a war
 
 **Head state.** The loop drives the head with conditional commands (raise if down, lower if up), so
 a wrong belief costs one wrong flip. The flag records what is true *now*; an aborted run, a manual
-jog or a power cycle all break inference from the last run. Omitting both prompts on the terminal,
-which hangs an unattended launch, so cron and scheduler invocations must state it alongside
-`--yes`. Every other headless gate has a safe default; head position has none.
+jog or a power cycle all break inference from the last run.
+
+At a terminal, `run` and `resume` prime the head line
+([§8](#8-stopping-safe-exit-interlock-head-state)) and then ask `Is the dispenser head raised?`,
+even when a flag was given: the flag is the default answer, a different answer wins, and `--yes`
+does not skip the question. This happens before the stock projection and the Final Check, so a
+launch declined at either may already have moved the head; the next launch asks again. Without a
+terminal a launch with neither flag is declined (exit 3), so cron and scheduler invocations must
+state the flag alongside `--yes`. Every other headless gate has a safe default; head position has
+none. A flag given without a terminal is taken as given and the line is **not** primed, since a
+write after the answer could move the head behind it. A campaign started from Tab 10 is covered by
+the GUI's own head check, which primes before it asks; a plain headless launch is not. **After a PC
+restart or a DAQ re-plug, flip the head down and up once from the GUI and check it by eye before an
+unattended launch.**
+
+The outcome is printed as `head line primed: <outcome>` and stored as `line_prime` in the run's
+`head_registered` event in `events.jsonl`, beside the registered head and its `source`.
+
+| `line_prime` | Meaning |
+|---|---|
+| `driven_low` | The line was driven low |
+| `mock` | Mock syringe; the line is simulated |
+| `skipped_not_armed` | Real rig, hardware not armed; nothing was driven |
+| `skipped_foreign_holder` | Another process holds the rig; nothing was driven |
+| `skipped_answer_precedes_prime` | A flag was taken without asking; nothing was driven |
+| `no_channel` | No `head_channel` is configured; nothing was driven |
+| `no_nidaqmx` | The `nidaqmx` package is not installed; nothing was driven |
+| `failed:<reason>` | The DAQ write raised. On a real rig at the terminal prompt the launch is declined (exit 3): a line that cannot be driven low cannot flip the head either |
+| `unsupported` | No syringe, or a syringe driver that cannot prime |
 
 ### Final Check
 

@@ -27,7 +27,11 @@ window to raise a dialog in. Every one of them defaults to the **safe** answer:
 
 * **Head position** must be stated explicitly (``--head-up`` / ``--head-down``)
   or confirmed on the terminal. It is never assumed — the loop drives the head
-  with conditional commands, so a wrong belief costs one wrong flip.
+  with conditional commands, so a wrong belief costs one wrong flip. On a
+  terminal the head line is primed low first and then the question is asked,
+  even when a flag was given (the flag becomes the default) and even under
+  ``--yes``. A flag without a terminal is taken as-is, with no prime: the
+  launcher (the GUI) primed before its own dialog.
 * **Board exchange** cancels: swapping a plate is physical, and nobody is there.
 * **Board freshness** resumes past used wells, never re-casting them.
 * A **projected stock shortfall** stops the run unless ``--yes`` is given.
@@ -70,6 +74,7 @@ from typing import Any
 from softae.core import project_arg
 from softae.core.campaign_events import EVENTS_FILENAME, events_path
 from softae.core.campaign_spec_io import SpecLoadError, load_campaign_spec
+from softae.core.head_line import SKIPPED_ANSWER_PRECEDES_PRIME
 from softae.tools import add_verbosity_flag, configure_logging, use_utf8_console
 
 EXIT_OK = 0
@@ -160,26 +165,29 @@ def _confirm(prompt: str, *, assume_yes: bool) -> bool:
 HEAD_REGISTERED = "head_registered"
 
 
-def _register_head_state(manager, args) -> dict[str, Any] | None:
+def _register_head_state(manager, args, *,
+                         ask_over_flag: bool = True) -> dict[str, Any] | None:
     """Establish the dispenser-head belief before anything moves.
 
-    Returns the registration as an event payload — the belief, and where it came
-    from — or ``None`` when no belief was established (the caller declines the
-    run). The payload is what :func:`_record_head_registration` writes into the
-    run's event stream once the run exists.
+    The head line is primed low only when the operator is about to be asked
+    (:mod:`softae.core.head_line`), so any stray edge it causes happens before
+    the answer, never after it. See :func:`_head_answer` for every route.
+
+    Returns the registration as an event payload — the belief, where it came
+    from, and the prime's outcome (``line_prime``) — or ``None`` when no belief
+    was established (the caller declines the run). The payload is what
+    :func:`_record_head_registration` writes into the run's event stream once
+    the run exists.
+
+    ``ask_over_flag=False`` accepts a flag without asking even on a terminal,
+    for a caller whose flag is not an operator's answer (adopt's ``--mock``).
     """
-    if args.head_up or args.head_down:
-        is_up = bool(args.head_up)
-        source = "--head-up" if args.head_up else "--head-down"
-    else:
-        if not sys.stdin or not sys.stdin.isatty():
-            print("Head position unknown: pass --head-up or --head-down "
-                  "(the loop issues conditional head commands, so it must not "
-                  "be guessed).")
-            return None
-        answer = input("Is the dispenser head raised? [y/N] ").strip().lower()
-        is_up = answer in ("y", "yes")
-        source = "prompt"
+    flag = "--head-up" if args.head_up else "--head-down" if args.head_down else None
+    tty = bool(sys.stdin) and sys.stdin.isatty()
+    answer = _head_answer(manager, flag, tty=tty, ask_over_flag=ask_over_flag)
+    if answer is None:
+        return None
+    is_up, source, line_prime = answer
 
     try:
         syringe = manager.get("syringe")
@@ -194,7 +202,80 @@ def _register_head_state(manager, args) -> dict[str, Any] | None:
     # keeps its driver default, and a transcript claiming the flag reached it
     # would answer the diagnostic question this event exists for wrongly.
     return {"head": "up" if is_up else "down", "is_up": is_up,
-            "source": source, "applied": applied}
+            "source": source, "applied": applied, "line_prime": line_prime}
+
+
+def _head_answer(manager, flag: str | None, *, tty: bool,
+                 ask_over_flag: bool) -> tuple[bool, str, str] | None:
+    """``(is_up, source, line_prime)``, or ``None`` to decline the launch.
+
+    ====== ======== ============= ===================== =========================
+    flag   terminal ask_over_flag prime                 answer
+    ====== ======== ============= ===================== =========================
+    none   no       any           no                    declines (cannot ask)
+    none   yes      any           yes, then asks        the prompt
+    given  yes      True          yes, then asks        the prompt; flag = default
+    given  yes      False         no                    the flag (adopt --mock)
+    given  no       any           no                    the flag
+    ====== ======== ============= ===================== =========================
+
+    A flag typed at a terminal was answered before the prime, which may have
+    moved the head, so the terminal is asked anyway and a different answer wins.
+    A ``failed:`` prime on a real rig declines (D2): a DAQ that cannot drive the
+    line low cannot flip the head either.
+    """
+    if flag is None and not tty:
+        print("Head position unknown: pass --head-up or --head-down "
+              "(the loop issues conditional head commands, so it must not "
+              "be guessed).")
+        return None
+    if flag is not None and not (tty and ask_over_flag):
+        # The flag IS the answer and it pre-dates this process, so a prime now
+        # would land AFTER the answer and could silently invert the belief. The
+        # legitimate caller here is the GUI's child, and the GUI primed before
+        # its own dialog; a plain headless caller gets no prime rather than a
+        # prime that moves the head behind its stated position.
+        print(f"   head line primed: {SKIPPED_ANSWER_PRECEDES_PRIME} (flag given "
+              "without a terminal; the launcher is responsible for the line)")
+        return flag == "--head-up", flag, SKIPPED_ANSWER_PRECEDES_PRIME
+    line_prime = _prime_before_asking(manager)
+    if line_prime is None:
+        return None
+    is_up, source = _ask_with_default(flag)
+    return is_up, source, line_prime
+
+
+def _prime_before_asking(manager) -> str | None:
+    """Prime the line and print the outcome; ``None`` when D2 declines."""
+    from softae.core.head_line import prime_failed, prime_head_line
+    from softae.core.run_lock import rig_is_simulated
+
+    line_prime = prime_head_line(manager)["outcome"]
+    print(f"   head line primed: {line_prime}")
+    if prime_failed(line_prime) and not rig_is_simulated(manager):
+        print("Head line could not be driven low, so the head cannot be flipped "
+              "either: not starting.")
+        return None
+    return line_prime
+
+
+def _ask_with_default(flag: str | None) -> tuple[bool, str]:
+    """Ask on the terminal; a given flag is the default and the source says so."""
+    expected = flag == "--head-up"
+    is_up = _ask_head_raised(default=expected, flag=flag)
+    if flag is None:
+        return is_up, "prompt"
+    verb = "confirmed" if is_up == expected else "overrode"
+    return is_up, f"prompt ({verb} {flag})"
+
+
+def _ask_head_raised(*, default: bool, flag: str | None) -> bool:
+    choices = "[Y/n]" if default else "[y/N]"
+    hint = f" ({flag} says {'raised' if default else 'LOWERED'})" if flag else ""
+    answer = input(f"Is the dispenser head raised?{hint} {choices} ").strip().lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes")
 
 
 def _record_head_registration(run_dir: Any, head: dict[str, Any]) -> None:

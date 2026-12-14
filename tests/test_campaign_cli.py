@@ -654,6 +654,9 @@ class TestCLI:
         assert rec["head"] == head and rec["is_up"] is is_up
         assert rec["source"] == flag
         assert rec["applied"] is True
+        # A flag without a terminal pre-dates the prime, so none is attempted,
+        # and the record says so.
+        assert rec["line_prime"] == "skipped_answer_precedes_prime"
         assert "seq" not in rec          # the narrator's counter is not ours
 
     def test_head_registration_from_the_prompt_says_so(self, monkeypatch):
@@ -675,8 +678,9 @@ class TestCLI:
         head = cli._register_head_state(
             manager, SimpleNamespace(head_up=False, head_down=False))
 
+        # This stand-in syringe cannot prime, and the record says so.
         assert head == {"head": "down", "is_up": False, "source": "prompt",
-                        "applied": True}
+                        "applied": True, "line_prime": "unsupported"}
         assert syringe.is_up is False
 
     def test_head_registration_that_cannot_be_written_does_not_raise(

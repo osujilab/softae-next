@@ -9,7 +9,8 @@ Spec: ``docs/SubAgent docs/campaign_adopt_spec.md`` (RULED 2026-12-10: no anneal
 The work is :mod:`softae.core.campaign_adopt`; this file is the operator surface,
 and its ``run`` follows ``softae-campaign run``'s order of operations
 (:func:`softae.tools.campaign._cmd_run`): liveness peek → rig claim → store →
-park guard → (refusals) → head question → confirmation → unclean-shutdown
+park guard → (refusals) → head-line prime, head question → confirmation →
+unclean-shutdown
 detection → connect → recovery park → the work → disconnect → release.
 
 Exit codes are ``softae-campaign``'s: 0 ok · 1 parked or failed · 2 usage/spec
@@ -101,7 +102,8 @@ def _ask_head(manager: Any, mock: bool) -> dict[str, Any] | None:
     which this command deliberately does not have, so the refusal is said here.
     """
     if mock:
-        head = _register_head_state(manager, SimpleNamespace(head_up=True, head_down=False))
+        head = _register_head_state(manager, SimpleNamespace(head_up=True, head_down=False),
+                                    ask_over_flag=False)
         return None if head is None else {**head, "source": "mock (not asked)"}
     if not sys.stdin or not sys.stdin.isatty():
         print("Head position unknown: run adopt from an interactive terminal — it asks "

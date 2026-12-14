@@ -61,6 +61,7 @@ def _begin_owner_session(manager, window: MainWindow) -> bool:
     :func:`~softae.gui.launch_mode.decide_launch_mode` and this line. Nothing is
     opened, armed further, or asked; the window stays up as a viewer.
     """
+    from softae.core.head_line import prime_head_line, prime_log_level
     from softae.core.rig_session import claim_rig_session
     from softae.core.run_lock import RunLockHeld, busy_rig_message
     from softae.gui.widgets.head_check_dialog import ask_head_state, register_head_state
@@ -79,6 +80,10 @@ def _begin_owner_session(manager, window: MainWindow) -> bool:
     # closed, so the operator confirms it up front; the answer is recorded into
     # the syringe driver's belief (no motion — there is no imminent stage
     # travel at launch).  Re-verified at each HT-experiment / campaign start.
+    # The line is primed low first so a stray edge (line idling high after a
+    # DAQ power-up) moves the head before the operator describes it, not after.
+    line_prime = prime_head_line(manager)["outcome"]
+    log.log(prime_log_level(line_prime), "head line primed: %s", line_prime)
     head_state = ask_head_state(window, context="starting the session")
     register_head_state(manager, head_state)
     manual_tab = getattr(window, "_tab_manual", None)

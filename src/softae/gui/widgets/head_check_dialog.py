@@ -14,6 +14,7 @@ Two entry points:
 
 ``verify_head_before_run``
     The start-gate flow used before an HT experiment or autonomous campaign.
+    Primes the head line low first (:mod:`softae.core.head_line`), then asks.
     Dismiss → abort (returns ``False``); *Lowered* → register **then** issue a
     safety retract before the caller moves the stage.  Registering first matters
     because ``head_retract`` is conditional on the belief.
@@ -21,11 +22,16 @@ Two entry points:
 
 from __future__ import annotations
 
+import logging
 from enum import Enum
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+
+from softae.core.head_line import prime_head_line, prime_log_level
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from softae.server.manager import InstrumentManager
@@ -129,7 +135,12 @@ def verify_head_before_run(
     Policy: dismiss → abort (``False``); *Raised* → register and proceed;
     *Lowered* → register **then** safety-retract before the caller moves the
     stage.  If the retract fails, aborts (``False``).
+
+    The head line is primed low before the question, so any stray edge moves
+    the head before the operator looks, not after they answer.
     """
+    line_prime = prime_head_line(manager)["outcome"]
+    log.log(prime_log_level(line_prime), "head line primed: %s", line_prime)
     state = ask_head_state(parent, context=context)
     if state is HeadState.CANCELLED:
         return False

@@ -345,11 +345,13 @@ class TestClaimRigSession:
 
 def _stub_owner_session(monkeypatch):
     """Replace everything ``_begin_owner_session`` would open or pop up."""
+    from softae.core import head_line
     from softae.gui import app as app_mod
     from softae.gui.widgets import head_check_dialog
 
     stubs = MagicMock()
     monkeypatch.setattr(app_mod, "asyncio", stubs.asyncio)
+    monkeypatch.setattr(head_line, "prime_head_line", stubs.prime_head_line)
     monkeypatch.setattr(head_check_dialog, "ask_head_state", stubs.ask_head_state)
     monkeypatch.setattr(head_check_dialog, "register_head_state",
                         stubs.register_head_state)
@@ -396,9 +398,16 @@ class TestGuiOwnerSessionClaim:
         stubs.ask_head_state.side_effect = lambda *_a, **_k: seen.append(
             rl.read_run_lock())
 
-        _begin_owner_session(_real_heater_mock_stage_manager(), MagicMock())
+        manager = _real_heater_mock_stage_manager()
+        _begin_owner_session(manager, MagicMock())
 
         assert seen and seen[0] is not None, "prompted on an unclaimed rig"
+        # The head line is primed low before the question, so a stray edge moves
+        # the head before the operator describes it (head_line_prime_spec.md).
+        calls = [c[0] for c in stubs.mock_calls]
+        assert "prime_head_line" in calls, "never primed the head line"
+        assert calls.index("prime_head_line") < calls.index("ask_head_state")
+        stubs.prime_head_line.assert_called_once_with(manager)
         _close_scheduled(stubs)
 
     def test_begin_owner_session_with_a_mock_rig_claims_nothing(
@@ -424,6 +433,8 @@ class TestGuiOwnerSessionClaim:
 
         assert stubs.asyncio.ensure_future.call_count == 0, "opened ports anyway"
         assert stubs.ask_head_state.call_count == 0
+        # The other process owns the head line too; priming it would drive its rig.
+        assert stubs.prime_head_line.call_count == 0
         assert rl.read_run_lock().host == "some-other-machine", "stole the claim"
 
 

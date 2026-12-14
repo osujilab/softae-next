@@ -147,6 +147,34 @@ class TestVerifyBeforeRun:
         verify_head_before_run(None, manager)
         assert flips == [1]  # exactly one flip: the safety retract
 
+    def test_verify_primes_the_head_line_before_it_asks(self, qapp, manager, monkeypatch):
+        order: list[str] = []
+        monkeypatch.setattr(hcd, "prime_head_line",
+                            lambda mgr: order.append("prime") or {"outcome": "mock"})
+        monkeypatch.setattr(hcd, "ask_head_state",
+                            lambda *a, **k: order.append("ask") or HeadState.RAISED)
+        assert verify_head_before_run(None, manager) is True
+        assert order == ["prime", "ask"]
+
+    def test_verify_on_a_high_line_registers_the_head_as_it_is_after_the_prime(
+            self, qapp, manager, monkeypatch):
+        """The operator answers by looking; the prime has already moved the head.
+
+        With the line idling high, an unprimed first flip moves the head twice and
+        inverts the belief. Primed first, belief and head agree on every flip.
+        """
+        syr = manager.get("syringe")
+        syr._head_line_high = True
+
+        def _operator_looks(*_a, **_k):
+            return HeadState.RAISED if syr._physical_head_up else HeadState.LOWERED
+
+        monkeypatch.setattr(hcd, "ask_head_state", _operator_looks)
+        assert verify_head_before_run(None, manager) is True
+        for _ in range(2):
+            syr.head_flip()
+            assert syr.is_head_up() is syr._physical_head_up
+
     def test_retract_failure_aborts(self, qapp, manager, monkeypatch):
         monkeypatch.setattr(hcd, "ask_head_state", lambda *a, **k: HeadState.LOWERED)
         monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: None)
