@@ -281,9 +281,11 @@ def _ask_head_raised(*, default: bool, flag: str | None) -> bool:
 def _record_head_registration(run_dir: Any, head: dict[str, Any]) -> None:
     """Append the run's starting head belief to its ``events.jsonl``. Never raises.
 
-    Every conditional head command the campaign issues (``anneal_rest_all``'s
-    descend, ``anneal_leave_rest_all``'s retract) is a flip decided against this
-    belief, so a wrong flag inverts all of them — and without this record a later
+    Every conditional head command the campaign issues (under ``[purge]
+    rest_head = "down"``, ``anneal_rest_all``'s descend and
+    ``anneal_leave_rest_all``'s retract; under ``"up"`` those bracket steps are
+    not emitted) is a flip decided against this belief, so a wrong flag inverts
+    all of them — and without this record a later
     diagnosis cannot tell which flag the run was given
     (``docs/SubAgent docs/gui_reclaim_after_campaign.md`` §4, H2).
 

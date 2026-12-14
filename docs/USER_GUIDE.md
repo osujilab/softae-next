@@ -82,7 +82,7 @@ Everything configurable lives in `softae_config.toml` at the repository root. Th
 | `[deposition]`, `[dropcast]` | Cast engine defaults | `evaporation_pct`, flush + proportional rate |
 | `[liquid_handling]`, `[liquid_handling.line.<id>]` | Volume correction | `enabled`, `beta`, `eta_ref_mpas`, `cracking_kpa_per_valve`, `compliance_uL_per_kpa`, `alpha_base`, `viscosity_mpas` |
 | `[quality]` | Measurement grading | `enabled`, `max_residual_pct`, `max_abs_z`, `min_r_squared` |
-| `[purge]` | Anti-clog purge | `actuate`, cadence, particulate pump |
+| `[purge]` | Anti-clog purge | `actuate`, cadence, particulate pump, `rest_head` |
 | `[eis]` | Analysis engine + campaign objective | `engine`, `objective`, `phase_floor_statistic` |
 | `[eis.gates]` | Admission-gate thresholds | `enabled`, `min_fit_pts`, `kk_resid_pct`, `kk_c`, `rho_degenerate` |
 | `[eis.instrument]` | Measured instrument envelope | `phase_noise_deg`, `z_max_ohm`, `max_amplitude_mV` |
@@ -678,11 +678,11 @@ recovery park at next launch. No caller can ask for the other end state.
 
 **Safe Exit and the head.** If the head is down, Safe Exit asks: **Raise head, then exit** (the
 default, selected by Enter); **Leave head down, then exit** (for a head holding a position — an
-anneal hold in the flush basin, a paused cast, a drop it is sitting in); or **Cancel** (nothing is
-touched, the window stays open). A raised head, an absent or disconnected syringe, or a driver that
-does not track head state all exit without the prompt. Every other route out, including the
-window's X, raises the head. Pumps, temperature, humidifier and lamp are parked unconditionally in
-both modes. If any subsystem fails to park, Safe Exit reports what failed and asks before closing.
+anneal hold in the flush basin under `rest_head = "down"`, a paused cast, a drop it is sitting
+in); or **Cancel** (nothing is touched, the window stays open). A raised head, an absent or
+disconnected syringe, or a driver that does not track head state all exit without the prompt.
+Every other route out, including the window's X, raises the head. Pumps, temperature, humidifier
+and lamp are parked unconditionally in both modes. If any subsystem fails to park, Safe Exit reports what failed and asks before closing.
 
 **Closing mid-run** cooperatively aborts a running experiment, BO campaign or Arrhenius sweep —
 the same effect as its Abort/Stop button — before the window finishes closing.
@@ -723,7 +723,12 @@ the park reason names the refusal first and the step it came from second. Only a
 a well that was measured but gave only a bound is recorded and not told, and what counts as
 *measured* for the park rule is in [§14](#regime-aware-sigma-and-bounds). Stock levels are
 tracked in a ledger and projected before a run alongside projected duration and waste accrual; undeclared stock is "unknown", never "empty". `[purge]` ships `actuate = false`,
-so windows are planned and logged without moving a pump. Parks, gate timeouts, board exchanges,
+so windows are planned and logged without moving a pump. `[purge] rest_head` sets where the
+dispenser head rests during an anneal hold and after a GUI run: `"down"` (shipped) lowers it into
+the flush basin, so the tip sits in flush and a purge there needs no motion; `"up"` leaves it raised
+where the run left it, with no stage travel. With `"up"` the tip sits in air for the whole anneal,
+and an armed purge during the anneal costs a stage move and two head flips (a purge always lowers
+into the basin to dispense, then raises the head again). Any other value is refused. Parks, gate timeouts, board exchanges,
 bound streaks and stock warnings are written to the DataStore as alerts.
 
 ---
@@ -1218,6 +1223,8 @@ Each well is then solved at the thickness its suggestion carries; that thickness
 well and used for its conductivity. The drying assumption (`[deposition] evaporation_pct`) is read
 once when the run starts and used for every well, so editing it mid-run does not change later
 wells. A resumed run keeps the value it started with and warns if the setting has changed since.
+The deposit scale itself cannot change across a resume
+([`--resume`](#rounds-boards-budget-resume)).
 
 With a categorical `thickness_um`, `softae-campaign check` prices stock for the mix of thicknesses a
 grid actually casts; under other optimizers it prices the most expensive level on every well and
@@ -1325,7 +1332,24 @@ scope = "per_batch"
   `rh_setpoint_pct` does not mean 0 %RH. Tolerances and approach timeouts default to the
   *ascending* allowance (1 800 s); set them explicitly wherever the approach is passive, since this
   stage has no active cooling. `check` reports that as an advisory, never a refusal.
-- **An anneal that cannot reach its target parks; it does not start the hold off-target.** After any
+- **A phase's temperature wait judges the setpoint the run commanded.** The band sits around the
+  phase's `temp_setpoint_C`, not whatever the controller shows; a setpoint changed by hand during
+  the wait does not move the band, and one `temp_wait_setpoint_changed` event is recorded. A
+  heat-up that times out, or a cool-down still more than 5 °C above the target, is an ordinary
+  `temp_wait_timeout`: no hold, and the campaign carries on with the stage still heading for the
+  setpoint.
+- **A cool-down that times out within 5 °C above its target is held there.** The run writes the
+  setpoint to the temperature the stage reached (to 0.1 °C), records `temp_wait_cooldown_held`
+  (nominal setpoint, held setpoint, reading, time waited), and goes on to settle and measure, so
+  the stage stays at the held temperature instead of drifting on toward the nominal one. The hold
+  is declined, leaving an ordinary timeout, if anything else wrote the setpoint during the wait: a
+  safe park or a hand edit is never overwritten. Every conditions record stored while the held
+  setpoint is in force carries a note naming the nominal setpoint, so off-nominal reads can be told
+  apart; any later setpoint change ends it. The adopt command (`python -m
+  softae.tools.campaign_adopt`) follows the same rule: it proceeds on a held cool-down and still
+  parks on any other temperature timeout.
+- **An anneal that cannot reach its target parks; it does not start the hold off-target.** This is
+  the anneal task's own approach, which never holds a cool-down as a phase's wait does. After any
   ramp the driver waits for the temperature to enter the tolerance band: **900 s when heating**, **10 800 s
   when the target is below the starting temperature** (the rig has no active cooling, so the two
   are deliberately different; the longer figure is the example budgets' cool-down and is
@@ -1431,7 +1455,12 @@ electrodes still free on the plate, and the unspent budget.
   the board has no name ([§13](#bare-board-baseline-softae-board)). Wells can also be set by hand
   between runs, from Tab 1 ([§4](#4-tab-reference)).
 - `--resume` is off by default. The checkpoint is fingerprinted against the spec; a changed
-  parameter space, objective or optimizer setting is refused rather than continued into.
+  parameter space, objective or optimizer setting is refused rather than continued into. So is a
+  changed deposit scale (`thickness_um`, `thickness_basis` or `target_deposition_uL`), and the
+  message says what the scale was and what it is now. A checkpoint written before the scale joined
+  the fingerprint still resumes, with one warning that its deposit scale could not be verified.
+  `[deposition] evaporation_pct` does not block a resume; it is pinned at launch
+  ([*The deposit scale*](#spec-file)).
 - Every proposal is checked against the deposition twin before anything is cast — a draw that
   would overflow the well is redrawn, never cast. Random draws are filtered the same way as
   Bayesian ones. After 200 refused redraws the optimizer stops suggesting and logs

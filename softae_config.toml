@@ -378,6 +378,11 @@ other_uL          = 10.0     # per purge, on every other line
 # is also a plug line would be credited every flush and never come due.
 particulate_pumps = [1]
 pumps             = [0, 1, 2]
+# Where the dispenser head rests during an anneal hold and after a GUI run.
+# "down" (default): lowered in the flush basin, tip in flush; a purge there costs no motion.
+# "up": raised where the run left it, no stage travel; the tip sits in air for the whole
+# anneal, and an armed purge during it costs a stage move and two head flips.
+rest_head         = "down"   # "down" | "up"
 
 # Waste container (core/consumables.py). Leave `waste_capacity_uL` unset to track the
 # level without enforcing it — undeclared is *unknown*, never full.

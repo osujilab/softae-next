@@ -70,10 +70,17 @@ class BenchDialog(QDialog):
         layout.addLayout(form)
 
         # ── Anti-clog purge ──────────────────────────────────────────────
+        self._purge = None
         if data_store is not None:
             from softae.core.purge import load_purge_settings
 
-            self._purge = load_purge_settings(data_store)
+            try:
+                self._purge = load_purge_settings(data_store)
+            except ValueError as exc:
+                # Refused, not defaulted: controls built on defaults would save
+                # those defaults over the operator's overrides.
+                layout.addWidget(QLabel(f"\nPurge settings unavailable: {exc}"))
+        if self._purge is not None:
             layout.addWidget(QLabel(
                 "\nAnti-clog purge — particulate stock clogs its check valve "
                 "when it sits still. During a run the purge is queued to a safe "
@@ -115,8 +122,6 @@ class BenchDialog(QDialog):
                          self._spin_other):
                 spin.valueChanged.connect(self._refresh_purge_rate)
             self._refresh_purge_rate()
-        else:
-            self._purge = None
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
@@ -160,6 +165,8 @@ class BenchDialog(QDialog):
     def _on_save_purge(self) -> None:
         from softae.core.purge import save_purge_settings
 
+        if self._purge is None:
+            return
         self._purge = self._edited_purge()
         save_purge_settings(self._data_store, self._purge)
         self._refresh_purge_rate()

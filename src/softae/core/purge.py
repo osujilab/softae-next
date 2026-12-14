@@ -41,6 +41,25 @@ DEFAULT_INTERVAL_S = 900.0
 DEFAULT_PARTICULATE_UL = 20.0
 DEFAULT_OTHER_UL = 10.0
 
+#: The poses the dispenser head may rest in during an anneal hold and after a
+#: GUI run. ``"down"`` (default) rests it lowered in the flush basin.
+REST_HEAD_VALUES = ("down", "up")
+DEFAULT_REST_HEAD = "down"
+
+
+def check_rest_head(value: Any) -> str:
+    """Return *value* normalised to ``"up"``/``"down"``, or raise ``ValueError``.
+
+    Never falls back to the default: a typo here decides whether a tip sits in
+    flush or in air for hours, so it is refused rather than guessed at.
+    """
+    if isinstance(value, str) and value.strip().lower() in REST_HEAD_VALUES:
+        return value.strip().lower()
+    raise ValueError(
+        f"[purge] rest_head must be one of {list(REST_HEAD_VALUES)}, "
+        f"got {value!r}"
+    )
+
 
 @dataclass
 class PurgeSettings:
@@ -71,6 +90,11 @@ class PurgeSettings:
     #: non-zero, and a trial that zeroes it correctly leaves it needing a purge.
     particulate_pumps: tuple[int, ...] = (1,)
     pumps: tuple[int, ...] = (0, 1, 2)
+    #: Where the head rests during an anneal hold and after a GUI run:
+    #: ``"down"`` in the flush basin, or ``"up"`` wherever the run left it.
+    #: Applies whether or not purging is enabled — the rest is a pose, not a
+    #: purge — and is deliberately not an operator ``rig_state`` override.
+    rest_head: str = DEFAULT_REST_HEAD
 
     def volume_for(self, pump_id: int) -> float:
         """Purge volume for one pump."""
@@ -115,6 +139,7 @@ class PurgeSettings:
 
     def validated(self) -> "PurgeSettings":
         """Return self, or raise if the settings cannot work."""
+        self.rest_head = check_rest_head(self.rest_head)
         if self.enabled:
             if self.interval_s <= 0:
                 raise ValueError("purge interval must be > 0 s")
@@ -156,6 +181,7 @@ def purge_settings(config: dict[str, Any] | None = None) -> PurgeSettings:
         other_uL=_f("other_uL", DEFAULT_OTHER_UL),
         particulate_pumps=_ids("particulate_pumps", (1,)),
         pumps=_ids("pumps", (0, 1, 2)),
+        rest_head=check_rest_head(config.get("rest_head", DEFAULT_REST_HEAD)),
     )
 
 

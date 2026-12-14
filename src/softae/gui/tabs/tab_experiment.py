@@ -1778,9 +1778,10 @@ class ExperimentBuilderTab(DaemonRunnerMixin, QWidget):
         try:
             # Claim the rig for the run and return it to idle rest afterwards.
             # HT workflows end with the head retracted wherever they finished;
-            # the resting convention is head DOWN in the flush basin, so without
-            # this the tip sits in air between runs — the exact failure the
-            # anti-clog work exists to prevent.
+            # under `[purge] rest_head = "down"` (the default) the resting
+            # convention is head DOWN in the flush basin, so without this the
+            # tip sits in air between runs — the exact failure the anti-clog
+            # work exists to prevent. Under "up" the rest only retracts.
             with rig_run(self, f"ht:{getattr(wf, 'name', 'workflow')}",
                          instruments=workflow_instruments(wf)) as claim:
                 # Pausing re-enables Manual Control (operator ruling), and the

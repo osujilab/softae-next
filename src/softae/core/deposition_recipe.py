@@ -791,6 +791,11 @@ def build_recipe_deposition_workflow(
 
         The trailing retract is not optional: the head guard refuses stage motion
         while lowered, so leaving it down would block the next phase.
+
+        ``[purge] rest_head = "up"`` drops the bracket: only the anneal step is
+        emitted, the head stays raised where casting left it and the stage does
+        not travel. The tip then sits in air for the hold, and a purge during it
+        costs a stage move and two head flips.
         """
         where = f"channel {ch}" if ch is not None else "the whole plate"
         # Every other `_require_task` site lets an undeclared name mean "nothing
@@ -820,6 +825,8 @@ def build_recipe_deposition_workflow(
         if ch is not None:
             tags["channel"] = str(ch)
         suffix = f"ch{ch}" if ch is not None else "all"
+        if _rest_head() == "up":
+            return [step.with_tags(**tags, purge_window="concurrent")]
         return [
             *_rest_at_flush_steps(suffix, tags),
             # A purge window like any other. The executor re-offers on a cadence
@@ -830,6 +837,27 @@ def build_recipe_deposition_workflow(
             WorkflowStep(name=f"anneal_leave_rest_{suffix}", instrument="syringe",
                          method="head_retract", params={}).with_tags(**tags),
         ]
+
+    resolved_rest_head: str | None = None
+
+    def _rest_head() -> str:
+        """``[purge] rest_head``, read once per compile; an invalid value refuses.
+
+        Memoised so a config edit mid-compile cannot give one plan two poses.
+        Read lazily, so a plan with no anneal phase never consults it.
+        """
+        nonlocal resolved_rest_head
+        if resolved_rest_head is not None:
+            return resolved_rest_head
+        from softae.core.purge import purge_settings
+
+        try:
+            resolved_rest_head = purge_settings().rest_head
+        except ValueError as exc:
+            raise PlanCompileError(
+                f"cannot decide where the head rests during the anneal: {exc}"
+            ) from exc
+        return resolved_rest_head
 
     def _rest_at_flush_steps(suffix: str, tags: dict) -> list[WorkflowStep]:
         """Travel to the flush basin and lower the head, in that order."""

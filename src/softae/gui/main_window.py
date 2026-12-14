@@ -163,11 +163,24 @@ class MainWindow(QMainWindow):
         from softae.core.rig_activity import RigActivity
 
         # Let the stage see head state so it refuses to translate while lowered.
-        # Load-bearing now that head-down is the RESTING state rather than a
-        # brief interval inside a known sequence.
+        # Load-bearing under `[purge] rest_head = "down"` (the default), where
+        # head-down is the RESTING state rather than a brief interval inside a
+        # known sequence; under "up" the head rests raised.
         attach_head_guard(manager)
 
-        self._purge_scheduler = attach_purge_scheduler(manager, data_store=data_store)
+        #: Why the purge settings could not be loaded, shown once the window has
+        #: a status bar. ``None`` when they loaded.
+        self._purge_settings_error: str | None = None
+        try:
+            self._purge_scheduler = attach_purge_scheduler(manager, data_store=data_store)
+        except ValueError as exc:
+            # An invalid `[purge]` section (e.g. a `rest_head` typo) is refused,
+            # never defaulted — but it must not kill the window that would tell
+            # the operator so. With no scheduler there is no purge runner and no
+            # timer, and the idle rest re-reads the setting and refuses motion.
+            logger.warning("purge_settings_invalid", error=str(exc))
+            self._purge_scheduler = None
+            self._purge_settings_error = str(exc)
         #: Who currently owns the hardware. The purge asks and defers; it never
         #: waits, because a background timer that can block is one that can
         #: deadlock a run.
@@ -257,6 +270,8 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_toolbar()
         self._build_statusbar()
+        if self._purge_settings_error is not None:
+            self._report_purge_settings_error(self._purge_settings_error)
 
         # The window's other periodic tick, and in attach mode its only one. See
         # `_CAMPAIGN_POLL_MS` for the cadence and `_on_campaign_tick` for the
@@ -673,6 +688,22 @@ class MainWindow(QMainWindow):
         self._status_bar = InstrumentStatusBar(self._manager, poller=self._poller)
         self.setStatusBar(self._status_bar)
 
+    def _report_purge_settings_error(self, error: str) -> None:
+        """Tell the operator the purge settings were refused, without blocking.
+
+        ``open()`` rather than ``exec()``: this runs inside the constructor, and
+        a modal loop there would hold the window — and any offscreen test that
+        builds one — until somebody clicks.
+        """
+        text = (f"The purge settings in softae_config.toml are invalid, so "
+                f"anti-clog purging is off and the idle rest is refused:\n\n{error}"
+                f"\n\nFix [purge] and restart the GUI.")
+        self.statusBar().showMessage(f"Purge settings invalid: {error}")
+        box = QMessageBox(QMessageBox.Icon.Warning, "Purge settings invalid",
+                          text, QMessageBox.StandardButton.Ok, self)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
+
     # --- Catalogs --------------------------------------------------------------
 
     def _load_catalogs_from_root(self) -> tuple[ChemicalCatalog, SolutionCatalog]:
@@ -935,17 +966,22 @@ class MainWindow(QMainWindow):
     # ── Anti-clog purge (P8) ─────────────────────────────────────────────────
 
     def enter_idle_rest(self) -> bool:
-        """Rest the rig at the flush station, head down — tip protected.
+        """Return the rig to its rest pose per ``[purge] rest_head``.
 
-        Works from any pose (it retracts before travelling), so it is safe to
-        call at the end of *any* run regardless of where that run left things.
+        Under ``"down"`` (the default) it rests at the flush station, head down —
+        tip protected; this works from any pose (it retracts before travelling),
+        so it is safe to call at the end of *any* run regardless of where that
+        run left things. Under ``"up"`` the head is only retracted where it is,
+        with no travel. An invalid value is refused with no motion at all.
         """
         from softae.core.purge_runner import enter_idle_rest
 
         result = enter_idle_rest(
             self._manager, park_reason=self._park_reason, state=self._idle_rest
         )
-        if not result.entered:
+        if result.head_raised:
+            logger.info("idle_rest_raised", reason=result.reason)
+        elif not result.entered:
             logger.info("idle_rest_not_entered", reason=result.reason)
         return result.entered
 
@@ -962,8 +998,10 @@ class MainWindow(QMainWindow):
 
         **This is the convention every run path should use.** It replaces the
         previous situation where each workflow simply left the head retracted
-        wherever it finished — fine when head-up was the resting state, wrong now
-        that the tip is meant to sit in flush between runs.
+        wherever it finished — fine when head-up was the resting state, wrong
+        under ``[purge] rest_head = "down"`` (the default), where the tip is meant
+        to sit in flush between runs. Under ``"up"`` the rest afterwards only
+        retracts the head where the run left it.
 
         Ownership is claimed for the whole block so the background purge timer
         defers instead of competing, and idle rest is restored on **every** exit
@@ -979,9 +1017,10 @@ class MainWindow(QMainWindow):
         that drives none. An Arrhenius sweep commands the heater, the humidity
         controller and the potentiostat and never the syringe or the stage: it
         wants the claim (so the purge defers rather than travelling the stage out
-        from under a board at setpoint) and none of the motion, since the tip is
-        better left resting in flush for the hours the sweep lasts than retracted
-        into air.
+        from under a board at setpoint) and none of the motion: under
+        ``rest_head = "down"`` the tip is better left resting in flush for the
+        hours the sweep lasts than retracted into air, and under ``"up"`` there
+        is no rest pose to leave or restore.
 
         Yields a :class:`~softae.gui.rig_claim.RigRunClaim` — the run's handle on
         its *own* claim, used to suspend it while the run is held at a pause. The

@@ -93,10 +93,11 @@ def rig_run(host, owner: str, *,
 
     ``manage_rest`` decides whether the window also takes the rig out of, and
     back to, idle rest around the block. A run that drives no fluidics wants the
-    claim and nothing else: retracting the tip out of the flush basin for the
-    hours an Arrhenius sweep lasts is worse for the line than leaving it there,
-    and travelling the stage home afterwards would be motion this run never asked
-    for.
+    claim and nothing else: under ``[purge] rest_head = "down"`` retracting the
+    tip out of the flush basin for the hours an Arrhenius sweep lasts is worse
+    for the line than leaving it there, and travelling the stage home afterwards
+    would be motion this run never asked for. (Under ``"up"`` the rest only
+    retracts the head, so there is no basin to leave.)
 
     Yields a :class:`RigRunClaim` so the run can suspend its **own** claim while
     it is held at a pause (``with rig_run(...) as claim``). Callers that ignore

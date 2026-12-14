@@ -12,7 +12,9 @@ one has a physical effect rather than a data one.
 
 **Idle rest.** The rig's resting state between runs is *stage at the flush
 position, head lowered*, tip immersed. That protects the dispenser tip, and it is
-where a purge can happen with no stage motion at all.
+where a purge can happen with no stage motion at all. ``[purge] rest_head = "up"``
+instead rests the head raised wherever the run left it; a purge then travels and
+lowers as it does from any raised pose, and raises the head again afterwards.
 
 ⚠️ **Idle rest is the opposite of a safe park and must never be confused with
 it.** `safe_park` retracts the head because a fault occurred and a human may
@@ -28,6 +30,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
+
+from softae.core.purge import check_rest_head
 
 # `RigPose` and `classify_pose` were defined here and now live in
 # `core/rig_pose.py`, because a *third* consumer appeared — Pause's "next safe
@@ -142,8 +146,12 @@ class PurgeRunner:
         flush_rate_uL_min: float = 200.0,
         data_store: Any = None,
         defer_alert_after_s: "float | None" = DEFAULT_DEFER_ALERT_S,
+        rest_head: "str | None" = None,
     ) -> None:
         self._manager = manager
+        #: ``None`` reads ``[purge] rest_head`` at each purge (never cached);
+        #: a value pins it, which is for tests and callers that own the config.
+        self._rest_head = None if rest_head is None else check_rest_head(rest_head)
         self._scheduler = scheduler
         self._waste = waste_ledger
         #: Callable returning a park reason (truthy = parked). A parked rig is
@@ -396,10 +404,20 @@ class PurgeRunner:
         # HEAD_UP — the pose check refused every other case that needs motion.
         pose_before = self._pose()
         repositioned = pose_before is not RigPose.AT_FLUSH
+        leave_raised = not end_at_idle_rest
         if repositioned:
+            # The end pose is settled BEFORE any motion, so an invalid
+            # setting refuses the purge rather than stranding the head down.
+            # With `rest_head = "up"` the rig's rest is raised, so even the idle
+            # timer's `end_at_idle_rest` purge puts the head back up.
+            try:
+                leave_raised = leave_raised or self._resolved_rest_head() == "up"
+            except ValueError as exc:
+                return PurgeOutcome(skipped_reason=str(exc))
+            # Purging itself always lowers into the basin, whatever the rest.
             result = enter_idle_rest(
                 self._manager, park_reason=self._park_reason,
-                state=self.idle_rest, flush_xy=self._flush_xy,
+                state=self.idle_rest, flush_xy=self._flush_xy, rest_head="down",
             )
             if not result.entered:
                 # Could not get to the basin: skip without resetting the timer,
@@ -449,14 +467,22 @@ class PurgeRunner:
         # `precondition_flush` and `single_drop_simul` open with a bare
         # `move_to` and no retract — so a purge that lowered the head would make
         # the very next step trip the stage head guard and fail the channel.
-        if repositioned and not end_at_idle_rest:
+        if repositioned and leave_raised:
             if not leave_idle_rest(self._manager, state=self.idle_rest):
                 errors.append("could not retract the head after purging")
 
         logger.info("purge_performed", context=context, volumes_uL=moved,
                     total_uL=sum(moved.values()), errors=errors,
-                    repositioned=repositioned, left_at_rest=end_at_idle_rest)
+                    repositioned=repositioned, left_at_rest=not leave_raised)
         return PurgeOutcome(performed=bool(moved), volumes_uL=moved, errors=errors)
+
+    def _resolved_rest_head(self) -> str:
+        """``[purge] rest_head`` as of now; raises ``ValueError`` if invalid."""
+        if self._rest_head is not None:
+            return self._rest_head
+        from softae.core.purge import purge_settings
+
+        return purge_settings().rest_head
 
 
 class NullPurgeRunner:
@@ -520,8 +546,13 @@ class NullPurgeRunner:
 
 @dataclass
 class IdleRestResult:
+    #: The rig is at the flush basin, head down, and the idle state says so.
     entered: bool
     reason: str | None = None
+    #: The rest was taken RAISED (``rest_head = "up"``): head confirmed up,
+    #: no travel, and ``entered`` stays False because the rig is not at the
+    #: basin and must not be treated as a place to purge in place.
+    head_raised: bool = False
 
 
 def enter_idle_rest(
@@ -530,6 +561,7 @@ def enter_idle_rest(
     park_reason: Any = None,
     state: "IdleRestState | None" = None,
     flush_xy: "tuple[float, float] | None" = None,
+    rest_head: "str | None" = None,
 ) -> IdleRestResult:
     """Bring the rig to its resting state: at the flush station, head down.
 
@@ -541,6 +573,10 @@ def enter_idle_rest(
     Refuses while a park reason is outstanding. A parked rig was deliberately
     made safe — putting its head back down would erase the one visible sign that
     something went wrong, and would do so silently overnight.
+
+    ``rest_head`` is ``[purge] rest_head`` (read now when ``None``). With
+    ``"up"`` the rest is taken raised: retract if lowered, then stop — see
+    :func:`_rest_raised`. A purge positioning itself passes ``"down"``.
     """
     if park_reason is not None:
         try:
@@ -550,6 +586,18 @@ def enter_idle_rest(
         if reason:
             logger.info("idle_rest_refused", reason=reason)
             return IdleRestResult(False, f"rig is parked ({reason})")
+
+    try:
+        if rest_head is None:
+            from softae.core.purge import purge_settings
+
+            rest_head = purge_settings().rest_head
+        rest_head = check_rest_head(rest_head)
+    except ValueError as exc:
+        logger.warning("idle_rest_refused", reason=str(exc))
+        return IdleRestResult(False, str(exc))
+    if rest_head == "up":
+        return _rest_raised(manager, state=state)
 
     # Retract before travelling, from whatever pose the last run left behind.
     try:
@@ -584,6 +632,32 @@ def enter_idle_rest(
         state.mark_entered()
     logger.info("idle_rest_entered", flush_xy=list(flush_xy))
     return IdleRestResult(True)
+
+
+def _rest_raised(manager: Any, *, state: "IdleRestState | None") -> IdleRestResult:
+    """``rest_head = "up"``: retract if the belief says down, then stop.
+
+    No travel and no descend. The idle state is cleared, never entered: the rig
+    is not at the basin, so it must not authorise a purge in place — a purge
+    from here travels and lowers like any other from a raised head.
+    """
+    if state is not None:
+        state.mark_left()
+    try:
+        syringe = manager.get("syringe")
+        is_up = getattr(syringe, "is_head_up", None)
+        if not callable(is_up):
+            # A pose that cannot be read is not reported as "raised".
+            logger.warning("idle_rest_raised_unverified")
+            return IdleRestResult(False, "head position cannot be read")
+        if not is_up():
+            syringe.head_retract()
+    except Exception as exc:
+        logger.warning("idle_rest_retract_failed", error=str(exc))
+        return IdleRestResult(False, f"could not retract the head: {exc}")
+    logger.info("idle_rest_entered_raised")
+    return IdleRestResult(False, "rest_head is 'up': the head rests raised",
+                          head_raised=True)
 
 
 def leave_idle_rest(manager: Any, *, state: "IdleRestState | None" = None) -> bool:
