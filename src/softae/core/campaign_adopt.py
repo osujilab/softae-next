@@ -208,8 +208,14 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
 
 async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *,
                            manager: Any, data_store: Any, run_id: str, emit: Callable,
-                           sleep: Any = None, now: Any = None) -> tuple[Any, dict[int, Any]]:
-    """A6 second half + A7. MIRRORS ``_equilibrate`` minus the loop bookkeeping."""
+                           sleep: Any = None, now: Any = None,
+                           settle_exclude: frozenset[int] = frozenset(),
+                           ) -> tuple[Any, dict[int, Any]]:
+    """A6 second half + A7. MIRRORS ``_equilibrate`` minus the loop bookkeeping.
+
+    *settle_exclude* channels are measured every round and in the production read,
+    but their fits reach the settle gate as absent (Q11, hand-cast reference wells).
+    """
     from softae.analysis.equilibration import round_rh_median
     from softae.core.data_store import _now_iso
     from softae.core.production_read import take_production_read
@@ -244,7 +250,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     outcome, last_raws = await drive_settle_phase(
         plan.settle, channels=channels, measure_round=_round,
         fits_from=lambda raws: watch(settle_round_fits(
-            raws, channels, thickness_for=analysis.thickness_for, regime=analysis.regime,
+            {ch: r for ch, r in raws.items() if ch not in settle_exclude},
+            channels, thickness_for=analysis.thickness_for, regime=analysis.regime,
             cell_capacitance_for=analysis.c_cell)),
         r1_bound_ohms=settle_r1_bound_ohms(), rh_for_round=_rh,
         on_round=lambda i, check: emit(
@@ -255,6 +262,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     tags: dict[int, dict[str, str]] = {}                # MIRRORS the T11.33 relay
     for ch in channels:
         tags[ch] = {"certification": outcome.outcome}
+        if ch in settle_exclude:
+            tags[ch]["settle_excluded"] = "reference"
         verdict = outcome.by_channel.get(ch)
         if verdict is not None:
             tags[ch]["well_verdict"] = verdict.word
@@ -276,6 +285,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
             raws[ch] = last_raws[ch]
             emit("production_read_incomplete", channel=ch, fell_back_to="last_settle_round")
     payload = {"channels": list(channels), **outcome.as_dict()}   # MIRRORS _record_settle
+    if settle_exclude:
+        payload["settle_excluded_references"] = sorted(settle_exclude)
     emit("settle_verdict", **payload)
     try:
         (data_store.run_dir(run_id) / "settle.json").write_text(
@@ -452,6 +463,7 @@ async def run_adoption(
     on_event: Callable[[dict[str, Any]], Any] | None = None,
     sleep: Any = None,
     now: Any = None,
+    settle_exclude: frozenset[int] = frozenset(),
 ) -> AdoptionResult:
     """A3-A9 on a CONNECTED manager. Refuses a plan with refusals before writing.
 
@@ -462,9 +474,16 @@ async def run_adoption(
     :func:`plan_adoption` does not count (R1) — so a parked adoption can simply be
     run again. A well whose extractor raises is recorded unmeasured and the run
     ends ``partial`` (R2).
+
+    *settle_exclude* (Q11): channels measured like every other well but kept out of
+    the settle criterion; an excluded channel the plan does not adopt is refused.
     """
     if not plan.ok:
         raise AdoptionRefused("; ".join(plan.refusals))
+    settle_exclude = frozenset(int(ch) for ch in settle_exclude)
+    if not settle_exclude <= set(plan.channels):
+        raise AdoptionRefused(f"settle_exclude {sorted(settle_exclude - set(plan.channels))} "
+                              "names channel(s) this adoption does not read")
 
     emit = _Emitter(on_event)
     conditions_pub = None
@@ -482,7 +501,7 @@ async def run_adoption(
                                     run_id=run_id, emit=emit)
         outcome, raws = await _settle_and_read(
             plan, spec, analysis, manager=manager, data_store=data_store, run_id=run_id,
-            emit=emit, sleep=sleep, now=now)
+            emit=emit, sleep=sleep, now=now, settle_exclude=settle_exclude)
 
         result = AdoptionResult(run_id=run_id, status="done", settle=outcome.as_dict())
         for well in plan.wells:                          # A8 + A9

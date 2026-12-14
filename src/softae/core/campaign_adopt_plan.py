@@ -29,10 +29,22 @@ ADOPT_MODE = "campaign_adopt"
 ADOPTED_FROM_EVENT = "adopted_from"
 #: The event recording that the cure was not completed as specified.
 ANNEAL_DEVIATION_EVENT = "anneal_deviation"
-#: ``AnnealRecord.source`` values. The actual hold is either reported by the
-#: operator or unknown — never inferred from the last read, which is only a floor.
+#: ``AnnealRecord.source`` values. The actual hold is reported by the operator,
+#: recorded by the driver's own hold events, or unknown — never inferred from the
+#: last read, which is only a floor.
 ANNEAL_SOURCE_OPERATOR = "operator-reported"
+ANNEAL_SOURCE_RUN_RECORD = "run-record"
 ANNEAL_SOURCE_UNKNOWN = "unknown"
+#: ``AnnealRecord.reported_via`` for an operator-reported end: the hand-cast sheet
+#: (run A's :data:`HANDCAST_ANNEAL_EVENT`) or ``--anneal-ended-utc``.
+REPORTED_VIA_SHEET = "sheet"
+REPORTED_VIA_FLAG = "flag"
+#: Run A's event carrying the operator's own anneal, verbatim from the sheet
+#: (``handcast_adopt_spec.md`` §5). Read here, written by ``campaign_handcast``.
+HANDCAST_ANNEAL_EVENT = "handcast_anneal_reported"
+#: How far ``--anneal-ended-utc`` may sit from the sheet's own end before the plan
+#: refuses: the two are one fact, so a wider gap means one of them is wrong.
+FLAG_SHEET_AGREEMENT_S = 60.0
 
 
 class AdoptionRefused(RuntimeError):
@@ -54,9 +66,11 @@ class AdoptedWell:
 class AnnealRecord:
     """The interrupted cure: the dead run's record plus the operator's report.
 
-    ``actual_hold_s`` is set ONLY from an operator-reported end time. Without one
-    it is ``None`` and ``lower_bound_hold_s`` (hold start → the last in-run
-    conditions read) says how much is known for certain.
+    ``actual_hold_s`` is set ONLY from a reported end time: the operator's (the
+    hand-cast sheet or ``--anneal-ended-utc``, named by ``reported_via``) or the
+    driver's own ``anneal_hold_ended`` (``source="run-record"``, end in
+    ``recorded_ended_at``). Without one it is ``None`` and ``lower_bound_hold_s``
+    (hold start → the last in-run conditions read) says how much is known for certain.
     """
 
     spec_hold_s: float | None
@@ -69,6 +83,8 @@ class AnnealRecord:
     actual_hold_s: float | None
     source: str
     note: str | None = None
+    reported_via: str | None = None
+    recorded_ended_at: str | None = None
 
     def as_event(self, dead_run_id: str) -> dict[str, Any]:
         return {"adopted_from": dead_run_id, **asdict(self),
@@ -77,9 +93,11 @@ class AnnealRecord:
     def describe(self) -> str:
         def _s(v: Any) -> str:
             return "unknown" if v is None else f"{float(v):.0f} s"
-        actual = (f"{_s(self.actual_hold_s)} (operator-reported end "
-                  f"{self.operator_ended_at})" if self.actual_hold_s is not None
-                  else f"UNKNOWN (no --anneal-ended-utc; at least "
+        end = self.operator_ended_at or self.recorded_ended_at
+        via = f" via {self.reported_via}" if self.reported_via else ""
+        actual = (f"{_s(self.actual_hold_s)} ({self.source}{via} end {end})"
+                  if self.actual_hold_s is not None
+                  else f"UNKNOWN (no reported end{', end ' + end if end else ''}; at least "
                        f"{_s(self.lower_bound_hold_s)} by the last in-run read)")
         pv = "" if self.last_stage_pv_C is None else f", stage {self.last_stage_pv_C:g} C"
         target = self.target_C if self.target_C is not None else "?"
@@ -235,47 +253,119 @@ def _last_conditions_read(run_dir: Path) -> tuple[Any, Any]:
             env.get("stage_temp_pv_C") if isinstance(env, dict) else None)
 
 
+def _last_event(events: Sequence[dict], event_type: str) -> dict:
+    found = [e for e in events if e.get("type") == event_type]
+    return found[-1] if found else {}
+
+
+def _aware(value: Any) -> datetime | None:
+    """An ISO time WITH an offset, else ``None`` (``"unknown"`` included)."""
+    parsed = _parse_ts(value)
+    return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+
+def _hold_start(sheet: dict, driver: dict) -> tuple[str | None, Any]:
+    """``(hold start ISO, target °C)``: the sheet's statement first, else the driver's event."""
+    if sheet and _aware(sheet.get("hold_started_at")) is not None:
+        return str(sheet["hold_started_at"]), sheet.get("setpoint_C")
+    if driver:
+        return driver.get("ts"), driver.get("target_C")
+    return None, sheet.get("setpoint_C") if sheet else None
+
+
+def _sheet_note(sheet: dict, note: str | None) -> str | None:
+    """The sheet's method, ramp and RH beside its note, then the operator's flag note."""
+    parts = []
+    if sheet:
+        parts.append(f"{sheet.get('method', 'manual')}; ramp {sheet.get('ramp', 'unknown')}; "
+                     f"RH {sheet.get('rh_pct', 'unknown')}")
+        if sheet.get("note"):
+            parts.append(str(sheet["note"]))
+    if note:
+        parts.append(note)
+    return "; ".join(parts) or None
+
+
+def _reported_end(ended_utc: str | None, sheet: dict, driver_end: dict,
+                  refusals: list[str]) -> tuple[datetime | None, str | None, str]:
+    """``(end, reported_via, source)`` in E1's precedence: flag, sheet, driver, unknown."""
+    flag = None
+    if ended_utc:
+        try:
+            flag = parse_utc(ended_utc)
+        except ValueError:
+            refusals.append(f"--anneal-ended-utc {ended_utc!r} is not an ISO time")
+            return None, None, ANNEAL_SOURCE_UNKNOWN
+    stated = _aware(sheet.get("hold_ended_at")) if sheet else None
+    if flag is not None and stated is not None and \
+            abs((flag - stated).total_seconds()) > FLAG_SHEET_AGREEMENT_S:
+        refusals.append(f"--anneal-ended-utc {flag.isoformat()} disagrees with the sheet's "
+                        f"hold_ended_at {stated.isoformat()} by more than "
+                        f"{FLAG_SHEET_AGREEMENT_S:g} s; correct one of them")
+    if flag is not None:
+        return flag, REPORTED_VIA_FLAG, ANNEAL_SOURCE_OPERATOR
+    if stated is not None:
+        return stated, REPORTED_VIA_SHEET, ANNEAL_SOURCE_OPERATOR
+    recorded = _aware(driver_end.get("ts")) if driver_end else None
+    if recorded is not None:
+        return recorded, None, ANNEAL_SOURCE_RUN_RECORD
+    return None, None, ANNEAL_SOURCE_UNKNOWN
+
+
 def _anneal_record(spec: Any, events: Sequence[dict], run_dir: Path, *,
                    ended_utc: str | None, note: str | None) -> tuple[AnnealRecord, list[str]]:
     """The cure record: the dead run's own files, plus the operator's end time.
 
-    The actual hold is the operator-reported end minus the recorded hold start,
-    or unknown. The last in-run conditions read is a floor, never the answer:
-    the host died there, and nothing recorded what the heater did afterwards.
+    E1 (``handcast_adopt_spec.md`` §9). The hold START is the hand-cast sheet's
+    statement (run A's :data:`HANDCAST_ANNEAL_EVENT`) or the driver's
+    ``anneal_hold_started``; the END is, in order, ``--anneal-ended-utc``, the
+    sheet's ``hold_ended_at``, the driver's ``anneal_hold_ended``, else unknown.
+    The actual hold is end minus start, or unknown.
+
+    The last in-run conditions read is a floor on the FLAG only, never the answer:
+    the flag reports a hold the host died during, so the hold outlived that read.
+    The other two ends do not: a driver's ``anneal_hold_ended`` precedes the
+    cool-down reads of a run that died later, and a sheet's end precedes run A
+    altogether (the operator ends the hold before registering), so a read after
+    either is expected and is not grounds to refuse.
     """
-    holds = [e for e in events if e.get("type") == "anneal_hold_started"]
-    started = holds[-1] if holds else {}
+    sheet = _last_event(events, HANDCAST_ANNEAL_EVENT)
+    driver = _last_event(events, "anneal_hold_started")
+    driver_end = _last_event(events, "anneal_hold_ended") if driver else {}
+    start_iso, target = _hold_start(sheet, driver)
     last_at, last_pv = _last_conditions_read(run_dir)
-    t0, t_last = _parse_ts(started.get("ts")), _parse_ts(last_at)
+    t0, t_last = _parse_ts(start_iso), _parse_ts(last_at)
     lower = (t_last - t0).total_seconds() if t0 and t_last else None
     spec_hold = _spec_hold_s(spec)
-    if spec_hold is None and started.get("hold_s") is not None:
-        spec_hold = float(started["hold_s"])
+    if spec_hold is None and driver.get("hold_s") is not None:
+        spec_hold = float(driver["hold_s"])
 
     refusals: list[str] = []
-    ended_iso, actual = None, None
-    if ended_utc:
-        try:
-            ended = parse_utc(ended_utc)
-            ended_iso = ended.isoformat()
-        except ValueError:
-            ended = None
-            refusals.append(f"--anneal-ended-utc {ended_utc!r} is not an ISO time")
-        if ended is not None and t0 is None:
-            refusals.append("--anneal-ended-utc was given but the dead run recorded no "
-                            "`anneal_hold_started` event, so no hold can be computed")
-        elif ended is not None:
-            actual = (ended - t0).total_seconds()
-            if actual < 0 or (lower is not None and actual < lower):
-                refusals.append(f"--anneal-ended-utc {ended_iso} is before the hold "
-                                "start or the last in-run read")
+    ended, via, source = _reported_end(ended_utc, sheet, driver_end, refusals)
+    actual = None
+    if ended is not None and t0 is None and via == REPORTED_VIA_FLAG:
+        refusals.append("--anneal-ended-utc was given but the dead run recorded no hold "
+                        "start from any source (no `anneal_hold_started` event and no "
+                        "sheet `hold_started_at`), so no hold can be computed" if sheet else
+                        "--anneal-ended-utc was given but the dead run recorded no "
+                        "`anneal_hold_started` event, so no hold can be computed")
+        source = ANNEAL_SOURCE_UNKNOWN          # an end with no start measures nothing
+    elif ended is not None and t0 is not None:
+        actual = (ended - t0).total_seconds()
+        if via == REPORTED_VIA_FLAG and (actual < 0 or (lower is not None and actual < lower)):
+            refusals.append(f"--anneal-ended-utc {ended.isoformat()} is before the hold "
+                            "start or the last in-run read")
+        elif actual < 0:          # no measurement; the sheet's own validation refuses it
+            actual = None
+    ended_iso = ended.isoformat() if ended is not None else None
     record = AnnealRecord(
-        spec_hold_s=spec_hold, target_C=started.get("target_C"),
-        hold_started_at=started.get("ts"), last_conditions_at=last_at,
+        spec_hold_s=spec_hold, target_C=target,
+        hold_started_at=start_iso, last_conditions_at=last_at,
         last_stage_pv_C=last_pv, lower_bound_hold_s=lower,
-        operator_ended_at=ended_iso, actual_hold_s=actual,
-        source=ANNEAL_SOURCE_OPERATOR if actual is not None else ANNEAL_SOURCE_UNKNOWN,
-        note=note or None)
+        operator_ended_at=ended_iso if via is not None else None,
+        actual_hold_s=actual, source=source,
+        note=_sheet_note(sheet, note), reported_via=via,
+        recorded_ended_at=ended_iso if source == ANNEAL_SOURCE_RUN_RECORD else None)
     return record, refusals
 
 
