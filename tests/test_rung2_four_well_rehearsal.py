@@ -778,43 +778,67 @@ def test_a_ceiling_board_stamps_its_own_word_rather_than_settled(
             == [SETTLE_CEILING] * len(CHANNELS))
 
 
+def _deviation_word_by_channel(run: Rehearsal) -> dict[int, str]:
+    """``{channel: word}`` from the run's one ``settle_verdict`` event (F6 S3)."""
+    verdict = run.of_type("settle_verdict")[0]
+    return {int(ch): wv["word"]
+            for ch, wv in verdict["deviation_by_channel"].items()}
+
+
 @pytest.mark.slow
-def test_the_per_well_settle_columns_are_null_under_the_deviation_criterion(
-    settled_run: Rehearsal
+def test_per_well_settle_columns_under_deviation_carry_the_well_word_and_no_rate(
+    settled_run: Rehearsal, ceiling_run: Rehearsal
 ):
-    """The other three of T11.33's four columns — NULL here is a fact, not a gap.
+    """The other three of T11.33's four columns, under the shipped default.
 
     Step 2 writes **four** columns, and they carry two different facts, which is
     why they are four and not one. ``certification`` is the **board's**
     ``SETTLE_*`` word; ``well_verdict`` / ``rate_per_hour`` /
     ``upper_bound_per_hour`` are **this well's own**. A quiet well on a board
-    that timed out is ``(ceiling, rate_quiet)``, and one column cannot say that.
+    that timed out is ``(ceiling, settled)``, and one column cannot say that.
 
-    All three are NULL on this board, legitimately and by construction. The
-    chain: ``_settle_plan`` never names a ``criterion``, so the plan carries the
-    shipped ``SETTLE_CRITERION_DEVIATION`` default; under it
-    ``SettleTracker.observe`` leaves ``last_rate`` at ``None``; so
-    ``SettleOutcome.by_channel`` is ``{}``; so ``_equilibrate`` stamps the
-    ``certification`` tag and **no** per-well tag; so the router's present-only
-    ``tags.get`` leaves the three columns unset. Only ``criterion="rate"`` or
-    ``"both"`` ever populates them, and no board in this module runs one — the
-    populated case belongs where the rate criterion is actually driven, in
+    **``well_verdict`` is filled under deviation** since F6 S3 (operator rulings
+    2026-12-15, ``settle_unsettleable_wells_spec.md`` sec. 7): the campaign path
+    always runs the tracker under a ``WellPolicy``, so ``SettleOutcome`` carries
+    a ``deviation_by_channel`` verdict per well and ``settle_relay_tags`` stamps
+    its word. Asserted against the ``settle_verdict`` event's own per-well word,
+    so the row is checked against what the tracker said about *this* well.
+
+    The settled board alone cannot tell the well's word from the board's: both
+    are ``SETTLE_SETTLED``, and a funnel that copied ``certification`` into
+    ``well_verdict`` would pass. The ceiling board is the positive control —
+    same funnel, a board word (``ceiling``) that is never a well word — at no
+    extra rig time, since its fixture already exists for the tests below.
+    **Its well words are deliberately not pinned**: how many rounds fit inside
+    ``CEILING_HOLD_S`` is wall-clock, and the mock's drifting wells start failing
+    their fits after ~50 rounds, so the last window's words move between
+    ``drifting``, ``erratic`` and ``fit_failed`` from run to run. Only the
+    funnel is asserted there: row equals event, and neither is the board word.
+
+    **The rate pair stays NULL, and that part of the old tripwire stands.**
+    ``_settle_plan`` never names a ``criterion``, so the plan carries the shipped
+    ``SETTLE_CRITERION_DEVIATION``; under it ``SettleTracker.observe`` leaves
+    ``last_rate`` at ``None``, the deviation ``WellVerdict`` carries no rate, and
+    the router's present-only ``tags.get`` leaves both columns unset. Only
+    ``criterion="rate"`` or ``"both"`` populates them — driven in
     ``test_campaign_settle_phase.py`` and ``test_equilibration_rate_criterion.py``.
-
-    Asserted rather than left alone, because an unchecked column is how a column
-    nothing ever writes stays invisible. If the deviation path ever begins
-    stamping a per-well word, that arrives here as a red rather than as a value
-    nobody had looked at.
+    If the deviation path ever begins stamping a rate, that arrives here as a
+    red rather than as a value nobody had looked at.
     """
-    production = settled_run.production_rows()
-    assert production
-    for row in production:
-        assert row["well_verdict"] is None, row
-        assert row["rate_per_hour"] is None, row
-        assert row["upper_bound_per_hour"] is None, row
-    # The board word is present on these same rows, so "all four NULL" — the
-    # shape a broken tag funnel produces — cannot masquerade as this result.
-    assert all(r["certification"] == SETTLE_SETTLED for r in production)
+    for run, board_word in ((settled_run, SETTLE_SETTLED),
+                            (ceiling_run, SETTLE_CEILING)):
+        words = _deviation_word_by_channel(run)
+        production = run.production_rows()
+        assert sorted(int(r["channel"]) for r in production) == list(CHANNELS)
+        for row in production:
+            assert row["certification"] == board_word, row
+            assert row["well_verdict"] == words[int(row["channel"])], (row, words)
+            assert row["rate_per_hour"] is None, row
+            assert row["upper_bound_per_hour"] is None, row
+    # A quiet well on a quiet board is the one word this module can pin.
+    assert [r["well_verdict"] for r in settled_run.production_rows()] == (
+        [SETTLE_SETTLED] * len(CHANNELS))
+    assert SETTLE_CEILING not in _deviation_word_by_channel(ceiling_run).values()
 
 
 # ── The other two outcomes ───────────────────────────────────────────────────

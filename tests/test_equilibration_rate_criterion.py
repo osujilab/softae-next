@@ -411,7 +411,10 @@ class TestRefusals:
                          # `None` for no count at all -- a statement about how
                          # wide the board must be, never about where any PV
                          # should be. The prohibition is untouched by it.
-                         "board_minimum"}
+                         "board_minimum",
+                         # F6's WellPolicy: which wells the caller removed and
+                         # which words may be spoken. Names no PV or target.
+                         "policy"}
         for forbidden in ("setpoint", "target", "command", "_pv", "pv_"):
             assert not any(forbidden in name for name in names), forbidden
 

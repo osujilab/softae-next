@@ -1070,6 +1070,36 @@ EXCLUDED_SIGMA_NULL = "sigma_null"
 EXCLUDED_RAILED = "railed_R1"
 EXCLUDED_ZERO_MEAN = "zero_mean"
 
+# ── Words only the campaign/adopt policy speaks (F6, rulings 2026-12-15) ─────
+#
+# Spoken only when a caller passes a :class:`WellPolicy`; the two tool paths
+# never do, so their verdicts are unchanged (``settle_unsettleable_wells_spec``
+# sec. 7). Each names a well that waiting cannot fix, so none of them blocks.
+
+#: The spectrum ran into ``[eis.instrument] z_max_ohm`` (S1). Neither blocks nor
+#: certifies under either criterion; the production read is still taken.
+EXCLUDED_ABOVE_CEILING = "above_ceiling"
+#: A well the caller removed from the settle on purpose (S2) -- a hand-cast
+#: reference well -- told apart from a sweep that never ran.
+EXCLUDED_REFERENCE = "reference"
+#: Ruling D1: the share of a round's finite points above the ceiling at which a
+#: well is ``above_ceiling``. A failed fit needs only one point over.
+ABOVE_CEILING_MIN_SHARE = 0.10
+#: A judged well over tolerance whose σ window moves both up and down by more
+#: than the tolerance (S5 as amended by ruling E1): scatter, not drift, so more
+#: rounds will not settle it.
+WELL_ERRATIC = "erratic"
+#: A judged well over tolerance that is not :data:`WELL_ERRATIC` -- a one-way
+#: move, or one whose reversal is within the tolerance: still moving, and
+#: always blocks (S3 names it so a holding board says which well holds it).
+WELL_DRIFTING = "drifting"
+#: Ruling D4: one erratic well may be set aside per this many judged wells,
+#: rounded down, minimum one.
+ERRATIC_WELLS_PER_JUDGED = 4
+#: Ruling E2: a set-aside must leave at least this many wells deciding, or
+#: nothing is set aside and the window is not settled.
+MIN_DECIDING_WELLS = 2
+
 #: Why an RH window could not certify. These two must never collapse into one:
 #: :data:`RH_MOVED` is a **verdict** — the room was observed and it moved — while
 #: :data:`EXCLUDED_RH_UNREADABLE` is an **absence**, and absence of evidence is
@@ -1377,6 +1407,27 @@ class RoundFit:
     #: feeder that has not shipped its half must not be readable as a clean
     #: board (``SUBAGENT_RULES.md`` §3.1(a)).
     quality_verdict: str = ""
+    #: This round's finite |Z| points, and how many of them lie above the
+    #: instrument ceiling (S1). ``None`` = never asked -- every feeder but the
+    #: campaign's -- and then :data:`EXCLUDED_ABOVE_CEILING` cannot fire. Read
+    #: only under a :class:`WellPolicy`.
+    n_points_finite: int | None = None
+    n_points_above_ceiling: int | None = None
+
+
+@dataclass(frozen=True)
+class WellPolicy:
+    """The campaign/adopt path's per-well rules, as ruled 2026-12-15 (F6).
+
+    Passing one -- anything, even the empty default -- arms S1 (the ceiling
+    word), S2 (failed fit is not absent; *reference_channels* are
+    :data:`EXCLUDED_REFERENCE`), S3 (per-well words under deviation) and S5 (the
+    erratic set-aside). ``None``, the default everywhere, is today's rule
+    byte for byte; the tool paths (``eis_validate_hold``,
+    ``workflows/equilibration``) never pass one.
+    """
+
+    reference_channels: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1431,6 +1482,15 @@ class SettleCheck:
     max_deviation_rel: float | None = None
     n_rounds: int = 0
     reason: str = ""
+    #: One :class:`WellVerdict` per channel in the window, judged and excluded
+    #: alike, carrying its own window deviation (S3). Filled only under a
+    #: :class:`WellPolicy`; empty on the tool paths.
+    by_well: dict[int, "WellVerdict"] = field(default_factory=dict)
+    #: Judged wells the erratic rule (S5) set aside: still participating, still
+    #: read, but not deciding. With a set-aside, :attr:`max_deviation_rel` is the
+    #: worst over the wells that decided, so ``settled`` still means it is within
+    #: tolerance.
+    set_aside: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1534,6 +1594,10 @@ class WellVerdict:
     :data:`EXCLUDED_ZERO_MEAN`          no information               no
     :data:`EXCLUDED_ABSENT`             no information, a different  no
                                         one
+    :data:`EXCLUDED_ABOVE_CEILING`      policy only: into z_max      no
+    :data:`EXCLUDED_REFERENCE`          policy only: caller removed  no
+    :data:`WELL_DRIFTING`               deviation, policy only       **yes**
+    :data:`WELL_ERRATIC`                deviation, policy only       within D4
     ==================================  ==========================  ============
 
     The words are the **constants' own values** and not a second spelling of
@@ -1581,6 +1645,10 @@ class WellVerdict:
     #: :attr:`resid_rel` reports it.
     quality_rejects: int = 0
     reason: str = ""
+    #: ``max|σ − mean| / |mean|`` over this well's deviation window -- the
+    #: number the deviation criterion compared to its tolerance (S3). ``None``
+    #: for a well that was not judged, and always under the rate criterion.
+    deviation_rel: float | None = None
 
 
 @dataclass
@@ -1712,8 +1780,50 @@ def _window_series(window: Sequence[Sequence[RoundFit]]) -> dict[int, list[Round
     return out
 
 
+def _is_absent(fit: RoundFit, policy: WellPolicy | None) -> bool:
+    """Did no sweep run this round?
+
+    Without a policy, today's test: no σ and no R₁. That also catches a fit whose
+    R₁ came back non-finite (the campaign feeder reports it as ``None``), which
+    is fact 9 of the F6 spec; under a policy the feeder's own
+    :data:`BASIS_FIT_FAILED` word says a spectrum existed, so it is not absent.
+    """
+    if policy is not None and fit.basis == BASIS_FIT_FAILED:
+        return False
+    return fit.sigma is None and fit.r1_ohms is None
+
+
+def _round_above_ceiling(fit: RoundFit) -> bool:
+    """Ruling D1: ≥ :data:`ABOVE_CEILING_MIN_SHARE` of the finite points over
+    the ceiling, or a failed fit with any point over."""
+    over, finite = fit.n_points_above_ceiling, fit.n_points_finite
+    if not over or not finite:
+        return False
+    # Integer division into a float, never `share * finite`: 0.1 * 30 rounds to
+    # 3.0000000000000004 and would put exactly-10 % on the wrong side.
+    return fit.basis == BASIS_FIT_FAILED or over / finite >= ABOVE_CEILING_MIN_SHARE
+
+
+def _policy_exclusion(channel: int, fits: Sequence[RoundFit],
+                      policy: WellPolicy | None) -> str:
+    """The two words only a :class:`WellPolicy` speaks, or ``""``.
+
+    Asked over the whole window, before :func:`_exclusion`, so it wins over
+    ``absent`` / ``sigma_null``: the caller's own removal is the most specific
+    fact, and a well into the ceiling is a more useful word than the failed fit
+    the ceiling caused.
+    """
+    if policy is None:
+        return ""
+    if int(channel) in policy.reference_channels:
+        return EXCLUDED_REFERENCE
+    if any(_round_above_ceiling(fit) for fit in fits):
+        return EXCLUDED_ABOVE_CEILING
+    return ""
+
+
 def _exclusion(fits: Sequence[RoundFit], bound_ohms: float | None, *,
-               mixed_ok: bool = False) -> str:
+               mixed_ok: bool = False, policy: WellPolicy | None = None) -> str:
     """Why this channel cannot carry the window, or ``""`` if it can.
 
     Order matters: a channel absent from a round is reported as absent rather
@@ -1726,9 +1836,12 @@ def _exclusion(fits: Sequence[RoundFit], bound_ohms: float | None, *,
     two observables. *mixed_ok* is :func:`rate_check`'s, via
     :func:`_rate_exclusion`: that criterion has a regression to **restart** at
     the change rather than a whole channel to drop.
+
+    *policy* changes only what counts as absent (:func:`_is_absent`); the
+    policy's own words come first, from :func:`_policy_exclusion`.
     """
     for fit in fits:
-        if fit.sigma is None and fit.r1_ohms is None:
+        if _is_absent(fit, policy):
             return EXCLUDED_ABSENT
         if fit.sigma is None or not np.isfinite(float(fit.sigma)):
             return EXCLUDED_SIGMA_NULL
@@ -1742,7 +1855,8 @@ def _exclusion(fits: Sequence[RoundFit], bound_ohms: float | None, *,
     return ""
 
 
-def _rate_exclusion(fits: Sequence[RoundFit], bound_ohms: float | None) -> str:
+def _rate_exclusion(fits: Sequence[RoundFit], bound_ohms: float | None,
+                    policy: WellPolicy | None = None) -> str:
     """:func:`_exclusion` plus the one refusal the rate criterion adds.
 
     A conductance that is not strictly positive has no logarithm, and it is not
@@ -1757,7 +1871,7 @@ def _rate_exclusion(fits: Sequence[RoundFit], bound_ohms: float | None) -> str:
     Never :data:`EXCLUDED_MIXED_BASIS`: the rate criterion restarts the well's
     regression at a basis change instead (see :func:`_restart_at_basis_change`).
     """
-    if (why := _exclusion(fits, bound_ohms, mixed_ok=True)):
+    if (why := _exclusion(fits, bound_ohms, mixed_ok=True, policy=policy)):
         return why
     if any(fit.sigma is None or float(fit.sigma) <= 0.0 for fit in fits):
         return EXCLUDED_SIGMA_NULL
@@ -1871,7 +1985,8 @@ def _restart_at_basis_change(
     return list(rows[start:]), sequence, start
 
 
-def _has_absent_round(fits: Sequence[RoundFit]) -> bool:
+def _has_absent_round(fits: Sequence[RoundFit],
+                      policy: WellPolicy | None = None) -> bool:
     """Is any round in this channel's window one where **no fit ran at all**?
 
     :func:`_exclusion`'s own first test, asked separately because absence must
@@ -1882,7 +1997,7 @@ def _has_absent_round(fits: Sequence[RoundFit]) -> bool:
     budget sized for one. :func:`_exclusion`'s docstring is the standing reason:
     the two send an operator to different places.
     """
-    return any(fit.sigma is None and fit.r1_ohms is None for fit in fits)
+    return any(_is_absent(fit, policy) for fit in fits)
 
 
 def _consensus_word(element: str | int | None) -> str:
@@ -1968,6 +2083,126 @@ def _board_shortfall_reason(participating: Sequence[int], needed: int | None) ->
             f"required; the criterion cannot be evaluated")
 
 
+def _window_deviation(fits: Sequence[RoundFit]) -> float:
+    """``max|σ − mean| / |mean|`` over one participating channel's window."""
+    sigmas = [float(fit.sigma) for fit in fits]  # type: ignore[arg-type]
+    mean = float(np.mean(sigmas))
+    return max(abs(s - mean) for s in sigmas) / abs(mean)
+
+
+def _reverses_beyond_tolerance(fits: Sequence[RoundFit], tol_rel: float) -> bool:
+    """Does the σ window move both up and down by more than the tolerance (E1)?
+
+    True only when the largest upward step and the largest downward step both
+    exceed ``tol_rel * |window mean|``, strictly. A zero difference is no move,
+    so a flat step is not a reversal; a reversal within the tolerance (a drop
+    that levels off) is not one either. Every doubtful case therefore goes to
+    ``drifting``, which blocks, rather than to ``erratic``, which may not.
+    """
+    sigmas = [float(fit.sigma) for fit in fits]  # type: ignore[arg-type]
+    diffs = np.diff(sigmas)
+    largest_up = max(0.0, float(diffs.max()))
+    largest_down = max(0.0, float(-diffs.min()))
+    threshold = tol_rel * abs(float(np.mean(sigmas)))
+    return bool(largest_up > 0.0 and largest_down > 0.0
+                and min(largest_up, largest_down) > threshold)
+
+
+def _deviation_words(by_channel: dict[int, list[RoundFit]],
+                     deviations: dict[int, float], tol_rel: float) -> dict[int, str]:
+    """Each judged well's word under the deviation criterion (S3, E1)."""
+    words: dict[int, str] = {}
+    for channel, deviation in deviations.items():
+        if deviation <= tol_rel:
+            words[channel] = SETTLE_SETTLED
+        elif _reverses_beyond_tolerance(by_channel[channel], tol_rel):
+            words[channel] = WELL_ERRATIC
+        else:
+            words[channel] = WELL_DRIFTING
+    return words
+
+
+def _erratic_set_aside(words: dict[int, str]) -> tuple[list[int], str]:
+    """``(wells set aside, why the window still cannot settle)`` -- S5, D4, E2.
+
+    Set aside only when nothing else holds the board: a drifting well, more
+    erratic wells than the allowance, or a set-aside that would leave fewer
+    than :data:`MIN_DECIDING_WELLS` deciding sets none aside, because then the
+    window is not settled whichever wells are dropped. No erratic well, no
+    set-aside, and none of these apply (a one-well board is judged alone).
+    """
+    drifting = sorted(ch for ch, word in words.items() if word == WELL_DRIFTING)
+    erratic = sorted(ch for ch, word in words.items() if word == WELL_ERRATIC)
+    allowance = max(1, len(words) // ERRATIC_WELLS_PER_JUDGED)
+    if drifting:
+        return [], f"{WELL_DRIFTING}: " + " ".join(f"ch{ch}" for ch in drifting)
+    if len(erratic) > allowance:
+        return [], (f"{len(erratic)} {WELL_ERRATIC} well(s) exceed the allowance "
+                    f"of {allowance} for {len(words)} judged")
+    deciding = len(words) - len(erratic)
+    if erratic and deciding < MIN_DECIDING_WELLS:
+        return [], (f"setting aside {len(erratic)} {WELL_ERRATIC} well(s) would "
+                    f"leave {deciding} deciding, fewer than {MIN_DECIDING_WELLS}")
+    return erratic, ""
+
+
+def _excluded_verdict(why: str, **fields: Any) -> WellVerdict:
+    """A well the window could not judge, in the one well vocabulary.
+
+    The exclusion word is re-spelled for the operator (``sigma_null`` →
+    ``fit_failed``, ruling 5 of ``[a289]``) and kept verbatim in the reason, so
+    the row still joins to ``excluded`` and to every run stored before the rename.
+    """
+    return WellVerdict(word=WELL_FIT_FAILED if why == EXCLUDED_SIGMA_NULL else why,
+                       reason=f"not judged; excluded from the window ({why})", **fields)
+
+
+def _deviation_well_verdicts(
+    by_channel: dict[int, list[RoundFit]], deviations: dict[int, float],
+    words: dict[int, str], excluded: dict[int, str],
+) -> dict[int, WellVerdict]:
+    """One :class:`WellVerdict` per channel: its word and own deviation (S3)."""
+    verdicts: dict[int, WellVerdict] = {}
+    for channel in by_channel:
+        if channel in excluded:
+            verdicts[channel] = _excluded_verdict(excluded[channel], channel=int(channel))
+        elif channel in words:
+            verdicts[channel] = WellVerdict(channel=int(channel), word=words[channel],
+                                            deviation_rel=deviations[channel])
+    return verdicts
+
+
+def _policy_settle_check(
+    by_channel: dict[int, list[RoundFit]], deviations: dict[int, float],
+    excluded: dict[int, str], *, tol_rel: float, n_rounds: int,
+) -> SettleCheck:
+    """The deviation verdict under a :class:`WellPolicy`: S3 words, S5 set-aside.
+
+    A well over tolerance blocks unless it is erratic (E1), within the
+    allowance, and leaves at least :data:`MIN_DECIDING_WELLS` deciding (E2;
+    :func:`_erratic_set_aside`); the wells left decide exactly as every well
+    did before. The RH clause is applied afterwards by the tracker, unchanged.
+    """
+    words = _deviation_words(by_channel, deviations, tol_rel)
+    set_aside, blocked = _erratic_set_aside(words)
+    deciding = [ch for ch in sorted(deviations) if ch not in set_aside]
+    worst = max(deviations[ch] for ch in deciding)
+    settled = bool(not blocked and worst <= tol_rel)
+    verb = "within" if settled else "outside"
+    reason = (f"{n_rounds} rounds, {len(deciding)} channel(s): worst deviation "
+              f"{worst * 100:.2f}% is {verb} {tol_rel * 100:.2f}%")
+    if set_aside:
+        reason += f"; set aside as {WELL_ERRATIC}: " + " ".join(
+            f"ch{ch}" for ch in set_aside)
+    if blocked:
+        reason += f"; {blocked}"
+    return SettleCheck(
+        evaluable=True, settled=settled, participating=sorted(deviations),
+        excluded=excluded, max_deviation_rel=worst, n_rounds=n_rounds,
+        reason=reason, set_aside=set_aside,
+        by_well=_deviation_well_verdicts(by_channel, deviations, words, excluded))
+
+
 def settle_check(
     window: Sequence[Sequence[RoundFit]],
     *,
@@ -1975,6 +2210,7 @@ def settle_check(
     min_channels: int = DEFAULT_SETTLE_MIN_CHANNELS,
     board_minimum: Any = _BOARD_MINIMUM_UNSET,
     r1_bound_ohms: float | None = None,
+    policy: WellPolicy | None = None,
 ) -> SettleCheck:
     """Has σ stopped moving across *window*? Pure, and it never guesses.
 
@@ -2002,6 +2238,13 @@ def settle_check(
     The settled decision — worst deviation against *tol_rel* — is untouched,
     because it is already per channel and aggregates with ``max``, so one
     participant is judged by exactly the rule fifteen would have been.
+
+    *policy* (:class:`WellPolicy`) is the campaign/adopt path's, and ``None``
+    leaves every verdict exactly as it was. Given one, the exclusion words are
+    tried in this order: ``reference``, ``above_ceiling`` (whole window), then
+    ``absent``, ``sigma_null``, ``railed_R1``, ``mixed_basis``, ``zero_mean``;
+    every well gets a :class:`WellVerdict` with its own deviation; and the
+    erratic set-aside of :func:`_policy_settle_check` decides.
     """
     rounds = [list(r) for r in window]
     if not rounds:
@@ -2009,7 +2252,8 @@ def settle_check(
 
     by_channel = _window_series(rounds)
     excluded = {ch: why for ch, fits in by_channel.items()
-                if (why := _exclusion(fits, r1_bound_ohms))}
+                if (why := (_policy_exclusion(ch, fits, policy)
+                            or _exclusion(fits, r1_bound_ohms, policy=policy)))}
     participating = sorted(ch for ch in by_channel if ch not in excluded)
     needed = _board_gate(min_channels, board_minimum)
     # No participants is never evaluable, whatever the policy: `worst` below is a
@@ -2019,13 +2263,15 @@ def settle_check(
         return SettleCheck(
             evaluable=False, settled=False, participating=participating,
             excluded=excluded, n_rounds=len(rounds),
-            reason=_board_shortfall_reason(participating, needed))
+            reason=_board_shortfall_reason(participating, needed),
+            by_well=({} if policy is None else
+                     _deviation_well_verdicts(by_channel, {}, {}, excluded)))
 
-    worst = 0.0
-    for channel in participating:
-        sigmas = [float(fit.sigma) for fit in by_channel[channel]]  # type: ignore[arg-type]
-        mean = float(np.mean(sigmas))
-        worst = max(worst, max(abs(s - mean) for s in sigmas) / abs(mean))
+    deviations = {ch: _window_deviation(by_channel[ch]) for ch in participating}
+    if policy is not None:
+        return _policy_settle_check(by_channel, deviations, excluded,
+                                    tol_rel=float(tol_rel), n_rounds=len(rounds))
+    worst = max(deviations.values())
     settled = bool(worst <= float(tol_rel))
     verb = "within" if settled else "outside"
     return SettleCheck(
@@ -2385,13 +2631,7 @@ def _well_verdicts(
                 resid_rel=rate.resid_rel, n_points=rate.n_points,
                 span_s=rate.span_s, reason=rate.reason, **common)
         elif (why := excluded.get(channel)) is not None:
-            # The exclusion word is re-spelled for the operator and kept
-            # verbatim in the reason, so this row still joins to
-            # `RateCheck.excluded` and to every run stored before the rename.
-            verdicts[channel] = WellVerdict(
-                word=WELL_FIT_FAILED if why == EXCLUDED_SIGMA_NULL else why,
-                reason=f"not judged; excluded from the window ({why})",
-                **common)
+            verdicts[channel] = _excluded_verdict(why, **common)
     return verdicts
 
 
@@ -2500,6 +2740,7 @@ def rate_check(
     board_minimum: Any = _BOARD_MINIMUM_UNSET,
     r1_bound_ohms: float | None = None,
     consensus_exclude: bool = True,
+    policy: WellPolicy | None = None,
 ) -> RateCheck:
     """Is σ still *moving*, as distinct from merely noisy? Pure, and per cell.
 
@@ -2586,6 +2827,12 @@ def rate_check(
     **Nothing calls this yet, by design.** It ships as a pure unit so that the
     criterion can be measured against real windows before it is given any
     routing power; the selector that would call it is a later stage.
+
+    *policy* (:class:`WellPolicy`, ``None`` = today exactly) adds the
+    ``reference`` and ``above_ceiling`` exclusions, asked over the whole window
+    before the consensus rule, and lets a failed-fit round be forgiven like any
+    other shape disagreement instead of being read as absent. The erratic
+    set-aside is the deviation criterion's and does not apply here.
     """
     rounds = [list(r) for r in window]
     if not rounds:
@@ -2624,11 +2871,16 @@ def rate_check(
 
     excluded: dict[int, str] = {}
     for channel, fits in by_channel.items():
+        # The policy's words are about the whole window, so no round forgiven
+        # below may hide them.
+        if (why := _policy_exclusion(channel, fits, policy)):
+            excluded[channel] = why
+            continue
         # A genuinely absent round is not forgivable and goes to `_exclusion` on
         # the full window, exactly as it always has.
         candidate = (
             None if consensus_unavailable or not consensus_exclude
-            or _has_absent_round(fits)
+            or _has_absent_round(fits, policy)
             else _consensus_exclusion(channel, fits))
         judged = fits if candidate is None else [
             fit for index, fit in enumerate(fits)
@@ -2636,7 +2888,7 @@ def rate_check(
         # The final channel-level gate runs on what SURVIVES the forgiveness, so
         # a second problem among the remaining rounds -- railed, zero-mean, a
         # second round with no usable σ -- still takes the whole channel.
-        if (why := _rate_exclusion(judged, r1_bound_ohms)):
+        if (why := _rate_exclusion(judged, r1_bound_ohms, policy)):
             excluded[channel] = why
         elif candidate is not None:
             excluded_rounds.append(candidate)
@@ -2909,8 +3161,12 @@ class SettleTracker:
         rate_tol_per_hour: float | None = None,
         min_fit_points: int = DEFAULT_SETTLE_MIN_FIT_POINTS,
         settle_consensus_exclude: bool = True,
+        policy: WellPolicy | None = None,
     ) -> None:
         self.enabled = bool(enabled)
+        #: The campaign/adopt path's per-well rules (:class:`WellPolicy`), handed
+        #: to both criteria. ``None`` -- every tool path -- is today's rule.
+        self.policy = policy
         self.tol_rel = float(tol_rel)
         self.n_rounds = max(2, int(n_rounds))
         self.min_channels = max(1, int(min_channels))
@@ -3036,7 +3292,7 @@ class SettleTracker:
                 self.rounds[-self.n_rounds:], tol_rel=self.tol_rel,
                 min_channels=self.min_channels,
                 board_minimum=self.board_minimum,
-                r1_bound_ohms=self.r1_bound_ohms)
+                r1_bound_ohms=self.r1_bound_ohms, policy=self.policy)
         self._apply_rh_clause(self.last)
         # After the clause, never before: a window the room made non-evaluable
         # must not be counted as evidence that the criterion was ever evaluable.
@@ -3113,7 +3369,7 @@ class SettleTracker:
             min_fit_points=self.min_fit_points,
             min_channels=self.min_channels, board_minimum=self.board_minimum,
             r1_bound_ohms=self.r1_bound_ohms,
-            consensus_exclude=self.settle_consensus_exclude)
+            consensus_exclude=self.settle_consensus_exclude, policy=self.policy)
 
     def _apply_rh_clause(self, check: SettleCheck) -> None:
         """Was the room still across this window? Mutates *check* in place.

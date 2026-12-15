@@ -39,8 +39,10 @@ from softae.core.autonomous_wiring import (
     make_thickness_lookup,
     resolve_direction,
     settle_r1_bound_ohms,
+    settle_relay_tags,
     settle_round_fits,
     settle_step_name,
+    settle_z_max_ohm,
 )
 from softae.core.campaign_adopt_plan import (
     ADOPT_MODE,
@@ -216,7 +218,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     """A6 second half + A7. MIRRORS ``_equilibrate`` minus the loop bookkeeping.
 
     *settle_exclude* channels are measured every round and in the production read,
-    but their fits reach the settle gate as absent (Q11, hand-cast reference wells).
+    but their fits never reach the settle gate, which names them ``reference``
+    (Q11, hand-cast reference wells; F6 S2).
     """
     from softae.analysis.equilibration import round_rh_median
     from softae.core.data_store import _now_iso
@@ -249,30 +252,20 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
                                 and bounds[0] <= r["timestamp"] <= bounds[1]])
 
     watch = SettleBasisWatch(lambda **kw: emit("settle_basis_changed", **kw))
+    z_max = settle_z_max_ohm()
     outcome, last_raws = await drive_settle_phase(
         plan.settle, channels=channels, measure_round=_round,
         fits_from=lambda raws: watch(settle_round_fits(
             {ch: r for ch, r in raws.items() if ch not in settle_exclude},
             channels, thickness_for=analysis.thickness_for, regime=analysis.regime,
-            cell_capacitance_for=analysis.c_cell)),
+            cell_capacitance_for=analysis.c_cell, z_max_ohm=z_max)),
         r1_bound_ohms=settle_r1_bound_ohms(), rh_for_round=_rh,
         on_round=lambda i, check: emit(
             "settle_round", channels=list(channels), round=i, judged=check is not None,
             **(asdict(check) if check is not None else {})),
-        sleep=sleep, now=now)
+        sleep=sleep, now=now, reference_channels=sorted(settle_exclude))
 
-    tags: dict[int, dict[str, str]] = {}                # MIRRORS the T11.33 relay
-    for ch in channels:
-        tags[ch] = {"certification": outcome.outcome}
-        if ch in settle_exclude:
-            tags[ch]["settle_excluded"] = "reference"
-        verdict = outcome.by_channel.get(ch)
-        if verdict is not None:
-            tags[ch]["well_verdict"] = verdict.word
-            if verdict.rate_per_hour is not None:
-                tags[ch]["rate_per_hour"] = str(verdict.rate_per_hour)
-            if verdict.upper_bound_per_hour is not None:
-                tags[ch]["upper_bound_per_hour"] = str(verdict.upper_bound_per_hour)
+    tags = settle_relay_tags(outcome, channels, reference_channels=sorted(settle_exclude))
     try:
         raws = await take_production_read(
             spec, channels, measurement=plan.production_measurement,

@@ -2307,9 +2307,14 @@ def settle_round_fits(
     thickness_for: Callable[[int], Any] | None = None,
     regime: Any = None,
     cell_capacitance_for: Callable[[int], float | None] | None = None,
+    z_max_ohm: float | None = None,
 ) -> list["RoundFit"]:
     """The criterion's tracked quantity per channel, one round — **always one
     entry per channel**.
+
+    *z_max_ohm* is the instrument ceiling (:func:`settle_z_max_ohm`). Given, every
+    round with a spectrum carries its finite-point count and how many of those
+    points lie above it (F6 S1); ``None`` leaves both unasked.
 
     *regime* is the campaign's one ``RegimeSettings`` (R6), so a settle round and
     the scored read of the same film are analysed under the same flag read, and
@@ -2348,12 +2353,13 @@ def settle_round_fits(
         raw = raws.get(int(channel))
         thickness = thickness_for(int(channel)) if thickness_for is not None else None
         c_cell = _c_cell(cell_capacitance_for, channel)
+        ceiling = _ceiling_counts(raw, int(channel), z_max_ohm)
         if film_route and raw is not None:
             film = _film_round_fit(int(channel), _spectrum_report_from_raw(
                 raw, channel=int(channel), thickness_um=thickness, engine="gated",
                 regime=regime, cell_capacitance=c_cell))
             if film is not None:
-                out.append(film)
+                out.append(replace(film, **ceiling))
                 continue
         # `engine="legacy"` — USER RULING [a265] item 2 (T11.15), on rung 3a's bench
         # evidence ([a276]/[a277]/[a280]): the settle gate fits R₁ through the direct
@@ -2391,8 +2397,42 @@ def settle_round_fits(
                             arc_state=_report_arc_state(report),
                             n_points_dropped=_report_n_points_dropped(report),
                             sigma_mode=_report_sigma_mode(report),
-                            quality_verdict=_report_quality_verdict(report)))
+                            quality_verdict=_report_quality_verdict(report),
+                            **ceiling))
     return out
+
+
+def _ceiling_counts(raw: Any, channel: int, z_max_ohm: float | None) -> dict[str, int]:
+    """``RoundFit``'s two S1 counts for one spectrum, or ``{}`` = never asked.
+
+    Strictly above the ceiling and over finite points only, the rule the run
+    summary's ``n_above_z_max`` column already applies. A spectrum that cannot
+    be parsed yields ``{}``, never zero counts: an unread spectrum is not one
+    that stayed under the ceiling.
+    """
+    if raw is None or z_max_ohm is None:
+        return {}
+    try:
+        from softae.analysis.eis_data import EISResult
+
+        magnitudes = [float(z) for z in EISResult.from_raw(raw, channel=channel).z_magnitude]
+    except Exception:
+        return {}
+    finite = [z for z in magnitudes if math.isfinite(z)]
+    return {"n_points_finite": len(finite),
+            "n_points_above_ceiling": sum(1 for z in finite if z > float(z_max_ohm))}
+
+
+def settle_z_max_ohm() -> float | None:
+    """``[eis.instrument] z_max_ohm``, through the envelope's one parse point.
+
+    ``None`` for a ceiling that is not a positive finite number, which leaves S1
+    unasked rather than comparing against nonsense.
+    """
+    from softae.analysis.eis.envelope import instrument_envelope
+
+    z_max = float(instrument_envelope().z_max_ohm)
+    return z_max if math.isfinite(z_max) and z_max > 0 else None
 
 
 class SettleBasisWatch:
@@ -2809,6 +2849,14 @@ class SettleOutcome:
     #: Only ``criterion="rate"`` or ``"both"`` populate it. See
     #: :attr:`~softae.analysis.equilibration.RateCheck.by_well`.
     by_channel: dict[int, "WellVerdict"] = field(default_factory=dict)
+    #: F6 S3: the deviation criterion's own per-well verdicts on the LAST window
+    #: -- word and window deviation, judged and excluded wells alike. Filled
+    #: whenever deviation ran (``"deviation"`` or ``"both"``); empty under
+    #: ``"rate"``. Kept apart from :attr:`by_channel` so neither criterion's word
+    #: is spelled as the other's.
+    deviation_by_channel: dict[int, "WellVerdict"] = field(default_factory=dict)
+    #: F6 S5: judged wells the erratic rule set aside in the last window.
+    set_aside: list[int] = field(default_factory=list)
 
     @property
     def settled(self) -> bool:
@@ -2840,7 +2888,18 @@ class SettleOutcome:
                           "upper_bound_per_hour": wv.upper_bound_per_hour}
                 for ch, wv in self.by_channel.items()
             },
+            "deviation_by_channel": {
+                str(ch): {"word": wv.word, "deviation_rel": wv.deviation_rel}
+                for ch, wv in self.deviation_by_channel.items()
+            },
+            "set_aside": list(self.set_aside),
         }
+
+    def well_word(self, channel: int) -> "WellVerdict | None":
+        """This well's verdict for its production row: the rate criterion's
+        where it ran (today's relay, unchanged), else the deviation criterion's."""
+        return (self.by_channel.get(int(channel))
+                or self.deviation_by_channel.get(int(channel)))
 
     def describe(self) -> str:
         """One line an operator can read at the bench.
@@ -2863,6 +2922,35 @@ class SettleOutcome:
         return line
 
 
+def settle_relay_tags(outcome: SettleOutcome, channels: Sequence[int], *,
+                      reference_channels: Sequence[int] = ()) -> dict[int, dict[str, str]]:
+    """The T11.33 relay: each well's settle words, as production-step tags.
+
+    One copy for the campaign (``_equilibrate``) and adopt/hand-cast
+    (``_settle_and_read``) paths. ``certification`` is the board's word,
+    ``well_verdict`` the well's own (:meth:`SettleOutcome.well_word`), and the
+    rate pair rides only where a rate was computed. String-valued because
+    ``WorkflowStep.with_tags`` is; ``router.py`` parses the numbers back.
+    """
+    from softae.analysis.equilibration import EXCLUDED_REFERENCE
+
+    reference = {int(ch) for ch in reference_channels}
+    tags: dict[int, dict[str, str]] = {}
+    for ch in channels:
+        ch_tags = {"certification": outcome.outcome}
+        if int(ch) in reference:
+            ch_tags["settle_excluded"] = EXCLUDED_REFERENCE
+        verdict = outcome.well_word(ch)
+        if verdict is not None:
+            ch_tags["well_verdict"] = verdict.word
+            if verdict.rate_per_hour is not None:
+                ch_tags["rate_per_hour"] = str(verdict.rate_per_hour)
+            if verdict.upper_bound_per_hour is not None:
+                ch_tags["upper_bound_per_hour"] = str(verdict.upper_bound_per_hour)
+        tags[int(ch)] = ch_tags
+    return tags
+
+
 async def drive_settle_phase(
     plan: SettlePlan,
     *,
@@ -2874,8 +2962,14 @@ async def drive_settle_phase(
     sleep: Callable[[float], Awaitable[None]] | None = None,
     now: Callable[[], float] | None = None,
     on_round: Callable[[int, Any], None] | None = None,
+    reference_channels: Sequence[int] = (),
 ) -> tuple[SettleOutcome, dict[int, Any]]:
     """Hold, measure, ask, stop — and return the round the campaign should score.
+
+    The tracker always runs under a :class:`~softae.analysis.equilibration.WellPolicy`
+    (F6, rulings 2026-12-15): this is the campaign/adopt path, the one the policy
+    is for. *reference_channels* are wells the caller removed from the settle on
+    purpose; they are reported ``reference`` rather than ``absent``.
 
     The loop the spec describes, and nothing else:
 
@@ -2906,6 +3000,7 @@ async def drive_settle_phase(
     from softae.analysis.equilibration import (
         SETTLE_NOT_EVALUABLE,
         SettleTracker,
+        WellPolicy,
         rate_tol_ln_per_hour,
     )
 
@@ -2948,6 +3043,8 @@ async def drive_settle_phase(
         # boundary that crosses them.
         rate_tol_per_hour=(None if plan.rate_tol_dec_per_h is None
                            else rate_tol_ln_per_hour(plan.rate_tol_dec_per_h)),
+        policy=WellPolicy(reference_channels=frozenset(
+            int(ch) for ch in reference_channels)),
     )
 
     start = now()
@@ -3012,6 +3109,8 @@ async def drive_settle_phase(
         # deviation default rather than a silently empty board.
         by_channel=(dict(tracker.last_rate.by_well)
                     if tracker.last_rate is not None else {}),
+        deviation_by_channel=dict(tracker.last.by_well) if tracker.last else {},
+        set_aside=list(tracker.last.set_aside) if tracker.last else [],
     )
     logger.info("campaign_settle_verdict", channels=list(channels),
                 **outcome.as_dict())
@@ -5310,13 +5409,15 @@ async def run_autonomous_campaign(
                      judged=check is not None,
                      **(asdict(check) if check is not None else {}))
 
+            z_max = settle_z_max_ohm()
             outcome, last_raws = await drive_settle_phase(
                 settle_plan,
                 channels=round_channels,
                 measure_round=lambda i: _settle_round(round_channels, i),
                 fits_from=lambda raws: watch_basis(settle_round_fits(
                     raws, round_channels, thickness_for=_thickness_for,
-                    regime=_regime, cell_capacitance_for=_c_cell_for)),
+                    regime=_regime, cell_capacitance_for=_c_cell_for,
+                    z_max_ohm=z_max)),
                 r1_bound_ohms=settle_r1_bound_ohms(),
                 rh_for_round=_settle_round_rh,
                 on_round=_on_settle_round,
@@ -5325,26 +5426,10 @@ async def run_autonomous_campaign(
             # / bound where the criterion computed one, ride onto the production
             # row through the step's tags — the same funnel `fixture_id`,
             # `electrode_mode` and `sample_uuid` already use (see
-            # `analysis/eis/router.py`'s `record_measurement` call).
-            #
-            # Two words and not one, deliberately: a quiet well on a board that
-            # timed out is (`ceiling`, `rate_quiet`), and collapsing them loses
-            # exactly the distinction the deferred optimizer-weighting ruling
-            # will need. String-valued only — `WorkflowStep.with_tags` is typed
-            # `**extra: str` — and `router.py` parses the two numbers back with
-            # `float()`, mirroring its own existing `nominal` parse.
-            settle_tags_by_channel: dict[int, dict[str, str]] = {}
-            for ch in round_channels:
-                ch_tags = {"certification": outcome.outcome}
-                verdict = outcome.by_channel.get(ch)
-                if verdict is not None:
-                    ch_tags["well_verdict"] = verdict.word
-                    if verdict.rate_per_hour is not None:
-                        ch_tags["rate_per_hour"] = str(verdict.rate_per_hour)
-                    if verdict.upper_bound_per_hour is not None:
-                        ch_tags["upper_bound_per_hour"] = str(
-                            verdict.upper_bound_per_hour)
-                settle_tags_by_channel[ch] = ch_tags
+            # `analysis/eis/router.py`'s `record_measurement` call). Two words
+            # and not one, deliberately: a quiet well on a board that timed out
+            # is (`ceiling`, `settled`).
+            settle_tags_by_channel = settle_relay_tags(outcome, round_channels)
 
             # THE reading the campaign records: a real `measurement="primary"`
             # sweep taken *after* the driver returns, not the last

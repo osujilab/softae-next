@@ -17,6 +17,7 @@ settle criterion mistakes for settled.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -483,6 +484,62 @@ async def test_a_ceiling_does_not_park_the_campaign(
     # The campaign proceeded: full budget spent, nothing parked.
     assert result.n_trials == 2
     assert not [e for e in events if e["type"] == "park"]
+    store.close()
+
+
+def _test_owned_ceiling(monkeypatch, z_max: float = 2.5e9) -> float:
+    """Pin ``[eis.instrument] z_max_ohm`` at the envelope's one parse point, so the
+    S1 plumbing is checked whatever ceiling the shipped config carries (or none)."""
+    from softae.analysis.eis import envelope
+
+    real = envelope.instrument_envelope
+    monkeypatch.setattr(envelope, "instrument_envelope",
+                        lambda config=None: replace(real(config), z_max_ohm=z_max))
+    assert wiring.settle_z_max_ohm() == z_max
+    return z_max
+
+
+@pytest.mark.asyncio
+async def test_campaign_deviation_verdict_names_every_well_and_row_carries_word(
+    connected, tmp_path: Path, monkeypatch
+):
+    """F6 S3 on the campaign path: under ``deviation`` the verdict event and
+    ``settle.json`` carry each well's own word and window deviation, and the
+    production row carries the same word. The ceiling reaches the fits (S1)."""
+    z_max = _test_owned_ceiling(monkeypatch)
+    seen_z_max: list = []
+
+    def scripted(raws, channels, **kw):
+        seen_z_max.append(kw.get("z_max_ohm"))
+        return [RoundFit(channel=int(ch), sigma=1e-4, r1_ohms=4000.0) for ch in channels]
+
+    monkeypatch.setattr(wiring, "build_settle_round_workflow", lambda *a, **k: None)
+    monkeypatch.setattr(wiring, "settle_round_fits", scripted)
+    store = DataStore(tmp_path / "proj")
+    events: list[dict] = []
+    result = await wiring.run_autonomous_campaign(
+        _fast_settle_spec(max_hold_s=120.0, rh_stability_pct=None), manager=connected,
+        data_store=store, on_event=events.append)
+
+    verdicts = [e for e in events if e["type"] == "settle_verdict"]
+    sidecar = json.loads((Path(store.run_dir(result.run_id)) / "settle.json")
+                         .read_text(encoding="utf-8"))
+    assert verdicts and len(sidecar) == len(verdicts)
+    words: dict[int, str] = {}
+    for verdict, record in zip(verdicts, sidecar):
+        assert verdict["settle_outcome"] == SETTLE_SETTLED
+        per_well = verdict["deviation_by_channel"]
+        assert record["deviation_by_channel"] == per_well
+        assert {int(ch) for ch in per_well} == set(verdict["channels"])
+        for ch, entry in per_well.items():
+            assert entry["word"] == SETTLE_SETTLED
+            assert entry["deviation_rel"] == pytest.approx(0.0)
+            words[int(ch)] = entry["word"]
+    production = [m for m in store.query_measurements(run_id=result.run_id)
+                  if m.get("certification") is not None]
+    assert production
+    assert all(m["well_verdict"] == words[m["channel"]] for m in production)
+    assert seen_z_max and set(seen_z_max) == {z_max}
     store.close()
 
 

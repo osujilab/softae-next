@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import structlog
 
+from softae.analysis.equilibration import WELL_ERRATIC
 from softae.core import run_summary_sources as sources
 from softae.core.run_summary_render import (
     composition_header,
@@ -301,6 +302,20 @@ def _source_list(run_id: str, run_dir: Path, wells: list[WellSummary]) -> list[s
     return out + [f"spectrum: `{w.spectrum_path}`" for w in wells if w.spectrum_path]
 
 
+def _settle_excluded(settle: list[dict]) -> dict[int, str]:
+    """Each well's word for being kept out of the settle decision, later phases winning.
+
+    A well the erratic rule set aside (F6 S5) was judged, not excluded, but it did
+    not decide the verdict either, and its production read can still be certified
+    ``settled``; the note that says so is the reader's only cue.
+    """
+    out: dict[int, str] = {}
+    for s in settle:
+        out.update({int(ch): str(why) for ch, why in (s.get("excluded") or {}).items()})
+        out.update({int(ch): WELL_ERRATIC for ch in s.get("set_aside") or []})
+    return out
+
+
 def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_id: str, *,
                         catalog: Any = None, catalog_source: str | None = None) -> RunSummary:
     """Everything the summary states, read from the store and the run directory."""
@@ -334,7 +349,7 @@ def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_i
     certified_run = any(r["certification"] is not None for r in rows)
     settle = [s for s in (sources.read_json_file(run_dir / "settle.json") or [])
               if isinstance(s, dict)]
-    excluded = {int(ch): str(why) for s in settle for ch, why in (s.get("excluded") or {}).items()}
+    excluded = _settle_excluded(settle)
     for well in wells:
         well.settle_excluded = excluded.get(well.channel, "")
         if well.channel:

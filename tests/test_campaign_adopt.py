@@ -10,6 +10,7 @@ in the shapes ``run_autonomous_campaign`` writes them.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -624,6 +625,46 @@ def test_cli_run_mock_production_rows_certified_with_settle_outcome(
     outcome = verdict["settle_outcome"]
     assert outcome in (SETTLE_SETTLED, SETTLE_CEILING, SETTLE_NOT_EVALUABLE)
     assert {m["certification"] for m in production} == {outcome}
+
+
+def test_cli_run_mock_deviation_verdict_names_every_well_row_carries_word(
+        spec, spec_path, project, fake_settle, sigma_kind, monkeypatch):
+    """F6 S3 on the adopt path: each well's word and own window deviation reach the
+    verdict and ``settle.json``; the production row carries the same word. The
+    instrument ceiling reaches the settle fits (S1): pinned at the envelope's one
+    parse point, so the check holds whatever ceiling the shipped config carries."""
+    from softae.analysis.eis import envelope
+
+    z_max = 2.5e9
+    real_envelope = envelope.instrument_envelope
+    monkeypatch.setattr(envelope, "instrument_envelope",
+                        lambda config=None: replace(real_envelope(config), z_max_ohm=z_max))
+    assert aw.settle_z_max_ohm() == z_max
+    seen_z_max: list = []
+    real = core.settle_round_fits
+
+    def _spy(*a, **kw):
+        seen_z_max.append(kw.get("z_max_ohm"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(core, "settle_round_fits", _spy)
+    with DataStore(project) as store:
+        dead = make_interrupted_run(store, spec)
+    assert _run_cli(spec_path, project, dead) == cli.EXIT_OK
+    with DataStore(project) as store:
+        new = _adopt_run(store)
+        rows = store.query_measurements(run_id=new)
+        verdict = next(e for e in _events(store, new) if e["type"] == "settle_verdict")
+        sidecar = json.loads((store.run_dir(new) / "settle.json").read_text(encoding="utf-8"))
+    per_well = verdict["deviation_by_channel"]
+    assert sidecar[0]["deviation_by_channel"] == per_well
+    assert sorted(int(ch) for ch in per_well) == [1, 2, 3, 4]
+    for ch in verdict["participating"]:
+        assert per_well[str(ch)]["deviation_rel"] is not None
+    production = [m for m in rows if m.get("certification") is not None]
+    assert {m["channel"]: m["well_verdict"] for m in production} == {
+        int(ch): v["word"] for ch, v in per_well.items()}
+    assert seen_z_max and set(seen_z_max) == {z_max}
 
 
 def _well() -> core.AdoptedWell:

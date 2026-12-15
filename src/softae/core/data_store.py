@@ -1629,9 +1629,13 @@ class DataStore:
         :meth:`_migrate_measurement_settle_verdict`). *certification* is the
         **board's** ``SETTLE_*`` word and *well_verdict* **this well's own**
         ``WellVerdict.word``; they are separate parameters because they answer
-        different questions and routinely disagree. *rate_per_hour* and
-        *upper_bound_per_hour* are stored exactly as ``WellVerdict`` carries them
-        — ln-units per hour — with no rescaling.
+        different questions and routinely disagree. *well_verdict* is filled under
+        either settle criterion — the deviation criterion names each well too
+        since F6 S3 — and its vocabulary lives in
+        :mod:`softae.analysis.equilibration` (see ``WellVerdict``), not here.
+        *rate_per_hour* and *upper_bound_per_hour* come only from the rate
+        criterion and are stored exactly as ``WellVerdict`` carries them —
+        ln-units per hour — with no rescaling.
 
         All four default to ``None`` and are stored as NULL, which means *this
         read was not annotated*: a caller with no settle phase behind it (a manual
@@ -3677,11 +3681,12 @@ class DataStore:
             (``'settled'``, ``'ceiling'``, ``'unsettleable'``, …). What the
             phase concluded about the board this well sat on.
         ``well_verdict``
-            **This well's own** word, verbatim from ``WellVerdict.word``, whose
-            vocabulary is the union of the two that exist today — ``SETTLE_SETTLED``
-            for a well that certified, the ``RATE_*`` refusals for one that was
-            judged and did not, and the ``EXCLUDED_*`` / ``WELL_FIT_FAILED`` words
-            for one that could not be judged at all.
+            **This well's own** word, verbatim from ``WellVerdict.word``. Written
+            under either criterion: the rate criterion's per-well verdict where
+            it ran, otherwise the deviation criterion's (F6 S3, rulings
+            2026-12-15). The vocabulary is defined, and tabled, in
+            :mod:`softae.analysis.equilibration` (``WellVerdict``); it is not
+            restated here so the two cannot drift apart.
 
         The pair is the whole point of the T11.33 ruling: a board may be
         ``certification='ceiling'`` while *this* well was quiet the entire time,
@@ -3691,7 +3696,7 @@ class DataStore:
 
         ``rate_per_hour`` / ``upper_bound_per_hour``
             The well's own fitted rate and its one-sided 95 % upper bound
-            (T11.17), stored **verbatim from the** ``WellVerdict`` **pair and
+            (T11.17) — rate criterion only, so NULL under deviation — stored **verbatim from the** ``WellVerdict`` **pair and
             therefore in ln-units per hour**, not decades — the gate's unit, not
             the operator's. No conversion happens here on purpose: a column that
             rescaled on the way in would disagree with the sidecar it was copied
