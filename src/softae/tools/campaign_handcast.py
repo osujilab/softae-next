@@ -9,10 +9,14 @@
     python -m softae.tools.campaign_handcast run     ...   (build step 2: refuses, exit 3)
 
 Spec: ``docs/SubAgent docs/handcast_adopt_spec.md`` §7 (rulings 2026-12-14). The
-work is :mod:`softae.core.campaign_handcast`; ``measure`` and ``read`` follow
-``softae-campaign-adopt run``'s order of operations: liveness peek → rig claim →
-store → park guard → plan (refusals) → head (``softae-campaign``'s flag semantics,
-Q4) → Final-Check page and confirmation → unclean-shutdown detection → connect →
+work is :mod:`softae.core.campaign_handcast`. ``measure`` and ``read`` run in
+this order — the measurement temperature comes BEFORE the head question, because
+the page must carry it: liveness peek → rig claim → store → park guard → plan
+built (a refusing plan prints its page and ends, nothing read or asked) →
+measurement temperature (stage read,
+prompt; ``--measure-temp-c``; ``read`` defaults to run A's pin; the sheet's cure
+is refused) → page printed → head (``softae-campaign``'s flag semantics, Q4) →
+Final-Check confirmation → unclean-shutdown detection → connect →
 recovery park → the work → disconnect → release.
 
 Exit codes are ``softae-campaign``'s: 0 ok · 1 parked, failed or partial · 2 usage
@@ -26,6 +30,7 @@ import argparse
 import asyncio
 import sys
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -46,17 +51,20 @@ from softae.tools.campaign import (
     EXIT_FAILED,
     EXIT_OK,
     EXIT_USAGE,
+    _earlier_pin,
+    _measure_temp,
     _refuse_mock_into_production,
     _register_head_state,
     _report_park,
+    add_measure_temp_flag,
 )
 from softae.tools.campaign_adopt import _on_event_printer, _rig_busy, _unfinished_runs
 
 
-def _printer(store: Any, head: dict[str, Any]):
+def _printer(store: Any, head: dict[str, Any], pin: Any = None):
     """Adopt's event printer, except ``suggestion``: a hand-cast ratio may be ``None``
     (ruling Q3), which ``tools.campaign._fmt`` cannot format (it floats every value)."""
-    shared = _on_event_printer(store, head)
+    shared = _on_event_printer(store, head, pin)
 
     def _on_event(event: dict[str, Any]) -> None:
         if event.get("type") != "suggestion":
@@ -106,34 +114,69 @@ def _cmd_run(args: Any) -> int:
     return _cmd_plan(args)
 
 
-def _prepare(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, Any]:
-    """``(plan, head)`` for the verb, or ``(None, exit code)`` after printing why not."""
+def _build(args: Any, sheet: Any, store: Any) -> tuple[Any, Any, str]:
+    """``(plan, final check, page)`` for the verb. Reads only."""
     if args.command == "measure":
         plan = plan_handcast(sheet, store, route=ROUTE_MEASURE)
-        print(_page(plan))
-        fc = plan.final_check
-    else:
-        from softae.core.final_check import render_final_check
+        return plan, plan.final_check, _page(plan)
+    from softae.core.final_check import render_final_check
 
-        plan = core.plan_read(sheet, store, args.run, anneal_ended_utc=args.anneal_ended_utc,
-                              anneal_note=args.anneal_note)
-        fc = handcast_final_check(sheet.spec, store, str(sheet.path))
-        print(f"{plan.describe()}\n   settle-excluded reference wells: "
-              f"{sorted(sheet.reference_channels) or 'none'}\n\n{render_final_check(fc)}")
+    plan = core.plan_read(sheet, store, args.run, anneal_ended_utc=args.anneal_ended_utc,
+                          anneal_note=args.anneal_note)
+    fc = handcast_final_check(sheet.spec, store, str(sheet.path))
+    return plan, fc, (f"{plan.describe()}\n   settle-excluded reference wells: "
+                      f"{sorted(sheet.reference_channels) or 'none'}\n\n"
+                      f"{render_final_check(fc)}")
+
+
+def _at_measure_temp(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, Any] | int:
+    """``(sheet, pin)`` at the chosen measurement temperature, or an exit code.
+
+    The sheet's ``[handcast.anneal] setpoint_C`` is the cure report: never
+    substituted, and an answer equal to it is refused. ``read`` defaults to run
+    A's pin.
+    """
+    pinned = _earlier_pin(store, args.run, "read") if args.command == "read" else None
+    cure = [sheet.anneal.setpoint_C] if sheet.anneal is not None else []
+    chosen = _measure_temp(sheet.spec, manager, args, pinned=pinned, extra_cure=cure)
+    if isinstance(chosen, int):
+        return chosen
+    spec, pin = chosen
+    return (sheet if spec is sheet.spec else replace(sheet, spec=spec)), pin
+
+
+def _prepare(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, ...] | int:
+    """``(plan, head, sheet, pin)`` for the verb, or an exit code after printing why not.
+
+    The measurement temperature is chosen before the page is printed (spec §6a A1),
+    so the page carries it; a plan that refuses whatever the temperature refuses
+    first, before anything is read or asked.
+    """
+    plan, fc, page = _build(args, sheet, store)
+    pin = None
+    if plan.ok:
+        chosen = _at_measure_temp(args, sheet, store, manager)
+        if isinstance(chosen, int):
+            return chosen
+        if chosen[0] is not sheet:
+            sheet = chosen[0]
+            plan, fc, page = _build(args, sheet, store)
+        pin = chosen[1]
+    print(page)
     if not plan.ok:
-        return None, EXIT_USAGE if getattr(plan, "run_unknown", False) else EXIT_DECLINED
+        return EXIT_USAGE if getattr(plan, "run_unknown", False) else EXIT_DECLINED
     head = _register_head_state(manager, args)
     if head is None:
-        return None, EXIT_DECLINED
+        return EXIT_DECLINED
     from softae.core.final_check import confirm_final_check
 
     if fc.has_block or not confirm_final_check(fc, assume_yes=args.yes):
-        return None, EXIT_DECLINED
-    return plan, head
+        return EXIT_DECLINED
+    return plan, head, sheet, pin
 
 
 async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[str, Any],
-                  unfinished: Any, command: str) -> Any:
+                  unfinished: Any, command: str, pin: Any = None) -> Any:
     """Connect → recovery park → run A and/or run B → disconnect.
 
     Parks on any unwind EXCEPT a run-A failure or a run-B plan refusal: neither has
@@ -146,7 +189,7 @@ async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[st
     try:
         if unfinished:
             recover_from_unclean_shutdown(manager, store, unfinished=unfinished, report=print)
-        printer = _printer(store, head)
+        printer = _printer(store, head, pin)
         if command == "measure":
             return await core.run_handcast(plan, manager=manager, data_store=store,
                                            on_event=printer, sleep=sleep, now=now)
@@ -193,13 +236,14 @@ def _cmd_rig(args: Any) -> int:
         rig_claim.close()
         raise
     try:
-        plan, head = _prepare(args, sheet, store, manager)
-        if plan is None:
-            return head
+        prepared = _prepare(args, sheet, store, manager)
+        if isinstance(prepared, int):
+            return prepared
+        plan, head, sheet, pin = prepared
         unfinished = _unfinished_runs(store, holder)
         with install_signal_park(guard):
             result = asyncio.run(_on_rig(manager, store, sheet, plan, head, unfinished,
-                                         args.command))
+                                         args.command, pin))
     except KeyboardInterrupt:
         print(f"\nInterrupted — {guard.describe()}.")
         return EXIT_FAILED
@@ -255,6 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pre-approve the confirmation (BLOCKs still refuse)")
         sp.add_argument("--mock", action="store_true",
                         help="mock instruments; refused against [data] project_dir")
+        if name in ("measure", "read"):
+            add_measure_temp_flag(sp)
         if name == "read":
             sp.add_argument("--run", required=True, help="run id of run A")
             sp.add_argument("--anneal-ended-utc", default=None,

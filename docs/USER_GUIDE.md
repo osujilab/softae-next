@@ -79,7 +79,7 @@ Everything configurable lives in `softae_config.toml` at the repository root. Th
 | `[channel_routing]` | Channel → potentiostat | `pico1_range = [1,16]`, `pico2_range = [17,32]` |
 | `[piezo]`, `[piezo.liquid_events]` | Piezo defaults, event profile | `enabled`, `frequency_hz`, `sweep_on_s`, `sweep_rest_s`, `channel_a`, `settings_source` |
 | `[safety]` | Limits, timeouts, watchdogs | see below |
-| `[deposition]`, `[dropcast]` | Cast engine defaults | `evaporation_pct`, flush + proportional rate |
+| `[deposition]`, `[dropcast]` | Cast engine defaults | `evaporation_pct`, flush + proportional rate, precondition timing (`preload_wait_scale`, `precondition_wick_dwell_s`) |
 | `[liquid_handling]`, `[liquid_handling.line.<id>]` | Volume correction | `enabled`, `beta`, `eta_ref_mpas`, `cracking_kpa_per_valve`, `compliance_uL_per_kpa`, `alpha_base`, `viscosity_mpas` |
 | `[quality]` | Measurement grading | `enabled`, `max_residual_pct`, `max_abs_z`, `min_r_squared` |
 | `[purge]` | Anti-clog purge | `actuate`, cadence, particulate pump, `rest_head` |
@@ -1001,11 +1001,12 @@ softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 
 | Flag | Applies to | Meaning |
 |---|---|---|
-| `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included. **Never overrides a block** |
+| `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included, but not the head or measurement-temperature questions at a terminal. **Never overrides a block** |
 | `--resume` | run | Continue a saved checkpoint; off by default |
 | `--mock` | run, resume | Mock instruments for a full dry rehearsal. **Refused (exit 2) when `--project` is the production store** (`[data] project_dir`, compared after resolving `~`, `.` and case), and when that path cannot be read; use `<project_dir>/mock` or any other directory. A simulated run writes rows tagged like real ones, so nothing in the production store would mark them as simulated |
 | `--project DIR` | check, run, resume | The project store. **Required** for `run`/`resume`, where it also decides where the resume checkpoint lives; optional for `check`. Empty is refused ([§5](#empty-values-and-the-project-directory)) |
 | `--head-up` / `--head-down` | run, resume | Mutually exclusive. At a terminal the head question is still asked, with the flag as the default answer, and `--yes` does not skip it. Without a terminal the flag is taken as given and the head line is not primed. With neither flag, a terminal asks and a launch without one is declined (see **Head state** below) |
+| `--measure-temp-c C` | check, run, resume | The measurement temperature: replaces every stage setpoint in the file, never the cure. At a terminal it is the prompt's default; `check` applies it without asking. Refused (exit 2) when out of limits, equal to the cure, or when the file has no single setpoint (see **Measurement temperature** below) |
 | `--verbose` / `-v` | all | DEBUG logging. Accepted before *or* after the verb |
 
 Campaigns filter their log stream at `[logging] level` (INFO by default), which keeps the milestones,
@@ -1020,7 +1021,7 @@ DEBUG, `rh_duty_sent` included — useful on a misbehaving approach, noisy over 
 | 0 | OK |
 | 1 | Campaign parked or failed |
 | 2 | Usage or spec error |
-| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, the head line could not be driven low, or `check` found a block |
+| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, the head line could not be driven low, the measurement temperature not answered (end of input, or five refused answers), or `check` found a block |
 | 4 | Rig busy — another process holds it; retrying later is correct |
 
 `check` prints name, parameters, budget, channels, the preflight projection, the EIS calibration
@@ -1066,6 +1067,28 @@ The outcome is printed as `head line primed: <outcome>` and stored as `line_prim
 | `no_nidaqmx` | The `nidaqmx` package is not installed; nothing was driven |
 | `failed:<reason>` | The DAQ write raised. On a real rig at the terminal prompt the launch is declined (exit 3): a line that cannot be driven low cannot flip the head either |
 | `unsupported` | No syringe, or a syringe driver that cannot prime |
+
+**Measurement temperature.** After the head question, `run` and `resume` read the stage (read-only)
+and print the live reading, the controller setpoint, the file's value, the cure temperature and the
+setpoint limits, then ask `Measurement temperature in C [<default>, <source>]:`. Enter keeps the
+default. The value replaces every `temp_setpoint_C` in the file — the top-level `conditions` and
+every phase's, an anneal phase's rest temperature included — and never the cure, so the projection,
+the Final Check and the temperature waits all use it.
+
+- **Default:** `--measure-temp-c` if given; on `resume`, the value the earlier run was pinned at;
+  otherwise the file's value.
+- **Refused:** not a finite number, outside the setpoint limits (the same limits as `cure_temp_C`),
+  or equal to the cure. Five refused answers, or end of input, decline the launch (exit 3).
+- **When it is asked:** like the head, at a terminal even under `--yes`. Without a terminal nothing
+  is asked and the default is used and printed, so a campaign started from Tab 10 runs at the file's
+  value. `check` never asks and never reads the stage.
+- **Not offered** when the file sets no stage temperature or its setpoints differ: the run goes as
+  written, and `--measure-temp-c` is refused.
+- **Stage read:** skipped on a real rig when hardware is not armed or another process holds the rig.
+  A controller that does not answer costs up to ~10 s and reads `unavailable`. A value below the
+  current reading prints a note: the stage cools passively, so that approach is slow.
+- **Record:** the choice is stored in the run's `events.jsonl` as `measurement_temp_pinned` (file
+  value, value used, stage reading, controller setpoint, source).
 
 ### Final Check
 
@@ -1175,11 +1198,17 @@ lines already hold, and `check` does not say which recipe it resolved.
 |---|---|---|
 | `flush_factor` | `3.0` | Pre-load volume as a multiple of the cast volume |
 | `line_flush_rate` | `500.0` | Total pre-load rate in µL/min, split across the pumps |
+| `preload_wait_scale` | `[dropcast]` value | Multiplies the wait after the pre-load (60 s plus twice the pre-load pump time) |
+| `precondition_wick_dwell_s` | `[dropcast]` value | Seconds at each of the precondition's two wick visits; the cast's own wick is unchanged |
 
-Both are read only on the two-phase path. Where the HT tab's process is the reference, set them to
-match the bench's `[dropcast]` values (`flush_factor`, `line_flush_rate_uL_min`) — the spec
-defaults are not those values, so the two surfaces otherwise precondition differently while naming
-the same recipe.
+All four are read only on the two-phase path. Where the HT tab's process is the reference, set the
+first two to match the bench's `[dropcast]` values (`flush_factor`, `line_flush_rate_uL_min`) — the
+spec defaults are not those values, so the two surfaces otherwise precondition differently while
+naming the same recipe. The two timings, unlike `flush_factor`, default to the bench's `[dropcast]`
+values when the file leaves them out; the HT tab always uses those. A negative or non-finite value
+is refused, and so is a plan whose precondition would not finish inside its step's time limit. The
+values are fixed at launch for the whole run and recorded in a `precondition_timing` event; a
+resume takes them afresh from the file and config. The in-well settle time is unchanged.
 
 **Casting one fixed recipe N times.** Pin a composition by writing it as a `[general_formulation]`
 axis with `low == high`; a pinned axis is left out of the optimizer's parameter space. Add one
@@ -1347,7 +1376,10 @@ scope = "per_batch"
   setpoint is in force carries a note naming the nominal setpoint, so off-nominal reads can be told
   apart; any later setpoint change ends it. The adopt command (`python -m
   softae.tools.campaign_adopt`) follows the same rule: it proceeds on a held cool-down and still
-  parks on any other temperature timeout.
+  parks on any other temperature timeout. Its `run`, and the hand-cast tool's `measure` and `read`
+  (`python -m softae.tools.campaign_handcast`), ask the measurement temperature too
+  ([above](#12-softae-campaign)), with `--measure-temp-c`, but before printing their plan and so
+  before the head question; adopt and `read` default to the earlier run's pinned value.
 - **An anneal that cannot reach its target parks; it does not start the hold off-target.** This is
   the anneal task's own approach, which never holds a cool-down as a phase's wait does. After any
   ramp the driver waits for the temperature to enter the tolerance band: **900 s when heating**, **10 800 s

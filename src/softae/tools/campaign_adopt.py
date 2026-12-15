@@ -7,11 +7,15 @@
 
 Spec: ``docs/SubAgent docs/campaign_adopt_spec.md`` (RULED 2026-12-10: no anneal).
 The work is :mod:`softae.core.campaign_adopt`; this file is the operator surface,
-and its ``run`` follows ``softae-campaign run``'s order of operations
-(:func:`softae.tools.campaign._cmd_run`): liveness peek → rig claim → store →
-park guard → (refusals) → head-line prime, head question → confirmation →
-unclean-shutdown
-detection → connect → recovery park → the work → disconnect → release.
+and its ``run`` keeps ``softae-campaign run``'s gates
+(:func:`softae.tools.campaign._cmd_run`) but in its own order — the measurement
+temperature comes BEFORE the head question here, because the printed plan must
+carry it: liveness peek → rig claim → store → park guard → plan built (a refusing
+plan is printed and ends it, nothing read or asked) → measurement temperature
+(stage read, prompt;
+``--measure-temp-c``; default the interrupted run's pin) → plan printed →
+head-line prime, head question → confirmation → unclean-shutdown detection →
+connect → recovery park → the work → disconnect → release.
 
 Exit codes are ``softae-campaign``'s: 0 ok · 1 parked or failed · 2 usage/spec
 error (an unknown run id included) · 3 declined or refused · 4 rig busy.
@@ -44,11 +48,14 @@ from softae.tools.campaign import (
     EXIT_USAGE,
     _calibration_advisory,
     _confirm,
+    _earlier_pin,
     _emit,
+    _measure_temp,
     _record_head_registration,
     _refuse_mock_into_production,
     _register_head_state,
     _report_park,
+    add_measure_temp_flag,
 )
 
 #: Adopt's own events worth a line on the terminal, beside ``_emit``'s.
@@ -58,7 +65,11 @@ _SHOWN = ("conditions_approach_started", "conditions_established",
           core.ANNEAL_DEVIATION_EVENT, core.EXTRACTION_FAILED_EVENT)
 
 
-def _on_event_printer(store: Any, head: dict[str, Any]):
+def _on_event_printer(store: Any, head: dict[str, Any], pin: Any = None):
+    """``_emit`` plus adopt's events; at ``run_started`` the head record, then the
+    measurement-temperature pin (*pin*, a ``LaunchTemperature`` or ``None``)."""
+    from softae.core.launch_temperature import record_pin
+
     def _on_event(event: dict[str, Any]) -> None:
         _emit(event)
         etype = event.get("type")
@@ -68,6 +79,7 @@ def _on_event_printer(store: Any, head: dict[str, Any]):
         if etype == "run_started":
             run_dir = store.run_dir(str(event.get("run_id")))
             _record_head_registration(run_dir, head)
+            record_pin(run_dir, pin)
             print(f"   transcript: {run_dir / EVENTS_FILENAME}", flush=True)
     return _on_event
 
@@ -76,6 +88,26 @@ def _plan(spec: Any, store: Any, args: Any) -> core.AdoptionPlan:
     return core.plan_adoption(spec, store, args.run,
                               anneal_ended_utc=args.anneal_ended_utc,
                               anneal_note=args.anneal_note)
+
+
+def _plan_at_measure_temp(spec: Any, store: Any, manager: Any,
+                          args: Any) -> tuple[Any, core.AdoptionPlan, Any] | int:
+    """``(spec, plan, pin)`` with the measurement temperature chosen BEFORE the plan
+    that is printed (spec §6a A1), so the plan and ``plan.conditions`` carry it; or
+    an exit code. A plan that refuses is returned first, before anything is read or
+    asked — whatever the temperature, it would refuse. The default is the
+    interrupted run's pin; ``--mock`` is not asked, as its head is not.
+    """
+    plan = _plan(spec, store, args)                   # read-only; refuse before asking
+    if not plan.ok:
+        return spec, plan, None
+    pinned = _earlier_pin(store, args.run, "adopt")
+    chosen = _measure_temp(spec, manager, args, pinned=pinned, ask=not args.mock)
+    if isinstance(chosen, int):
+        return chosen
+    chosen_spec, pin = chosen
+    return (chosen_spec, plan if chosen_spec is spec else _plan(chosen_spec, store, args),
+            pin)
 
 
 def _refusal_code(plan: core.AdoptionPlan) -> int:
@@ -151,7 +183,8 @@ def _unfinished_runs(store: Any, holder: Any) -> Any:
 
 
 async def _adopt_on_rig(manager: Any, store: Any, spec: Any, plan: core.AdoptionPlan,
-                        head: dict[str, Any], unfinished: Any) -> core.AdoptionResult:
+                        head: dict[str, Any], unfinished: Any,
+                        pin: Any = None) -> core.AdoptionResult:
     """Connect → recovery park → the adoption → disconnect, parking on any unwind."""
     from softae.core.shutdown import park_on_shutdown, recover_from_unclean_shutdown
 
@@ -164,7 +197,7 @@ async def _adopt_on_rig(manager: Any, store: Any, spec: Any, plan: core.Adoption
             recover_from_unclean_shutdown(manager, store, unfinished=unfinished, report=print)
         return await core.run_adoption(
             spec, plan, manager=manager, data_store=store,
-            on_event=_on_event_printer(store, head), sleep=sleep, now=now)
+            on_event=_on_event_printer(store, head, pin), sleep=sleep, now=now)
     except BaseException:
         park_on_shutdown(manager, "campaign adopt CLI unwinding")
         raise
@@ -207,13 +240,17 @@ def _cmd_run(args: Any) -> int:
         raise
 
     try:
-        plan = _plan(spec, store, args)               # read-only; refuse before asking
+        prepared = _plan_at_measure_temp(spec, store, manager, args)
+        if isinstance(prepared, int):
+            return prepared
+        spec, plan, pin = prepared
         head = _ask_operator(plan, spec, manager, args)
         if isinstance(head, int):
             return head
         unfinished = _unfinished_runs(store, holder)
         with install_signal_park(guard):
-            result = asyncio.run(_adopt_on_rig(manager, store, spec, plan, head, unfinished))
+            result = asyncio.run(_adopt_on_rig(manager, store, spec, plan, head, unfinished,
+                                               pin))
     except SpecLoadError:
         raise
     except KeyboardInterrupt:
@@ -258,6 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="pre-approve the confirmation (the head is still asked)")
     parsers[1].add_argument("--mock", action="store_true",
                             help="mock instruments; refused against [data] project_dir")
+    add_measure_temp_flag(parsers[1])
     return p
 
 

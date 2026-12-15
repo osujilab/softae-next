@@ -32,6 +32,14 @@ window to raise a dialog in. Every one of them defaults to the **safe** answer:
   even when a flag was given (the flag becomes the default) and even under
   ``--yes``. A flag without a terminal is taken as-is, with no prime: the
   launcher (the GUI) primed before its own dialog.
+* **Measurement temperature** (``run`` and ``resume``: after the head question,
+  before the projection): the stage reading and the controller setpoint are read,
+  read-only, and the operator picks the one temperature every stage setpoint
+  becomes — asked on a terminal even under ``--yes``, like the head; without one
+  ``--measure-temp-c``, a resumed run's pin, or the file's value is used and
+  printed. ``check`` takes the flag only: it never asks and never reads the stage.
+  The adopt and hand-cast tools ask it earlier — before their plan, so before the
+  head question; each one's docstring states its own order.
 * **Board exchange** cancels: swapping a plate is physical, and nobody is there.
 * **Board freshness** resumes past used wells, never re-casting them.
 * A **projected stock shortfall** stops the run unless ``--yes`` is given.
@@ -308,6 +316,38 @@ def _record_head_registration(run_dir: Any, head: dict[str, Any]) -> None:
               flush=True)
 
 
+# ── Measurement temperature (launch prompt) ──────────────────────────────────
+
+def _measure_temp(spec, manager, args, *, pinned: float | None = None,
+                  ask: bool = True, read: bool = True, extra_cure=()):
+    """``(spec to run, choice)`` from :func:`softae.core.launch_temperature.resolve`,
+    or an exit code. Asked only on a terminal — the head question's rule, and under
+    ``--yes`` too; without one the flag, then *pinned*, then the file is used.
+    """
+    from softae.core import launch_temperature as lt
+
+    tty = bool(sys.stdin) and sys.stdin.isatty()
+    try:
+        return lt.resolve(spec, manager, flag=getattr(args, "measure_temp_c", None),
+                          pinned=pinned, ask=ask and tty, read=read,
+                          extra_cure=extra_cure)
+    except lt.LaunchTemperatureRefused as exc:
+        print(f"Measurement temperature: {exc}")
+        return EXIT_USAGE if exc.usage else EXIT_DECLINED
+
+
+def _earlier_pin(store, run_id: str | None, what: str) -> float | None:
+    """The measurement temperature *run_id* was pinned at; says so when there is none."""
+    from softae.core import launch_temperature as lt
+
+    pinned = None if not run_id else lt.pinned_value(store.run_dir(run_id))
+    if pinned is None:
+        where = f"run {run_id}" if run_id else "no run is named"
+        print(f"   {what}: {where} — no `{lt.PIN_EVENT}` found, so the default is the "
+              "file value")
+    return pinned
+
+
 # ── Anti-clog purge (P8) — the same wiring the GUI does ──────────────────────
 
 def _attach_purge(manager, store=None):
@@ -487,6 +527,11 @@ def _cmd_check(args) -> int:
     spec = load_campaign_spec(args.spec)
     print(f"Campaign '{spec.name}': {len(spec.parameter_space)} parameter(s), "
           f"budget {spec.budget}, channels {list(spec.channels)}")
+    # The flag only: `check` asks nothing and opens nothing, the instrument included.
+    chosen = _measure_temp(spec, None, args, ask=False, read=False)
+    if isinstance(chosen, int):
+        return chosen
+    spec = chosen[0]
 
     from softae.drivers.mock_factory import create_mock_manager
 
@@ -548,6 +593,7 @@ def _cmd_run(args) -> int:
 
     from softae.core.autonomous_wiring import run_autonomous_campaign
     from softae.core.data_store import DataStore
+    from softae.core.launch_temperature import checkpoint_run_id, record_pin
     from softae.core.reservoir import attach_reservoir_ledger
     # Local, not module-level, and that is load-bearing rather than style.
     # `autonomous_wiring` binds these at *import* time, so a monkeypatch applied
@@ -663,6 +709,14 @@ def _cmd_run(args) -> int:
         head = _register_head_state(manager, args)
         if head is None:
             return EXIT_DECLINED
+        # Before the projection, so the page and its y/N show the value that runs.
+        # On resume the default is the checkpointed run's own pin.
+        pinned = (_earlier_pin(store, checkpoint_run_id(store, spec.name), "resume")
+                  if args.resume else None)
+        chosen = _measure_temp(spec, manager, args, pinned=pinned)
+        if isinstance(chosen, int):
+            return chosen
+        spec, measure_temp = chosen
         if not _project(spec, manager, assume_yes=args.yes, store=store):
             return EXIT_DECLINED
         _calibration_advisory(spec)
@@ -723,6 +777,7 @@ def _cmd_run(args) -> int:
             if event.get("type") == "run_started":
                 run_dir = store.run_dir(str(event.get("run_id")))
                 _record_head_registration(run_dir, head)
+                record_pin(run_dir, measure_temp)
                 print(f"   transcript: {run_dir / EVENTS_FILENAME}", flush=True)
 
         async def _go():
@@ -896,6 +951,14 @@ def _refuse_mock_into_production(args) -> "int | None":
     return EXIT_USAGE
 
 
+def add_measure_temp_flag(parser: argparse.ArgumentParser) -> None:
+    """``--measure-temp-c``: shared by every route that measures (campaign, adopt, hand-cast)."""
+    parser.add_argument(
+        "--measure-temp-c", type=float, default=None, metavar="C",
+        help="measurement temperature: replaces every stage setpoint in the spec "
+             "(never the cure); at a terminal it is the prompt's default")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="softae-campaign",
@@ -917,6 +980,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     chk = _common(sub.add_parser("check", help="parse and project; run nothing"),
                   project_required=False)
+    add_measure_temp_flag(chk)
 
     run = _common(sub.add_parser("run", help="run the campaign"),
                   project_required=True)
@@ -932,11 +996,13 @@ def build_parser() -> argparse.ArgumentParser:
                       help="dispenser head is raised")
     head.add_argument("--head-down", action="store_true",
                       help="dispenser head is lowered")
+    add_measure_temp_flag(run)
 
     res = _common(sub.add_parser("resume", help="alias for `run --resume`"),
                   project_required=True)
     res.add_argument("--yes", "-y", action="store_true")
     res.add_argument("--mock", action="store_true")
+    add_measure_temp_flag(res)
     rhead = res.add_mutually_exclusive_group()
     rhead.add_argument("--head-up", action="store_true")
     rhead.add_argument("--head-down", action="store_true")
