@@ -62,9 +62,11 @@ from softae.core.campaign_events import (
 from softae.core.data_store import DataStore
 from softae.core.electrode_allocator import ElectrodeAllocator
 from softae.core.deposition_recipe import (
+    PRECONDITION_TIMING_KEYS,
     DepositionSettings,
     PiezoPlan,
     build_deposition_workflow,
+    check_precondition_timing,
     get_deposition_recipe,
 )
 from softae.core.deposition_steps import (
@@ -622,6 +624,11 @@ class CampaignSpec:
     flush_factor: float = 3.0
     settle_factor: float = 2.0
     settle_base_s: float = 0.0
+    #: Precondition flush timings. ``None`` takes the ``[dropcast]`` value — the
+    #: one place the campaign path reads that section (see
+    #: :meth:`precondition_timing`). Rates and timings: not in the fingerprint.
+    preload_wait_scale: float | None = None
+    precondition_wick_dwell_s: float | None = None
     start_flush_uL: tuple[float, ...] = ()  # per-pump start flush; default 80 each
     #: Deposit-phase method override — the campaign-side equivalent of the HT
     #: deposit-method selector. Before P2.1 the campaign path could not express
@@ -751,6 +758,44 @@ class CampaignSpec:
             )
         return SettlePlan(**supplied)
 
+    def precondition_timing(self) -> dict[str, Any]:
+        """The precondition flush timings this campaign casts with, and their source.
+
+        A field the campaign file sets wins (``"campaign"``); an unset one takes
+        ``[dropcast]`` (``"config"``). Each field is resolved on its own, so the
+        source is per value. Once :meth:`pin_precondition_timing` has run, the
+        pinned answer is returned instead, so a config reload mid-run cannot move
+        a later trial.
+        """
+        pinned = getattr(self, "_pinned_precondition_timing", None)
+        if pinned is not None:
+            return dict(pinned)
+        from softae.config.loader import dropcast_config
+
+        out: dict[str, Any] = {}
+        dc: dict[str, Any] | None = None
+        for key in PRECONDITION_TIMING_KEYS:
+            value = getattr(self, key)
+            if value is None:
+                dc = dc if dc is not None else dropcast_config()
+                out[key] = check_precondition_timing(f"[dropcast] {key}", dc[key])
+                out[f"{key}_source"] = "config"
+            else:
+                out[key] = check_precondition_timing(f"CampaignSpec.{key}", value)
+                out[f"{key}_source"] = "campaign"
+        return out
+
+    def pin_precondition_timing(self) -> dict[str, Any]:
+        """Resolve the timings afresh and hold them for this run (launch only).
+
+        Kept as a plain attribute, not a dataclass field, so it is never written
+        to a spec file nor hashed into the resume fingerprint. A resume re-pins
+        from the then-current campaign file and config.
+        """
+        self._pinned_precondition_timing = None
+        self._pinned_precondition_timing = self.precondition_timing()
+        return dict(self._pinned_precondition_timing)
+
     def deposition_settings(
         self, *, pcb: dict[str, Any], n_pumps: int | None = None
     ) -> DepositionSettings:
@@ -770,6 +815,7 @@ class CampaignSpec:
         # names "two_phase" via recipe_name still gets the two-phase rate.
         two_phase = self.resolved_recipe_name() == "two_phase"
         flush_rate = self.line_flush_rate if two_phase else DEFAULT_FLUSH_RATE_UL_MIN
+        timing = self.precondition_timing()
         return DepositionSettings(
             pump_ids=ids or (0,),
             dispense_rate=self.disp_rate,
@@ -777,6 +823,8 @@ class CampaignSpec:
             flush_factor=self.flush_factor,
             settle_factor=self.settle_factor,
             settle_base_s=self.settle_base_s,
+            preload_wait_scale=timing["preload_wait_scale"],
+            precondition_wick_dwell_s=timing["precondition_wick_dwell_s"],
             start_flush_uL=tuple(self.start_flush_uL),
             deposit_method=self.deposit_method,
             piezo=self.piezo,
@@ -810,6 +858,9 @@ class CampaignSpec:
             self.channels = tuple(self.channels)
         if not self.channels:
             raise ValueError("CampaignSpec.channels must name at least one channel")
+        for key in PRECONDITION_TIMING_KEYS:
+            if getattr(self, key) is not None:
+                check_precondition_timing(f"CampaignSpec.{key}", getattr(self, key))
 
         # ── Replication (rung 3b) ────────────────────────────────────────────
         # Refused here rather than at build time so `softae-campaign check` — which
@@ -4561,6 +4612,21 @@ async def run_autonomous_campaign(
                                    detail=_evap_note)
             spec.general_formulation.evaporation_pct = _evaporation_pct
             emit("evaporation_pinned", evaporation_pct=_evaporation_pct)
+
+        # The precondition flush timings this run casts with, and where each came
+        # from (campaign file or `[dropcast]`), pinned here as the drying
+        # assumption is above: every trial reads the pin, not the config cache.
+        # Recorded, not fingerprinted: rates and timings may be re-tuned between
+        # sessions, and a resume re-pins from the current file and config.
+        # Emitted only when the recipe runs a precondition flush.
+        _timing = spec.pin_precondition_timing()
+        try:
+            _recipe_phases = get_deposition_recipe(spec.resolved_recipe_name()).phases
+        except KeyError:
+            _recipe_phases = ()   # the first trial build refuses the name itself
+        if any(p.pass_precondition_timing for p in _recipe_phases):
+            emit("precondition_timing", **_timing)
+            logger.info("precondition_timing", campaign=spec.name, **_timing)
 
         # Twin guardrail (P7.1) — set for resumed runs too, since it is a live
         # callable rebuilt from the spec rather than restored from a checkpoint.

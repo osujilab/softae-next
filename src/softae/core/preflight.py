@@ -306,12 +306,19 @@ def estimate_step_duration(step: Any, *, eis_params: Any = None) -> float | None
         return extrude + dwell
 
     if method == "precondition_flush":
-        # The preload is flush_factor × the deposit volume.
-        vols = [v * _f(params, "flush_factor", 1.0) for v in params.get("vol_list") or []]
-        extrude = _extrusion_s(vols, params.get("rate_list"))
+        # What the routine sleeps, priced by the compiler's own function: both
+        # wicks, any plug dwells, and the scaled post-preload wait. The pumps are
+        # triggered and return at once, so the preload's pump time runs INSIDE
+        # that wait (60 + 2 x pump time) and is not billed a second time.
+        from softae.core.deposition_recipe import precondition_dwell_s
+
+        try:
+            dwell = precondition_dwell_s(params)
+        except (TypeError, ValueError):
+            return None
         plug_rate, plug_vol = _f(params, "plug_rate"), _f(params, "plug_vol")
         plug = (plug_vol / plug_rate * 60.0) if plug_rate > 0 else 0.0
-        return extrude + plug + _f(params, "wick_dwell_s") * scale
+        return plug + dwell
 
     if method in ("single_drop_simul", "alt_drop") or "drop" in method:
         extrude = _extrusion_s(params.get("vols"), params.get("disp_rates"))

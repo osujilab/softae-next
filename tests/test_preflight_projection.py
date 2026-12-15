@@ -11,7 +11,7 @@ import pytest
 
 from softae.analysis.rh_floor import TemperatureBin
 from softae.config import loader
-from softae.core.autonomous_wiring import CampaignSpec
+from softae.core.autonomous_wiring import CampaignSpec, build_trial_workflow
 from softae.core.deposition_recipe import PlanCompileError
 from softae.core.eis_scripts import EISParams
 from softae.core.measurement_spec import MeasurementSpec
@@ -89,11 +89,23 @@ class TestStepDuration:
                   elution_wait_s=48.0, time_scale=0.0)
         assert estimate_step_duration(s) == pytest.approx(24.0)
 
-    def test_precondition_accounts_for_the_flush_factor(self):
+    def test_precondition_estimate_default_timing_two_wicks_plus_wait(self):
+        """Was pinned at 18 s: the preload's pump time alone, no wait, no wick.
+
+        Changed for C6 (``cast_timing_overfill_spec.md``): the estimate is what
+        the routine sleeps. 30 µL (flush_factor 3) at 100 µL/min is 18 s of
+        pumping, which runs INSIDE the post-preload wait of 60 + 2 x 18 = 96 s,
+        so it is not billed a second time; each wick takes the driver's 5 s.
+        """
         s = _step("precondition_flush", vol_list=[10.0], rate_list=[100.0],
-                  flush_factor=3.0)
-        # 30 µL preload at 100 µL/min = 18 s
-        assert estimate_step_duration(s) == pytest.approx(18.0)
+                  flush_factor=3.0, plug_ids=[])
+        assert estimate_step_duration(s) == pytest.approx(96.0 + 2 * 5.0)
+
+    def test_precondition_estimate_stated_timing_scales_wait_and_both_wicks(self):
+        s = _step("precondition_flush", vol_list=[10.0], rate_list=[100.0],
+                  flush_factor=3.0, plug_ids=[], preload_wait_scale=2.0,
+                  wick_dwell_s=10.0)
+        assert estimate_step_duration(s) == pytest.approx(2 * 96.0 + 2 * 10.0)
 
     def test_an_anneal_hold_dominates(self):
         assert estimate_step_duration(
@@ -106,6 +118,28 @@ class TestStepDuration:
     def test_a_zero_rate_does_not_divide_by_zero(self):
         assert estimate_step_duration(
             _step("single_pump", rate=0, dispense_vol=100)) == 0.0
+
+
+def test_precondition_estimate_compiled_step_moves_with_campaign_timing(catalog):
+    """The Final Check prices the timing the compiled step carries.
+
+    Scale 1 -> 2 adds one scale-1 wait; wick 5 -> 10 adds 5 s at each of two
+    visits. The oracle is the wait's own arithmetic on the step's volumes and
+    rates, so a constant term in the estimate cancels out of the difference.
+    """
+    params = {"vol_p0": 20.0, "vol_p1": 10.0}
+
+    def precondition(scale: float, wick: float) -> WorkflowStep:
+        wf = build_trial_workflow(
+            _spec(preload_wait_scale=scale, precondition_wick_dwell_s=wick),
+            params, catalog=catalog)
+        return next(s for s in wf.resolve_steps() if s.name == "precondition_ch21")
+
+    low, high = precondition(1.0, 5.0), precondition(2.0, 10.0)
+    preload_uL = sum(low.params["vol_list"]) * low.params["flush_factor"]
+    wait_s = 60.0 + preload_uL / sum(low.params["rate_list"]) * 2 * 60.0
+    assert estimate_step_duration(high) - estimate_step_duration(low) == (
+        pytest.approx(wait_s + 2 * 5.0))
 
 
 # ── EIS sweep model ──────────────────────────────────────────────────────────

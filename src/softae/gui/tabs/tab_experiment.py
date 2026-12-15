@@ -1031,7 +1031,8 @@ class ExperimentBuilderTab(DaemonRunnerMixin, QWidget):
         reused from the standard path.
         """
         from softae.core.deposition_recipe import (
-            DepositionSettings, build_deposition_workflow, get_deposition_recipe,
+            PRECONDITION_TIMING_KEYS, DepositionSettings, build_deposition_workflow,
+            check_precondition_timing, get_deposition_recipe,
         )
 
         cat = self._task_catalog
@@ -1080,6 +1081,12 @@ class ExperimentBuilderTab(DaemonRunnerMixin, QWidget):
             flush_factor=flush_factor,
             settle_factor=settle_factor,
             settle_base_s=settle_base_s,
+            # Precondition flush timings: config-only on this tab (no widget).
+            # The one check, so a bad value is refused naming its key, not
+            # coerced (`float(True)` is 1.0) or failed on a bare conversion.
+            **{key: check_precondition_timing(
+                f"[dropcast] {key}", dc.get(key, getattr(DepositionSettings, key)))
+               for key in PRECONDITION_TIMING_KEYS},
             start_flush_uL=tuple(self._start_flush_volumes() or ()),
             deposit_method=dep_method,
             piezo=piezo,

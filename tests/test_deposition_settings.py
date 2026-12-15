@@ -106,12 +106,17 @@ def test_ht_shaped_and_campaign_shaped_settings_agree():
         settle_factor=2.0, settle_base_s=0.0,
         start_flush_uL=(80.0, 80.0, 80.0), time_scale=None,
     )
+    from softae.config.loader import dropcast_config
     from softae.core.liquid_handling import DeadVolumeCorrection
 
     campaign_settings = spec.deposition_settings(pcb=PCB, n_pumps=3)
+    dc = dropcast_config()
     ht_settings = DepositionSettings(
         pump_ids=(0, 1, 2), dispense_rate=100.0, flush_rate=500.0,
         flush_factor=3.0, settle_factor=2.0, settle_base_s=0.0,
+        # Both surfaces take the precondition timings from [dropcast].
+        preload_wait_scale=float(dc["preload_wait_scale"]),
+        precondition_wick_dwell_s=float(dc["precondition_wick_dwell_s"]),
         start_flush_uL=(80.0, 80.0, 80.0), pcb=PCB,
         # Both surfaces build this from the same config (P2.2).
         correction=DeadVolumeCorrection.from_config((0, 1, 2)),

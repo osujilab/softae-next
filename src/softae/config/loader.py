@@ -375,6 +375,10 @@ def dropcast_config() -> dict[str, Any]:
         "flush_factor": 3.0,
         "settle_factor": 2.0,
         "settle_base_s": 0.0,
+        # Precondition flush timings. 1.0 / 5.0 are the driver's own defaults, so
+        # a config without these keys casts exactly as it did before they existed.
+        "preload_wait_scale": 1.0,
+        "precondition_wick_dwell_s": 5.0,
         "start_flush_uL": [80.0, 80.0, 80.0],
         # Default deposition recipe the HT tab starts on: "legacy" (role-based
         # per-pump path), "single_drop", or "two_phase". Flip to "two_phase" after

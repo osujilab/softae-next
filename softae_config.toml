@@ -815,5 +815,7 @@ line_flush_rate_uL_min = 1500.0     # total flush flow rate (start + preconditio
 flush_factor           = 2.0       # precondition preload = deposition vol x factor
 settle_factor          = 2.0       # deposition settle wait = duration x factor
 settle_base_s          = 30.0       # fixed floor added to the derived settle wait
+preload_wait_scale     = 2.0       # multiplies the post-preload wait (60 s + 2 x preload pump time)
+precondition_wick_dwell_s = 10.0   # wick dwell at both precondition-flush wick visits (s)
 start_flush_uL         = [200.0, 100.0, 100.0]   # per-pump start-flush volumes
 default_recipe = "two_phase"

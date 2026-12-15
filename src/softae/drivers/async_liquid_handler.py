@@ -190,6 +190,18 @@ def plan_precondition(
     return PumpPlan(ids, vol_list, rate_list, plug=plug, commands=preload)
 
 
+def preload_wait_s(preload_uL: float, rate_uL_min: float, scale: float = 1.0) -> float:
+    """``precondition_flush``'s post-preload wait, in seconds before ``time_scale``.
+
+    ``scale x (60 + 2 x pump time)``. The one definition: the routine sleeps it,
+    and the compiler's step-timeout refusal and the Final Check duration estimate
+    (through :func:`softae.core.deposition_recipe.precondition_dwell_s`) price
+    it. It lives with the routine that sleeps it, which both already import.
+    """
+    return float(scale) * (60.0 + float(preload_uL) / max(float(rate_uL_min), 1e-9)
+                           * 2 * 60.0)
+
+
 def plan_startup_flush(
     *, ids, disp_rate, disp_vol, disp_vols, disp_rates, res_vol, **_unused: Any,
 ) -> PumpPlan:
@@ -506,6 +518,7 @@ class AsyncLiquidHandler(BaseInstrument):
         wick_dwell_s: float = 5.0,
         dispense: bool = True,
         time_scale: float = 1.0,
+        preload_wait_scale: float = 1.0,
     ) -> dict[str, Any]:
         """Precondition the lines with the next formulation — port of ``preconditionFlush``.
 
@@ -521,6 +534,11 @@ class AsyncLiquidHandler(BaseInstrument):
 
         (The legacy plug loop referenced an undefined ``idx``; here the plug uses
         the explicit ``plug_rate`` / ``plug_vol``.)
+
+        ``preload_wait_scale`` multiplies the post-preload wait
+        (``60 + 2 x pump time``). Pumps are triggered and return at once, so that
+        wait is the only thing between the preload and the head leaving the
+        basin. ``wick_dwell_s`` is paid at both wick visits.
         """
         plan = self._plan(
             plan_precondition, ids=ids, vol_list=vol_list, rate_list=rate_list,
@@ -562,9 +580,8 @@ class AsyncLiquidHandler(BaseInstrument):
         # Pre-load the next composition at scaled volumes (empty unless dispense).
         for command in plan.commands:
             await self._pump(command)
-        total_v = sum(vol_list) * flush_factor
-        total_r = max(sum(rate_list), 1e-9)
-        await self._dwell(60.0 + total_v / total_r * 2 * 60.0, time_scale)
+        await self._dwell(preload_wait_s(sum(vol_list) * flush_factor, sum(rate_list),
+                                         preload_wait_scale), time_scale)
 
         # Wick again.
         await self._syringe("head_retract")
@@ -574,7 +591,8 @@ class AsyncLiquidHandler(BaseInstrument):
         await self._syringe("head_retract")
 
         logger.info("precondition_flush_done", ids=ids, vol_list=vol_list,
-                    flush_factor=flush_factor)
+                    flush_factor=flush_factor, preload_wait_scale=preload_wait_scale,
+                    wick_dwell_s=wick_dwell_s)
         return {"preconditioned_ids": ids, "preload_uL": [v * flush_factor for v in vol_list]}
 
     async def star_mix(

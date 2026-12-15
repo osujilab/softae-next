@@ -22,6 +22,8 @@ hardware-validated and the HT tab cuts over.
 from __future__ import annotations
 
 import difflib
+import math
+import numbers
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -315,6 +317,7 @@ class DepositionPhase:
     rate: str = "none"                       # none|flat_dispense|split_dispense|split_flush
     rate_param: str | None = None            # param that receives the rate(s)
     pass_flush_factor: bool = False          # inject flush_factor
+    pass_precondition_timing: bool = False   # inject preload_wait_scale + wick_dwell_s
     derive_settle: bool = False              # set elution_wait_s from the plan
     zero_deadvols: bool = False              # deadvols = [0]*n (correction already folded in)
     is_deposit: bool = False                 # the electrode-deposit phase (EIS follows it)
@@ -400,7 +403,7 @@ _TWO_PHASE = DepositionRecipe(
         DepositionPhase(
             key="precondition", method="precondition_flush", name_prefix="precondition",
             inject_volumes_as="vol_list", rate="split_flush", rate_param="rate_list",
-            pass_flush_factor=True,
+            pass_flush_factor=True, pass_precondition_timing=True,
         ),
         DepositionPhase(
             key="deposit", method="single_drop_simul", name_prefix="deposit",
@@ -429,6 +432,65 @@ def get_deposition_recipe(name: str) -> DepositionRecipe:
 
 # ── The single marshalling contract (P2.1) ───────────────────────────────────
 
+#: Precondition flush timing defaults — ``precondition_flush``'s own, so a
+#: settings object or engine call that does not state them casts as before.
+DEFAULT_PRELOAD_WAIT_SCALE = 1.0
+DEFAULT_PRECONDITION_WICK_DWELL_S = 5.0
+PRECONDITION_TIMING_KEYS = ("preload_wait_scale", "precondition_wick_dwell_s")
+
+
+def check_precondition_timing(name: str, value: Any) -> float:
+    """*value* as a float, or refuse it naming *name*.
+
+    The one check every entry point of the two precondition timings calls. A
+    negative or NaN dwell sleeps zero and an infinite one sleeps forever, so both
+    are refused rather than run; ``bool`` is an int to Python, not a timing.
+    """
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or value < 0):
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    return float(value)
+
+
+def precondition_dwell_s(params: dict[str, Any]) -> float:
+    """Seconds ``precondition_flush`` will sleep for *params*, time_scale applied.
+
+    Both wicks, the plug dwells and settle when a plug is pushed, and the scaled
+    post-preload wait — the compiler must judge a step before any driver runs, and
+    the Final Check estimate prices the same sleep. The wait is the driver's own
+    :func:`~softae.drivers.async_liquid_handler.preload_wait_s`; unstated params
+    take the driver's defaults, read from its signature so the two cannot drift.
+    """
+    import inspect
+
+    from softae.drivers.async_liquid_handler import AsyncLiquidHandler, preload_wait_s
+
+    sig = inspect.signature(AsyncLiquidHandler.precondition_flush)
+    p = {k: v.default for k, v in sig.parameters.items()
+         if v.default is not inspect.Parameter.empty}
+    p.update(params)
+    plug_ids = list(p["plug_ids"] or [])
+    plug = (len(plug_ids) * float(p["plug_dwell_s"]) + float(p["plug_settle_s"])
+            if plug_ids else 0.0)
+    rates = list(p["rate_list"] or [])
+    total_r = sum(rates) if rates else float(p["rate_total"] or 0.0)
+    preload_uL = sum(float(v) for v in p["vol_list"] or []) * float(p["flush_factor"])
+    wait = preload_wait_s(preload_uL, total_r, p["preload_wait_scale"])
+    return float(p["time_scale"]) * (2 * float(p["wick_dwell_s"]) + plug + wait)
+
+
+def _refuse_precondition_over_timeout(step: WorkflowStep) -> None:
+    """Refuse a precondition step whose own dwell cannot finish inside its timeout."""
+    if step.timeout_s is None:
+        return
+    dwell = precondition_dwell_s(step.params)
+    if dwell >= float(step.timeout_s):
+        raise PlanCompileError(
+            f"step '{step.name}': precondition dwell {dwell:.0f} s is not below its "
+            f"{float(step.timeout_s):g} s step timeout (preload_wait_scale="
+            f"{step.params.get('preload_wait_scale')}, wick_dwell_s="
+            f"{step.params.get('wick_dwell_s')}); lower them or raise timeout_s")
+
 @dataclass(frozen=True)
 class DepositionSettings:
     """Everything the engine needs that is **not** per-run data.
@@ -455,6 +517,11 @@ class DepositionSettings:
     flush_factor: float = 3.0
     settle_factor: float = 2.0
     settle_base_s: float = 0.0
+    #: Precondition flush timings (``[dropcast]``). The defaults are the driver's
+    #: own, so a settings object built without them casts as before they existed.
+    #: In-well time (``settle_*``) and the deposit's own wick are separate.
+    preload_wait_scale: float = DEFAULT_PRELOAD_WAIT_SCALE
+    precondition_wick_dwell_s: float = DEFAULT_PRECONDITION_WICK_DWELL_S
     #: Per-pump start flush; empty → the engine's own default.
     start_flush_uL: tuple[float, ...] = ()
     #: Overrides the deposit phase's method (the HT deposit-method selector).
@@ -471,6 +538,10 @@ class DepositionSettings:
     #: live default. Formulations reaching the marshaller are always *desired
     #: delivered* volumes; this is the one place they become *commanded* ones.
     correction: "DeadVolumeCorrection | None" = None
+
+    def __post_init__(self) -> None:
+        for key in PRECONDITION_TIMING_KEYS:
+            check_precondition_timing(key, getattr(self, key))
 
     @classmethod
     def from_config(
@@ -500,6 +571,8 @@ class DepositionSettings:
             "start_flush_uL": tuple(float(v) for v in dc["start_flush_uL"]),
             "pcb": pcb or {},
         }
+        for key in PRECONDITION_TIMING_KEYS:
+            base[key] = check_precondition_timing(f"[dropcast] {key}", dc[key])
         base.update(overrides)
         return cls(**base)
 
@@ -547,6 +620,8 @@ def build_deposition_workflow(
         flush_factor=settings.flush_factor,
         settle_factor=settings.settle_factor,
         settle_base_s=settings.settle_base_s,
+        preload_wait_scale=settings.preload_wait_scale,
+        precondition_wick_dwell_s=settings.precondition_wick_dwell_s,
         start_flush_uL=list(settings.start_flush_uL) or None,
         deposit_method=settings.deposit_method,
         eis_step_by_channel=eis_step_by_channel,
@@ -573,6 +648,8 @@ def build_recipe_deposition_workflow(
     flush_factor: float,
     settle_factor: float,
     settle_base_s: float = 0.0,
+    preload_wait_scale: float = DEFAULT_PRELOAD_WAIT_SCALE,
+    precondition_wick_dwell_s: float = DEFAULT_PRECONDITION_WICK_DWELL_S,
     start_flush_uL: Sequence[float] | None = None,
     deposit_method: str | None = None,
     eis_step_by_channel: dict[int, WorkflowStep] | None = None,
@@ -627,6 +704,11 @@ def build_recipe_deposition_workflow(
     (formulate-only).  ``time_scale`` (when given) is injected into every
     ``liquid_handler`` step so the driver scales its dwells — the autonomous path
     passes ``0.0`` for instant mock runs; the HT path leaves it ``None``.
+
+    ``preload_wait_scale`` / ``precondition_wick_dwell_s`` are injected into a
+    phase marked ``pass_precondition_timing`` (as ``preload_wait_scale`` /
+    ``wick_dwell_s``), always: the defaults equal the driver's own, so the step
+    states the timing it casts with rather than leaving it to the catalog.
     """
     slots = slots or DepositionSlots()
     channels = list(channels)
@@ -744,6 +826,11 @@ def build_recipe_deposition_workflow(
                 params[phase.rate_param] = list(plan.flush_rates_uL_min)
             if phase.pass_flush_factor:
                 params["flush_factor"] = float(flush_factor)
+            if phase.pass_precondition_timing:
+                # One wick parameter on the driver, so both wick visits of the
+                # precondition flush take this dwell; the deposit's wick does not.
+                params["preload_wait_scale"] = float(preload_wait_scale)
+                params["wick_dwell_s"] = float(precondition_wick_dwell_s)
             if phase.derive_settle:
                 params["elution_wait_s"] = float(plan.settle_wait_s)
             if phase.zero_deadvols:
@@ -755,6 +842,8 @@ def build_recipe_deposition_workflow(
                 params["time_scale"] = float(time_scale)
             phase_step = task.to_step(f"{phase.name_prefix}_ch{ch}").with_params(
                 **params).with_tags(channel=str(ch), phase=phase.key)
+            if phase.pass_precondition_timing:
+                _refuse_precondition_over_timeout(phase_step)
             # In all-elution scope each phase (precondition, deposit) is bracketed
             # with the piezo; otherwise this is a plain append.
             steps.extend(_wrap_elution(phase_step, ch))
