@@ -320,7 +320,7 @@ class TestHeadlessRefusesToJoinALiveRun:
         _write_foreign(_isolated_scope)
 
         rc = cli.main(["run", _spec_file(tmp_path), "--mock", "--yes",
-                       "--head-up", "--project", str(tmp_path / "proj")])
+                       "--head-up", "--re-untied", "--project", str(tmp_path / "proj")])
 
         assert rc == cli.EXIT_OK
         assert "NOT STARTING" not in capsys.readouterr().out
@@ -398,7 +398,7 @@ class TestHeadlessClaimsTheRigBeforeItTouchesAnything:
         monkeypatch.setattr(ds_mod, "DataStore", _spy_store)
         self._mock_manager_recording_connect(monkeypatch, order)
 
-        rc = cli.main(["run", _spec_file(tmp_path), "--yes", "--head-up",
+        rc = cli.main(["run", _spec_file(tmp_path), "--yes", "--head-up", "--re-untied",
                        "--project", str(tmp_path / "proj")])
         capsys.readouterr()
 
@@ -474,7 +474,7 @@ class TestHeadlessClaimsTheRigBeforeItTouchesAnything:
         self._spy_on_held_run_lock(monkeypatch, claims)
 
         rc = cli.main(["run", _spec_file(tmp_path), "--mock", "--yes",
-                       "--head-up", "--project", str(tmp_path / "proj")])
+                       "--head-up", "--re-untied", "--project", str(tmp_path / "proj")])
         capsys.readouterr()
 
         assert rc == cli.EXIT_OK
@@ -506,7 +506,7 @@ class TestHeadlessRecoveryOrdering:
         _write_foreign(_isolated_scope, what=f"campaign:x:{live_run}")
 
         rc = cli.main(["run", _spec_file(tmp_path), "--mock", "--yes",
-                       "--head-up", "--project", str(project)])
+                       "--head-up", "--re-untied", "--project", str(project)])
         out = capsys.readouterr().out
 
         assert rc == cli.EXIT_OK
@@ -528,7 +528,7 @@ class TestHeadlessRecoveryOrdering:
 
         # No lock at all — nobody is running, so the row means what it says.
         rc = cli.main(["run", _spec_file(tmp_path), "--mock", "--yes",
-                       "--head-up", "--project", str(project)])
+                       "--head-up", "--re-untied", "--project", str(project)])
         out = capsys.readouterr().out
 
         assert rc == cli.EXIT_OK

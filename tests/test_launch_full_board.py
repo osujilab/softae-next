@@ -282,7 +282,7 @@ def test_campaign_run_full_board_exits_declined_nothing_launched(
     started = _spy_launch(monkeypatch)
 
     rc = cli.main(["run", str(_write(tmp_path, FULL_SPEC)), "--mock", "--yes",
-                   "--head-up", "--project", str(project)])
+                   "--head-up", "--re-untied", "--project", str(project)])
     out = capsys.readouterr().out
 
     assert rc == cli.EXIT_DECLINED
@@ -298,7 +298,7 @@ def test_campaign_run_one_free_well_reaches_launch(tmp_path, capsys, monkeypatch
     started = _spy_launch(monkeypatch)
 
     cli.main(["run", str(_write(tmp_path, FULL_SPEC)), "--mock", "--yes",
-              "--head-up", "--project", str(project)])
+              "--head-up", "--re-untied", "--project", str(project)])
 
     assert started == [1]
 
@@ -314,7 +314,7 @@ def test_campaign_run_page_bypassed_full_board_backstop_exits_failed(
     monkeypatch.setattr(final_check, "confirm_final_check", lambda *a, **k: True)
 
     rc = cli.main(["run", str(_write(tmp_path, FULL_SPEC)), "--mock", "--yes",
-                   "--head-up", "--project", str(project)])
+                   "--head-up", "--re-untied", "--project", str(project)])
     err = capsys.readouterr().err
 
     assert rc == cli.EXIT_FAILED

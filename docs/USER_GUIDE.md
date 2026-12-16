@@ -319,7 +319,12 @@ and should stay there ([§12](#12-softae-campaign)). Also here: the single-use-e
 electrode capacity, seed observations, an optional prior mean, a pre-run overflow scan, and a
 projected duration plus stock-runway preflight. **Starting a campaign shows the Final-Check digest
 as a dialog before anything is spawned**; on a block, **Proceed** is disabled
-([§12](#12-softae-campaign)). A campaign started here runs as a separate `softae-campaign` process;
+([§12](#12-softae-campaign)). Between the head check and the digest the tab asks **Is RE tied to CE
+(jumper on)?** with nothing pre-selected; cancelling it starts nothing, writes nothing, releases
+nothing and leaves the log and plots as they were (one `Not started` line is added), and the answer
+reaches the child as `--re-tied` or `--re-untied`. A window opened under an
+older version passes neither flag, so its child refuses (exit 3) after the rig has been released:
+restart the GUI after updating. A campaign started here runs as a separate `softae-campaign` process;
 when it fills its board the exchange is cancelled, stopping the run with everything already
 measured kept.
 
@@ -332,7 +337,7 @@ against the production store; the child's own digest, approved by its `--yes`, r
 launch spec and the log still go under the GUI's store (`launched/`, `logs/`). A simulated run takes
 no rig lock, so the attached view cannot follow it. When a refused launch is saved to
 `<store>/rejected/`, its terminal command on mock drivers keeps `--mock` and names `<store>/mock`;
-it never carries `--head-up`/`--head-down`, so add one.
+it never carries `--head-up`/`--head-down` or `--re-tied`/`--re-untied`, so add one of each.
 
 **Tab 11 — Catalogs.** Read-only browser over the chemical and solution catalogs with an **Edit**
 button opening the Catalog Manager ([§11](#11-deposition-twin-and-catalogs)).
@@ -993,19 +998,20 @@ Spec files are named `<stage>_<system>_<board>_<date>.toml` under `data/campaign
 
 ```bash
 softae-campaign check   my_campaign.toml                                       # validate; no hardware
-softae-campaign run     my_campaign.toml --project ./runs/aug --yes --head-up
-softae-campaign resume  my_campaign.toml --project ./runs/aug --yes --head-up  # alias for run --resume
-softae-campaign run     my_campaign.toml --project ./runs/aug --yes --mock
+softae-campaign run     my_campaign.toml --project ./runs/aug --yes --head-up --re-untied
+softae-campaign resume  my_campaign.toml --project ./runs/aug --yes --head-up --re-untied  # = run --resume
+softae-campaign run     my_campaign.toml --project ./runs/aug --yes --mock --head-up --re-untied
 softae-campaign control pause|resume|abort [--run-dir DIR] [--reason TEXT]
 ```
 
 | Flag | Applies to | Meaning |
 |---|---|---|
-| `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included, but not the head or measurement-temperature questions at a terminal. **Never overrides a block** |
+| `--yes` / `-y` | run, resume | Answers the launch prompts, Final Check included, but not the head, measurement-temperature or RE-jumper questions at a terminal. **Never overrides a block** |
 | `--resume` | run | Continue a saved checkpoint; off by default |
 | `--mock` | run, resume | Mock instruments for a full dry rehearsal. **Refused (exit 2) when `--project` is the production store** (`[data] project_dir`, compared after resolving `~`, `.` and case), and when that path cannot be read; use `<project_dir>/mock` or any other directory. A simulated run writes rows tagged like real ones, so nothing in the production store would mark them as simulated |
 | `--project DIR` | check, run, resume | The project store. **Required** for `run`/`resume`, where it also decides where the resume checkpoint lives; optional for `check`. Empty is refused ([§5](#empty-values-and-the-project-directory)) |
 | `--head-up` / `--head-down` | run, resume | Mutually exclusive. At a terminal the head question is still asked, with the flag as the default answer, and `--yes` does not skip it. Without a terminal the flag is taken as given and the head line is not primed. With neither flag, a terminal asks and a launch without one is declined (see **Head state** below) |
+| `--re-tied` / `--re-untied` | run, resume | Mutually exclusive: RE tied to CE (jumper on), or not (jumper off, the film closes the loop). At a terminal the question is still asked, with the flag as the default answer. Without a terminal the flag is taken as given, and a launch with neither is declined (see **Reference-electrode jumper** below) |
 | `--measure-temp-c C` | check, run, resume | The measurement temperature: replaces every stage setpoint in the file, never the cure. At a terminal it is the prompt's default; `check` applies it without asking. Refused (exit 2) when out of limits, equal to the cure, or when the file has no single setpoint (see **Measurement temperature** below) |
 | `--verbose` / `-v` | all | DEBUG logging. Accepted before *or* after the verb |
 
@@ -1021,7 +1027,7 @@ DEBUG, `rh_duty_sent` included — useful on a misbehaving approach, noisy over 
 | 0 | OK |
 | 1 | Campaign parked or failed |
 | 2 | Usage or spec error |
-| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, the head line could not be driven low, the measurement temperature not answered (end of input, or five refused answers), or `check` found a block |
+| 3 | Declined — a gate answered no, a projected shortfall not accepted, head state not stated, the head line could not be driven low, the RE jumper not stated (no terminal and no flag, end of input, or five unanswered prompts), the measurement temperature not answered (end of input, or five refused answers), or `check` found a block |
 | 4 | Rig busy — another process holds it; retrying later is correct |
 
 `check` prints name, parameters, budget, channels, the preflight projection, the EIS calibration
@@ -1046,8 +1052,8 @@ even when a flag was given: the flag is the default answer, a different answer w
 does not skip the question. This happens before the stock projection and the Final Check, so a
 launch declined at either may already have moved the head; the next launch asks again. Without a
 terminal a launch with neither flag is declined (exit 3), so cron and scheduler invocations must
-state the flag alongside `--yes`. Every other headless gate has a safe default; head position has
-none. A flag given without a terminal is taken as given and the line is **not** primed, since a
+state the flag alongside `--yes`. Every other headless gate has a safe default, except the RE
+jumper below; head position has none. A flag given without a terminal is taken as given and the line is **not** primed, since a
 write after the answer could move the head behind it. A campaign started from Tab 10 is covered by
 the GUI's own head check, which primes before it asks; a plain headless launch is not. **After a PC
 restart or a DAQ re-plug, flip the head down and up once from the GUI and check it by eye before an
@@ -1068,7 +1074,32 @@ The outcome is printed as `head line primed: <outcome>` and stored as `line_prim
 | `failed:<reason>` | The DAQ write raised. On a real rig at the terminal prompt the launch is declined (exit 3): a line that cannot be driven low cannot flip the head either |
 | `unsupported` | No syringe, or a syringe driver that cannot prime |
 
-**Measurement temperature.** After the head question, `run` and `resume` read the stage (read-only)
+**Reference-electrode jumper.** Directly after the head question, `run` and `resume` ask `Is RE
+tied to CE (jumper on)?`. Look at the connector: a jumper left on after a reference session is
+otherwise invisible to the run.
+
+- **Answers:** `y` records `tied_to_ce` (a two-electrode read), `n` records `bridged_by_sample` (the
+  cast film closes the loop), the same `re_connection` values commissioning records
+  ([§13](#13-softae-commission)). With no flag there is no default (`[y/n]`) and an empty answer
+  asks again; with a flag it is the default. Five unanswered prompts, or end of input, decline the
+  launch (exit 3).
+- **When it is asked:** like the head, at a terminal even under `--yes`, and under `--mock` too.
+  Without a terminal the flag is taken; with neither flag the launch is declined (exit 3) before
+  anything connects.
+- **Resume:** the earlier run's answer is never the default. A different answer prints one line
+  naming both, and both are recorded.
+- **Record:** the answer is printed as `RE jumper: … [<source>]`, stored in the run's
+  `events.jsonl` as `re_connection_declared`, and stamped as `re_connection` on every spectrum
+  the run takes. Under the shipped configuration it changes the stored label, not the computed
+  conductivity: the label reaches the cell constant only once a `k_config_factor` other than 1 is
+  set and the sample's RE contact is verified
+  ([§14](#14-eis-engine-gates-cell-constant-fixture-correction)).
+- **Adopt and hand-cast:** adopt's `run` and the hand-cast tool's `measure` and `read` ask it after
+  their head question and take the same flags, adopt and `read` treating the earlier run's answer
+  as `resume` does; adopt under `--mock` does not ask and records
+  untied (or the flag) as `mock (not asked)`.
+
+**Measurement temperature.** After the RE-jumper question, `run` and `resume` read the stage (read-only)
 and print the live reading, the controller setpoint, the file's value, the cure temperature and the
 setpoint limits, then ask `Measurement temperature in C [<default>, <source>]:`. Enter keeps the
 default. The value replaces every `temp_setpoint_C` in the file — the top-level `conditions` and
@@ -1103,6 +1134,14 @@ calibration coverage, purge state, and the duration and stock projection. Each f
 | Tab 10 | Shows the digest as a dialog before the campaign is spawned; on a block, **Proceed** is disabled |
 | `softae-campaign check` | Prints the digest and stops, with no prompt. Exits **3** if the digest holds a block, otherwise 0 |
 | `py -m softae.core.final_check <spec.toml> [--project DIR] [--yes]` | The same digest, standalone, against any spec |
+
+**Reference electrode.** On `run`, `resume` and Tab 10 the digest adds a section putting the RE
+jumper declared at launch beside the board's last recorded state in the store. It warns when the
+two differ tied-versus-untied (the jumper moved, or the answer is wrong) and when RE is declared
+tied on a campaign that casts; it never blocks, since a two-electrode read is legitimate. A board
+baseline read is shown as the last state but not compared, since baselines are read with RE tied to
+CE by construction; a store that cannot be read shows `NOT CHECKED`, never "nothing recorded". `check`
+and the standalone digest have no launch answer and show no such section.
 
 **A block is not overridable.** `--yes` answers warnings; it cannot answer a block, and neither can a
 typed `y`. A block means the spec and the bench declaration contradict each other — a pump loaded
@@ -1396,7 +1435,9 @@ scope = "per_batch"
   `anneal_85C_8h` leaves the chamber at 85 °C after the cure, and a MEASURE phase with no
   conditions of its own then reads a hot board. Give the phase after an anneal its own
   `conditions`.
-- **`settle` is all-or-nothing**; a partial block is refused rather than half-defaulted.
+- **`settle` is all-or-nothing**; a partial block is refused rather than half-defaulted. How the
+  phase decides a board, and the word it records for each well, is
+  [below](#settle-verdicts-and-well-words).
 - **`measurement` is legal only on a MEASURE phase**, and optional there. The production read after
   settling is authoritative because of its role; this block only makes it denser. `Long` is the
   intended production preset, with `[measurement] preset = "Quick"` for the settle rounds. The block
@@ -1452,6 +1493,72 @@ your own `data/tasks.toml`. The **Insert anneal** box and its T and Hold fields 
 Sequence are a separate path: they set the cure for an HT run only and never touch a campaign spec.
 A Live BO (Tab 10) **Run conditions** panel for setting the cure is *(coming soon)*; until then, set
 it in the spec file.
+
+### Settle verdicts and well words
+
+An `equilibrate` phase measures every well each round and stops early only when the board is
+settled; otherwise it runs to `max_hold_s` and records `ceiling` (or `not_evaluable` if no window
+could ever be judged). On a campaign run, an adoption (`softae.tools.campaign_adopt`) and a
+hand-cast read (`softae.tools.campaign_handcast`), the phase gives **every well its own word** and
+records which wells decided the board. The settle inside `softae-equilibration` and
+`softae-eis-validate` is unchanged.
+
+**What decides the board is unchanged.** Under the default `criterion = "deviation"`, a well's
+*deviation* is the largest distance of its σ from its own mean across the judged window (the last
+few rounds), as a fraction of that mean. The board is settled when every deciding well is within the
+tolerance (`settle_tol_rel`); the humidity check still applies after that. What changed is which
+wells decide. A well that is not excluded is *judged*:
+
+| Word | Meaning | Effect on the board (deviation) |
+|---|---|---|
+| `settled` | Judged; deviation within the tolerance | Decides, and certifies |
+| `drifting` | Judged; over the tolerance and not erratic | **Blocks**, always |
+| `erratic` | Judged; over the tolerance, swinging both up and down by more than it | Set aside within the allowance below; otherwise blocks |
+| `reference` | A hand-cast reference well, removed from the settle on purpose | Excluded: neither blocks nor certifies |
+| `above_ceiling` | The spectrum ran into the instrument ceiling (rule below) | Excluded |
+| `absent` | No sweep ran for this well in a round of the window | Excluded |
+| `fit_failed` | A sweep ran but gave no usable σ in a round of the window | Excluded |
+| `railed_R1` | The fit came to rest on the model's R₁ floor rather than on the data | Excluded |
+| `mixed_basis` | σ was computed on different bases within the window | Excluded |
+| `zero_mean` | The window's mean σ was zero or not a number | Excluded |
+
+An excluded well carries one word; where several apply, `reference` wins, then `above_ceiling`. A
+failed fit now reads `fit_failed`, not `absent`, and a reference well reads `reference`; earlier
+runs could record either as `absent`. If every well is excluded, the window cannot be judged and
+the phase does not stop early.
+
+**Above the ceiling.** A well is `above_ceiling` when, in any round of the window, at least 10 % of
+its finite |Z| points lie above `[eis.instrument] z_max_ohm`, or its fit failed with any point
+above. The 10 % share is fixed in the code, not a config key. If a spectrum cannot be read, or the
+configured ceiling is not a positive number, the rule cannot fire for that round.
+
+**Erratic or drifting.** A judged well over the tolerance is `erratic` only when, between
+successive rounds, its σ both rose and fell by more than the tolerance (taken as a fraction of the
+well's window mean). Anything else over the tolerance (a one-way move, a drop that levels off, a
+reversal smaller than the tolerance) is `drifting`. Erratic wells are set aside, and the board
+decided on the rest, only if no well is `drifting`, the erratic wells number no more than one per
+four judged wells (rounded down, at least one), and at least two wells are left deciding.
+Otherwise nothing is set aside and the window is not settled. Both limits are code constants.
+
+**Caution.** A well that is both drifting and scattering by more than the tolerance can read as
+`erratic` and be set aside. The verdict record gives every judged well's own deviation, so read
+those values before relying on a board settled with a set-aside.
+
+**Where to see it.** Excluded and set-aside wells still get their production read.
+
+| Record | Carries |
+|---|---|
+| `settle_verdict` event; `settle.json` in the run directory (a list, one entry per settle phase) | `settle_outcome` (the board), `participating`, `excluded` (well → word), `max_deviation_rel` (worst over the deciding wells), `deviation_by_channel` (each well's `word` and `deviation_rel`), `set_aside`; under `rate` or `both`, `by_channel` (the rate words); on a hand-cast read with reference wells, `settle_excluded_references` |
+| Each production row in the DataStore | `certification` (the board's word) and `well_verdict` (this well's own word) |
+| Run summary | A note per excluded or set-aside well, `Well <n> excluded from settle (<word>)`, naming the read's certification if it has one; a set-aside well shows as `erratic`. The CSV's `settle_excluded` column carries the same word |
+
+**Under `criterion = "both"`** the deviation still decides, but the stored `well_verdict` is the
+rate criterion's word (`rate_moving` and the like) wherever the rate criterion reached a verdict in
+the phase's last round. Its window is longer, so a phase that settles sooner has none, and the
+deviation word is stored instead. When the rate word is stored, the deviation words appear only in
+`deviation_by_channel` and, for excluded or set-aside wells, in the run summary. Under `rate`, the
+`reference` and `above_ceiling` exclusions still apply, but there is no erratic set-aside. A well
+has no `well_verdict` if the phase ended before any window was judged.
 
 ### Objective and engine
 
@@ -1709,6 +1816,8 @@ Use `tied_to_ce` for any two-terminal reference and for open blanks: it closes t
 making RE read the counter electrode, so the measurement is two-electrode by construction and its
 configuration factor is 1, not 2. Recording it as `connected` or `bridged_by_sample` earns the
 spectrum a K = 2 it has not established — a clean 2× error with a perfect-looking fit.
+Campaign launches store the same values, `tied_to_ce` or `bridged_by_sample`, from their own jumper
+question ([§12](#12-softae-campaign)).
 
 **R19 warns, never refuses.** `derive` and `status` name each open blank in use (the newest valid
 one per channel) that is not recorded `tied_to_ce`; the derived constants do not change. Opens from

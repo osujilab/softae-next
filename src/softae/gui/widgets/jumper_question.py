@@ -1,7 +1,9 @@
-"""The CLI's jumper question, asked by the calibration launcher before ``--yes``.
+"""The CLI's jumper questions, asked by the GUI before a child gets ``--yes``.
 
-Split out of :mod:`softae.gui.widgets.calibration_launcher`, which looks the class up
-through its own module global so a test can substitute it there.
+:class:`JumperQuestion` is the commissioning one, split out of
+:mod:`softae.gui.widgets.calibration_launcher`, which looks the class up through its
+own module global so a test can substitute it there. :class:`LaunchJumperQuestion`
+is the campaign launch's (``launch_jumper``), asked by the campaign handover.
 """
 
 from __future__ import annotations
@@ -9,11 +11,13 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QLabel,
+    QRadioButton,
     QVBoxLayout,
 )
 
@@ -82,3 +86,57 @@ class JumperQuestion(QDialog):
         if self._mode.currentIndex() < 0 or self._re.currentIndex() < 0:
             return None
         return self._mode.currentText(), self._re.currentText()
+
+
+class LaunchJumperQuestion(QDialog):
+    """``softae-campaign run``'s RE-jumper question, asked before the handover.
+
+    The child is started with no terminal, so it cannot ask; the answer travels as
+    ``--re-tied`` / ``--re-untied``. **Nothing is pre-selected**, for
+    :class:`JumperQuestion`'s reason: the answer is stamped on every spectrum, and
+    a default would let a click-through record a connector nobody looked at.
+    """
+
+    def __init__(self, parent: Any = None) -> None:
+        from softae.core.launch_jumper import QUESTION
+
+        super().__init__(parent)
+        self.setWindowTitle("RE-to-CE jumper")
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            f"<b>{QUESTION}</b><br><br>Look at the connector. The answer is recorded "
+            "on every spectrum this campaign takes (tied: a two-electrode read).")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self._tied = QRadioButton("Yes: RE is tied to CE (jumper on)")
+        self._untied = QRadioButton("No: RE is not tied (jumper off)")
+        self._group = QButtonGroup(self)
+        for button in (self._tied, self._untied):
+            self._group.addButton(button)
+            layout.addWidget(button)
+        self._group.buttonToggled.connect(
+            lambda *_a: self._ok.setEnabled(self.answer() is not None))
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self._ok.setText("Record this answer")
+        self._ok.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def answer(self) -> bool | None:
+        """``True`` tied, ``False`` not tied, ``None`` until one is chosen."""
+        if self._tied.isChecked():
+            return True
+        return False if self._untied.isChecked() else None
+
+
+def ask_launch_jumper(parent: Any = None) -> bool | None:
+    """The operator's answer, or ``None`` when the dialog was cancelled."""
+    dialog = LaunchJumperQuestion(parent)
+    if dialog.exec() != int(QDialog.DialogCode.Accepted):
+        return None
+    return dialog.answer()

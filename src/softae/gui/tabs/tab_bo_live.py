@@ -933,6 +933,20 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
             QMessageBox.warning(self, "Objective Direction", str(exc))
             return
 
+        # The view is reset by the handover once the RE-jumper question (asked
+        # there, after the head gate above) is answered — not here: a cancelled
+        # question must leave the previous campaign's log, plots and status alone.
+        began: list[bool] = []
+
+        def _begin() -> None:
+            began.append(True)
+            self._begin_launch_view(spec, direction, metric)
+
+        if not self._hand_over_to_a_detached_campaign(spec, on_answered=_begin) and began:
+            self._lbl_status.setText("Idle")
+
+    def _begin_launch_view(self, spec, direction: str, metric: str) -> None:
+        """Clear the previous campaign's state and say what is being handed over."""
         self._result = None
         self._runner = None
         self._maximize = direction == "maximize"
@@ -954,8 +968,6 @@ class LiveBOCampaignTab(AutonomousRunMixin, BOTabBase):
             f"  objective: {metric} ({direction})"
             + ("" if spec.objective in ("", "auto") else "  [pinned]")
         )
-        if not self._hand_over_to_a_detached_campaign(spec):
-            self._lbl_status.setText("Idle")
 
     def _on_campaign_spawned(self, child) -> None:
         """The child is running. Record the handle and start following it.

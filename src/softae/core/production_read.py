@@ -169,8 +169,12 @@ def build_production_read_workflow(
     measurement: "MeasurementSpec | None" = None,
     sample_uuid_by_channel: Mapping[int, str] | None = None,
     extra_tags_by_channel: Mapping[int, Mapping[str, str]] | None = None,
+    re_connection: str | None = None,
 ) -> "Workflow | None":
     """The one-round workflow :func:`take_production_read` runs, or ``None``.
+
+    *re_connection* is the launch's RE-jumper label, tagged on every step so the
+    row records it; ``None`` (nothing asked) tags nothing.
 
     ``None`` when the campaign does not measure (``enabled=False`` — *formulate
     and cast, but do not measure*) or when the modality builds no per-electrode
@@ -244,6 +248,10 @@ def build_production_read_workflow(
         # than by the caller for the same reason the uuids are — the steps this
         # function built are the only ones that reach `router.py`.
         _stamp_settle_tags(wf, extra_tags_by_channel)
+    if re_connection is not None:
+        from softae.core.autonomous_wiring import _stamp_re_connection
+
+        _stamp_re_connection(wf, re_connection)
     return wf
 
 
@@ -255,6 +263,7 @@ async def take_production_read(
     measurement: "MeasurementSpec | None" = None,
     sample_uuid_by_channel: Mapping[int, str] | None = None,
     extra_tags_by_channel: Mapping[int, Mapping[str, str]] | None = None,
+    re_connection: str | None = None,
 ) -> dict[int, Any]:
     """Take the authoritative post-settle sweep; return ``{channel: raw}``.
 
@@ -271,7 +280,7 @@ async def take_production_read(
     wf = build_production_read_workflow(
         spec, channels, measurement=measurement,
         sample_uuid_by_channel=sample_uuid_by_channel,
-        extra_tags_by_channel=extra_tags_by_channel)
+        extra_tags_by_channel=extra_tags_by_channel, re_connection=re_connection)
     if wf is None:
         return {}
 

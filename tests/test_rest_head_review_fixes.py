@@ -240,7 +240,7 @@ def test_campaign_cli_run_invalid_rest_head_exit_failed_one_line(
         tmp_path, capsys, config_with):
     config_with(BAD)
     rc = cli.main(["run", str(_write(tmp_path, DEMO)), "--mock", "--yes", "--head-up",
-                   "--project", str(tmp_path / "proj")])
+                   "--re-untied", "--project", str(tmp_path / "proj")])
     _assert_one_line_failure(capsys, rc, cli.EXIT_FAILED, "Campaign failed:")
 
 

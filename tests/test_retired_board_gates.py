@@ -96,7 +96,7 @@ def test_retired_board_gates_gui_child_invocation_passes_no_board_handler(
         parameter_space={"vol_p0": {"type": "float", "low": 5.0, "high": 30.0}},
         vol_params=("vol_p0",), pump_ids=(0,), budget=2)
     argv = campaign_run_argv(write_launch_spec(spec, tmp_path), tmp_path,
-                             mock=True, head_up=True)
+                             mock=True, head_up=True, re_tied=False)
     assert argv[:3] == ["-m", "softae.tools.campaign", "run"]
 
     seen: dict = {}

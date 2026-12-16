@@ -54,7 +54,7 @@ def fake_settle(monkeypatch, fake_clock):
 def _measure(tmp_path, project) -> int:
     sheet = write_sheet(tmp_path / "s.toml", sheet_text())
     return cli.main(["measure", str(sheet), "--project", str(project), "--mock", "--yes",
-                     "--head-up"])
+                     "--head-up", "--re-untied"])
 
 
 def _run_b(project) -> tuple[list[dict], list[dict], list[dict]]:

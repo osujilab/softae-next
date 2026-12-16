@@ -3,7 +3,7 @@
     python -m softae.tools.campaign_adopt plan <spec.toml> --project <dir> --run <run_id>
         [--anneal-ended-utc <ISO>] [--anneal-note <text>]
     python -m softae.tools.campaign_adopt run  <spec.toml> --project <dir> --run <run_id>
-        [--mock] [--yes] [--anneal-ended-utc <ISO>] [--anneal-note <text>]
+        [--mock] [--yes] [--re-tied|--re-untied] [--anneal-ended-utc <ISO>] [--anneal-note <text>]
 
 Spec: ``docs/SubAgent docs/campaign_adopt_spec.md`` (RULED 2026-12-10: no anneal).
 The work is :mod:`softae.core.campaign_adopt`; this file is the operator surface,
@@ -14,7 +14,8 @@ carry it: liveness peek → rig claim → store → park guard → plan built (a
 plan is printed and ends it, nothing read or asked) → measurement temperature
 (stage read, prompt;
 ``--measure-temp-c``; default the interrupted run's pin) → plan printed →
-head-line prime, head question → confirmation → unclean-shutdown detection →
+head-line prime, head question → RE-to-CE jumper question (the flag is its
+default; ``--mock`` asks neither) → confirmation → unclean-shutdown detection →
 connect → recovery park → the work → disconnect → release.
 
 Exit codes are ``softae-campaign``'s: 0 ok · 1 parked or failed · 2 usage/spec
@@ -48,15 +49,21 @@ from softae.tools.campaign import (
     EXIT_USAGE,
     _calibration_advisory,
     _confirm,
+    _earlier_jumper,
     _earlier_pin,
     _emit,
+    _jumper_answer,
     _measure_temp,
     _record_head_registration,
     _refuse_mock_into_production,
     _register_head_state,
     _report_park,
+    add_jumper_flags,
     add_measure_temp_flag,
 )
+
+#: Source of a launch answer ``--mock`` does not ask (head and RE jumper alike).
+MOCK_NOT_ASKED = "mock (not asked)"
 
 #: Adopt's own events worth a line on the terminal, beside ``_emit``'s.
 _SHOWN = ("conditions_approach_started", "conditions_established",
@@ -65,9 +72,12 @@ _SHOWN = ("conditions_approach_started", "conditions_established",
           core.ANNEAL_DEVIATION_EVENT, core.EXTRACTION_FAILED_EVENT)
 
 
-def _on_event_printer(store: Any, head: dict[str, Any], pin: Any = None):
+def _on_event_printer(store: Any, head: dict[str, Any], pin: Any = None, *,
+                      jumper: Any):
     """``_emit`` plus adopt's events; at ``run_started`` the head record, then the
-    measurement-temperature pin (*pin*, a ``LaunchTemperature`` or ``None``)."""
+    measurement-temperature pin (*pin*, a ``LaunchTemperature`` or ``None``), then
+    the RE-jumper declaration (*jumper*, the launch's ``JumperAnswer``)."""
+    from softae.core.launch_jumper import record as record_jumper
     from softae.core.launch_temperature import record_pin
 
     def _on_event(event: dict[str, Any]) -> None:
@@ -80,6 +90,7 @@ def _on_event_printer(store: Any, head: dict[str, Any], pin: Any = None):
             run_dir = store.run_dir(str(event.get("run_id")))
             _record_head_registration(run_dir, head)
             record_pin(run_dir, pin)
+            record_jumper(run_dir, jumper)
             print(f"   transcript: {run_dir / EVENTS_FILENAME}", flush=True)
     return _on_event
 
@@ -136,7 +147,7 @@ def _ask_head(manager: Any, mock: bool) -> dict[str, Any] | None:
     if mock:
         head = _register_head_state(manager, SimpleNamespace(head_up=True, head_down=False),
                                     ask_over_flag=False)
-        return None if head is None else {**head, "source": "mock (not asked)"}
+        return None if head is None else {**head, "source": MOCK_NOT_ASKED}
     if not sys.stdin or not sys.stdin.isatty():
         print("Head position unknown: run adopt from an interactive terminal — it asks "
               "the head state and takes no flag for it.")
@@ -153,20 +164,30 @@ def _rig_busy(lock: Any) -> int:
     return EXIT_BUSY
 
 
-def _ask_operator(plan: core.AdoptionPlan, spec: Any, manager: Any,
-                  args: Any) -> dict[str, Any] | int:
-    """Refusals, then the head question, then the confirmation: the head record, or an exit code."""
+def _ask_operator(plan: core.AdoptionPlan, spec: Any, manager: Any, args: Any,
+                  store: Any) -> tuple[dict[str, Any], Any] | int:
+    """Refusals, then the head question, then the RE jumper, then the confirmation:
+    ``(head record, jumper answer)``, or an exit code.
+
+    The jumper is asked as the head is: under ``--mock`` not at all (untied, or the
+    flag, under the source ``mock (not asked)``); the interrupted run's declaration
+    is shown, never the default (Q4).
+    """
     print(plan.describe())
     if not plan.ok:
         return _refusal_code(plan)
     head = _ask_head(manager, bool(args.mock))
     if head is None:
         return EXIT_DECLINED
+    jumper = _jumper_answer(args, previous=_earlier_jumper(store, args.run),
+                            not_asked=MOCK_NOT_ASKED if args.mock else None)
+    if jumper is None:
+        return EXIT_DECLINED
     _calibration_advisory(spec)
     if not _confirm(f"Adopt {len(plan.wells)} well(s) of {plan.dead_run_id} and "
                     "settle + read them?", assume_yes=args.yes):
         return EXIT_DECLINED
-    return head
+    return head, jumper
 
 
 def _unfinished_runs(store: Any, holder: Any) -> Any:
@@ -184,7 +205,7 @@ def _unfinished_runs(store: Any, holder: Any) -> Any:
 
 async def _adopt_on_rig(manager: Any, store: Any, spec: Any, plan: core.AdoptionPlan,
                         head: dict[str, Any], unfinished: Any,
-                        pin: Any = None) -> core.AdoptionResult:
+                        pin: Any = None, *, jumper: Any) -> core.AdoptionResult:
     """Connect → recovery park → the adoption → disconnect, parking on any unwind."""
     from softae.core.shutdown import park_on_shutdown, recover_from_unclean_shutdown
 
@@ -197,7 +218,8 @@ async def _adopt_on_rig(manager: Any, store: Any, spec: Any, plan: core.Adoption
             recover_from_unclean_shutdown(manager, store, unfinished=unfinished, report=print)
         return await core.run_adoption(
             spec, plan, manager=manager, data_store=store,
-            on_event=_on_event_printer(store, head, pin), sleep=sleep, now=now)
+            on_event=_on_event_printer(store, head, pin, jumper=jumper), sleep=sleep,
+            now=now, re_connection=jumper.label)
     except BaseException:
         park_on_shutdown(manager, "campaign adopt CLI unwinding")
         raise
@@ -244,13 +266,14 @@ def _cmd_run(args: Any) -> int:
         if isinstance(prepared, int):
             return prepared
         spec, plan, pin = prepared
-        head = _ask_operator(plan, spec, manager, args)
-        if isinstance(head, int):
-            return head
+        answers = _ask_operator(plan, spec, manager, args, store)
+        if isinstance(answers, int):
+            return answers
+        head, jumper = answers
         unfinished = _unfinished_runs(store, holder)
         with install_signal_park(guard):
             result = asyncio.run(_adopt_on_rig(manager, store, spec, plan, head, unfinished,
-                                               pin))
+                                               pin, jumper=jumper))
     except SpecLoadError:
         raise
     except KeyboardInterrupt:
@@ -296,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     parsers[1].add_argument("--mock", action="store_true",
                             help="mock instruments; refused against [data] project_dir")
     add_measure_temp_flag(parsers[1])
+    add_jumper_flags(parsers[1])
     return p
 
 

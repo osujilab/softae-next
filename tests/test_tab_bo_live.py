@@ -29,25 +29,33 @@ def manager():
     return create_mock_manager(config={})
 
 
-def _arm_handover(tab, monkeypatch, *, spawned=None, lock=None):
+def _arm_handover(tab, monkeypatch, *, spawned=None, lock=None, jumper=False,
+                  order=None):
     """Let the handover run end-to-end without touching the rig or the OS.
 
     The scheduler needs the GUI's qasync loop in production, the lock read is the
-    machine's real one, the spawn starts a process, and the Final-Check digest
-    opens a modal nothing here could answer — those four are replaced, and
-    nothing else about the path is. The digest's own refusals are driven in
-    ``tests/test_autonomous_run_mixin.py``.
+    machine's real one, the spawn starts a process, and the RE-jumper question and
+    the Final-Check digest each open a modal nothing here could answer — those
+    five are replaced, and nothing else about the path is. The jumper is answered
+    *jumper* (default "untied", today's state; ``None`` is a cancel). *order*, if
+    given, records ``jumper``, ``digest:<label>`` and ``release`` as they happen.
+    Both modals' own refusals are driven in ``tests/test_autonomous_run_mixin.py``.
     """
     import asyncio
 
     import softae.gui.campaign_launch as launch
 
     spawned = [] if spawned is None else spawned
-    monkeypatch.setattr(tab, "_refuse_if_final_check_declined", lambda spec: False)
+    order = [] if order is None else order
+    monkeypatch.setattr("softae.gui.widgets.jumper_question.ask_launch_jumper",
+                        lambda parent=None: order.append("jumper") or jumper)
+    monkeypatch.setattr(tab, "_refuse_if_final_check_declined",
+                        lambda spec, re_connection=None:
+                        order.append(f"digest:{re_connection}") or False)
     monkeypatch.setattr(tab, "_schedule",
                         lambda coro, done: done(asyncio.run(coro) is None))
     monkeypatch.setattr("softae.core.rig_session.release_rig_session",
-                        lambda *a, **k: True)
+                        lambda *a, **k: order.append("release") or True)
     monkeypatch.setattr("softae.core.run_lock.read_run_lock", lambda *a, **k: lock)
     monkeypatch.setattr(launch, "spawn_campaign",
                         lambda argv, *, log_file: spawned.append((argv, log_file))
@@ -273,6 +281,89 @@ class TestTheCampaignShellsOut:
         tab._on_run()
         assert spawned == []
         assert not (tmp_path / "launched").exists()
+
+    @staticmethod
+    def _no_modal_boxes(monkeypatch) -> list:
+        """The real preflights run: record any warning / critical / question box
+        rather than open one nothing here could answer."""
+        boxes: list = []
+        for name in ("warning", "critical", "question"):
+            monkeypatch.setattr(
+                QMessageBox, name,
+                staticmethod(lambda *a, _n=name, **k: boxes.append(_n)
+                             or QMessageBox.StandardButton.Cancel))
+        return boxes
+
+    def test_on_run_jumper_after_head_gate_before_digest_and_release(
+        self, qapp, manager, monkeypatch, tmp_path
+    ):
+        """G1 through the whole tab: the head gate is ``_on_run``'s, the jumper the
+        handover's; the answer reaches the digest and the child's argv."""
+        tab = self._tab(manager, tmp_path)
+        order: list = []
+        spawned = _arm_handover(tab, monkeypatch, order=order, jumper=False)
+        monkeypatch.setattr("softae.core.run_lock.foreign_run_lock", lambda *a: None)
+        monkeypatch.setattr(tab, "_verify_head_position",
+                            lambda *a, **k: order.append("head gate") or True)
+        boxes = self._no_modal_boxes(monkeypatch)
+
+        tab._on_run()
+
+        assert order == ["head gate", "jumper", "digest:bridged_by_sample", "release"]
+        assert boxes == []
+        flags = [a for a in spawned[0][0] if a.startswith("--re-")]
+        assert flags == ["--re-untied"]
+
+    def test_on_run_jumper_cancelled_keeps_log_plots_status_releases_nothing(
+        self, qapp, manager, monkeypatch, tmp_path
+    ):
+        """F3: the view is reset only after an answer, so a cancel keeps the previous
+        campaign's log, plots, progress and status, and nothing is released."""
+        tab = self._tab(manager, tmp_path)
+        order: list = []
+        spawned = _arm_handover(tab, monkeypatch, order=order, jumper=None)
+        monkeypatch.setattr("softae.core.run_lock.foreign_run_lock", lambda *a: None)
+        monkeypatch.setattr(tab, "_verify_head_position", lambda *a, **k: True)
+        boxes = self._no_modal_boxes(monkeypatch)
+        resets: list[str] = []
+        monkeypatch.setattr(tab, "_reset_convergence", lambda: resets.append("convergence"))
+        monkeypatch.setattr(tab, "_reset_scatter", lambda *a: resets.append("scatter"))
+        tab._log.append("previous campaign: iteration 7 done")
+        tab._lbl_status.setText("Done — previous campaign")
+        tab._progress.setRange(0, 9)
+        tab._progress.setValue(7)
+        before = tab._log.toPlainText()
+
+        tab._on_run()
+
+        assert order == ["jumper"] and spawned == [] and boxes == []
+        assert not (tmp_path / "launched").exists()
+        assert resets == []
+        after = tab._log.toPlainText()
+        assert after.startswith(before)
+        assert "jumper question was not answered" in after[len(before):]
+        assert tab._lbl_status.text() == "Done — previous campaign"
+        assert (tab._progress.maximum(), tab._progress.value()) == (9, 7)
+
+    def test_on_run_jumper_answered_resets_the_view_before_the_digest(
+        self, qapp, manager, monkeypatch, tmp_path
+    ):
+        """The other direction: an answer does reset the view, so a stale log line
+        never sits under a new campaign."""
+        tab = self._tab(manager, tmp_path)
+        order: list = []
+        _arm_handover(tab, monkeypatch, order=order)
+        monkeypatch.setattr("softae.core.run_lock.foreign_run_lock", lambda *a: None)
+        monkeypatch.setattr(tab, "_verify_head_position", lambda *a, **k: True)
+        self._no_modal_boxes(monkeypatch)
+        monkeypatch.setattr(tab, "_reset_convergence",
+                            lambda: order.append("reset view"))
+        tab._log.append("previous campaign: iteration 7 done")
+
+        tab._on_run()
+
+        assert order[:3] == ["jumper", "reset view", "digest:bridged_by_sample"]
+        assert "previous campaign" not in tab._log.toPlainText()
 
     @staticmethod
     def _composition_mode(tab, monkeypatch, *, stock_names=("PEO stock",

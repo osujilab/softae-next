@@ -14,8 +14,10 @@ which is the shipped precedent for this handover:
 ======  =====================================================================
 1       prove a spec file can carry this campaign faithfully — a file that
         reloads as a *different* experiment must never start a child
-2       show the Final-Check digest and take the operator's answer, because
-        the child's copy of that prompt is pre-approved by ``--yes``
+2       ask the RE-to-CE jumper (the child has no terminal; the answer goes
+        in its argv), then show the Final-Check digest with that answer and
+        take the operator's answer, because the child's copy of that prompt
+        is pre-approved by ``--yes``
 3       write the spec beside the project
 4       disconnect the instrument sessions, then release the rig claim
 5       refuse to spawn if anything is still connected **or** still claimed
@@ -44,7 +46,7 @@ logger = structlog.get_logger(__name__)
 class CampaignHandoverMixin:
     """Write the spec, release the rig, spawn the child — or refuse, and say why."""
 
-    def _hand_over_to_a_detached_campaign(self, spec) -> bool:
+    def _hand_over_to_a_detached_campaign(self, spec, on_answered=None) -> bool:
         """Write the spec, release the rig, spawn a child that outlives us.
 
         ``True`` means the handover was started — the spawn itself completes in
@@ -53,15 +55,21 @@ class CampaignHandoverMixin:
         genuinely finished. ``False`` means nothing was started and the operator
         has been told why.
 
+        *on_answered* (no arguments) runs once the jumper question is answered,
+        before the digest: the caller's hook for resetting its view, so a
+        cancelled question leaves the window exactly as it was.
+
         The order is :class:`~softae.gui.widgets.calibration_launcher.CalibrationLauncherDialog`'s,
         and every step of it is load-bearing:
 
         1. **Prove the file is the whole spec.** A composition campaign written
            to TOML reloads as a raw-volume one and raises nothing, so an
            unprovable spec is refused *before* anything is written or released.
-        2. **Show the digest and take the answer.** The child is spawned with
-           ``--yes``, so its own Final-Check prompt approves itself; this is the
-           only place the operator is actually asked.
+        2. **Ask the RE jumper, then show the digest and take the answer.** The
+           child is spawned with ``--yes`` and no terminal, so its own jumper
+           question takes the flag this answer becomes and its Final-Check
+           prompt approves itself; this is the only place the operator is
+           actually asked. Cancelling the jumper question starts nothing.
         3. **Write it.** The child reads a file, exactly as a terminal run does.
         4. **Release**: disconnect the sessions, then give the rig claim back.
         5. **Refuse to spawn if anything is still held.** Two processes on one
@@ -83,10 +91,23 @@ class CampaignHandoverMixin:
         if self._refuse_if_spec_is_unwritable(spec):
             return False
 
-        # Before the head gate, for `_refuse_if_spec_is_unwritable`'s reason: a
-        # launch that is going to be refused must ask for nothing and move
-        # nothing, and the head gate can issue a safety retract.
-        if self._refuse_if_final_check_declined(spec):
+        # The RE-to-CE jumper, asked here because the child has no terminal to ask
+        # on: after the head gate (`_on_run` runs it before calling this) and
+        # before the digest, so the page shows the answer beside the board's last
+        # recorded state — and long before anything is released. The caller's
+        # view is reset only after an answer (`on_answered`), so a cancel keeps it.
+        re_tied = self._ask_re_jumper()
+        if re_tied is None:
+            self._sig_log.emit(
+                "✗ Not started — the RE-to-CE jumper question was not answered. "
+                "Nothing was written and the rig was not released.")
+            return False
+        if on_answered is not None:
+            on_answered()
+
+        from softae.core.launch_jumper import label_for
+
+        if self._refuse_if_final_check_declined(spec, re_connection=label_for(re_tied)):
             return False
 
         head_up = self._head_state_after_gate()
@@ -113,7 +134,8 @@ class CampaignHandoverMixin:
 
         argv = campaign_run_argv(
             spec_path, self._project_dir(),
-            mock=campaign_runs_on_mocks(self._manager), head_up=head_up)
+            mock=campaign_runs_on_mocks(self._manager), head_up=head_up,
+            re_tied=re_tied)
 
         held = connected_instruments(self._manager)
         if held and not self._confirm_release(held):
@@ -327,11 +349,23 @@ class CampaignHandoverMixin:
         )
         return True
 
-    def _refuse_if_final_check_declined(self, spec) -> bool:
+    def _ask_re_jumper(self) -> bool | None:
+        """The RE-to-CE jumper answer: ``True`` tied, ``False`` not, ``None`` if cancelled.
+
+        Nothing pre-selected (:class:`~softae.gui.widgets.jumper_question.LaunchJumperQuestion`).
+        Looked up at call time so a test can answer it without a modal.
+        """
+        from softae.gui.widgets.jumper_question import ask_launch_jumper
+
+        return ask_launch_jumper(self)
+
+    def _refuse_if_final_check_declined(self, spec, re_connection: str | None = None) -> bool:
         """``True`` when the digest was declined, blocked, or could not be built.
 
         The GUI's only chance to ask: ``campaign_run_argv`` appends ``--yes``
         unconditionally, so the child approves its own copy of this page.
+        *re_connection* is the jumper answer, shown in the page's
+        Reference-electrode section.
         """
         from softae.core.final_check import build_final_check
         from softae.gui.widgets.final_check_dialog import show_final_check_dialog
@@ -342,6 +376,7 @@ class CampaignHandoverMixin:
                 data_store=getattr(self, "_data_store", None),
                 task_catalog=_task_catalog_or_none(),
                 source="GUI (written to a spec file on Proceed)",
+                re_connection=re_connection,
             )
         except Exception as exc:
             # Not swallowed into a silent launch. The digest is the only thing

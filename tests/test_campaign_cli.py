@@ -602,7 +602,7 @@ class TestCLI:
     def test_run_executes_the_campaign_end_to_end(self, tmp_path, capsys):
         rc = cli.main([
             "run", str(_write(tmp_path, DEMO)), "--mock", "--yes", "--head-up",
-            "--project", str(tmp_path / "proj"),
+            "--re-untied", "--project", str(tmp_path / "proj"),
         ])
         out = capsys.readouterr().out
 
@@ -639,7 +639,7 @@ class TestCLI:
         import json
 
         rc = cli.main(["run", str(_write(tmp_path, DEMO)), "--mock", "--yes", flag,
-                       "--project", str(tmp_path / "proj")])
+                       "--re-untied", "--project", str(tmp_path / "proj")])
         assert rc == cli.EXIT_OK
 
         streams = list((tmp_path / "proj").rglob("events.jsonl"))
@@ -932,7 +932,7 @@ class TestFinalCheckDigest:
                             _decline)
 
         rc = cli.main(["run", str(_write(tmp_path, DEMO)), "--mock", "--head-up",
-                       "--project", str(tmp_path / "proj")])
+                       "--re-untied", "--project", str(tmp_path / "proj")])
         out = capsys.readouterr().out
 
         # Reached the digest at all — without this, an earlier gate returning

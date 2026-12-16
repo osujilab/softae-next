@@ -268,11 +268,15 @@ def plan_read(sheet: HandcastSheet, data_store: Any, run_a: str, *,
 
 async def run_read(sheet: HandcastSheet, adoption: Any, *, manager: Any, data_store: Any,
                    on_event: Callable | None = None, sleep: Any = None,
-                   now: Any = None) -> Any:
-    """Run B: the adoption of run A, reference wells out of the settle criterion (Q11)."""
+                   now: Any = None, re_connection: str | None = None) -> Any:
+    """Run B: the adoption of run A, reference wells out of the settle criterion (Q11).
+
+    *re_connection* is the launch's RE-jumper label (``None``: not asked, as before).
+    """
     return await adopt.run_adoption(
         sheet.spec, adoption, manager=manager, data_store=data_store, on_event=on_event,
-        sleep=sleep, now=now, settle_exclude=sheet.reference_channels)
+        sleep=sleep, now=now, settle_exclude=sheet.reference_channels,
+        re_connection=re_connection)
 
 
 class HandcastReadRefused(adopt.AdoptionRefused):
@@ -285,7 +289,7 @@ class HandcastReadRefused(adopt.AdoptionRefused):
 
 async def run_handcast(plan: HandcastPlan, *, manager: Any, data_store: Any,
                        on_event: Callable | None = None, sleep: Any = None,
-                       now: Any = None) -> HandcastResult:
+                       now: Any = None, re_connection: str | None = None) -> HandcastResult:
     """Run A (on the plan's route), then run B. A run-B plan refusal raises after run A."""
     run_a = await run_handcast_register(plan, manager=manager, data_store=data_store,
                                         on_event=on_event)
@@ -293,16 +297,19 @@ async def run_handcast(plan: HandcastPlan, *, manager: Any, data_store: Any,
     if not adoption.ok:
         raise HandcastReadRefused(run_a, adoption)
     result = await run_read(plan.sheet, adoption, manager=manager, data_store=data_store,
-                            on_event=on_event, sleep=sleep, now=now)
+                            on_event=on_event, sleep=sleep, now=now,
+                            re_connection=re_connection)
     return HandcastResult(run_a=run_a, adoption=result)
 
 
 async def run_handcast_full(plan: HandcastPlan, *, manager: Any, data_store: Any,
                             on_event: Callable | None = None, sleep: Any = None,
-                            now: Any = None) -> HandcastResult:
+                            now: Any = None,
+                            re_connection: str | None = None) -> HandcastResult:
     """``run``: run A registers AND anneals, then run B reads. Refuses a measure plan."""
     if plan.route != ROUTE_RUN:
         raise adopt.AdoptionRefused(f"run_handcast_full needs a {ROUTE_RUN!r} plan, "
                                     f"got {plan.route!r}")
     return await run_handcast(plan, manager=manager, data_store=data_store,
-                              on_event=on_event, sleep=sleep, now=now)
+                              on_event=on_event, sleep=sleep, now=now,
+                              re_connection=re_connection)

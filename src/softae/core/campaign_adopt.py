@@ -32,6 +32,7 @@ import structlog
 from softae.core.autonomous_wiring import (
     CellCapacitanceLookup,
     SettleBasisWatch,
+    _stamp_re_connection,
     _stamp_sample_uuids,
     build_settle_round_workflow,
     config_snapshot,
@@ -43,6 +44,7 @@ from softae.core.autonomous_wiring import (
     settle_round_fits,
     settle_step_name,
     settle_z_max_ohm,
+    step_re_connection,
 )
 from softae.core.campaign_adopt_plan import (
     ADOPT_MODE,
@@ -60,6 +62,7 @@ from softae.core.campaign_adopt_plan import (
     plan_adoption,
 )
 from softae.core.campaign_events import open_conditions_publisher, open_narrator
+from softae.core.launch_jumper import require_label
 from softae.core.run_summary import write_run_summary_safely
 
 __all__ = [  # the plan half's public names, then the run half's
@@ -110,6 +113,12 @@ class _Analysis:
     c_cell: Any
     objective: Any
     kind: str
+    #: The launch's RE-jumper label; ``None`` (not asked) tags nothing, as before.
+    re_connection: str | None = None
+
+    def step_tags(self) -> dict[str, str]:
+        """The tag a measurement step carries for :attr:`re_connection`; ``{}`` when unasked."""
+        return {} if self.re_connection is None else {"re_connection": self.re_connection}
 
 
 class _Emitter:
@@ -231,7 +240,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     window: dict[int, tuple[str, str]] = {}
 
     async def _round(i: int) -> dict[int, Any]:         # MIRRORS _settle_round
-        wf = build_settle_round_workflow(spec, channels, i)
+        wf = _stamp_re_connection(build_settle_round_workflow(spec, channels, i),
+                                  analysis.re_connection)
         if wf is None:
             return {}
         _stamp_sample_uuids(wf, uuids)
@@ -258,7 +268,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         fits_from=lambda raws: watch(settle_round_fits(
             {ch: r for ch, r in raws.items() if ch not in settle_exclude},
             channels, thickness_for=analysis.thickness_for, regime=analysis.regime,
-            cell_capacitance_for=analysis.c_cell, z_max_ohm=z_max)),
+            cell_capacitance_for=analysis.c_cell, z_max_ohm=z_max,
+            re_connection=step_re_connection(analysis.step_tags()))),
         r1_bound_ohms=settle_r1_bound_ohms(), rh_for_round=_rh,
         on_round=lambda i, check: emit(
             "settle_round", channels=list(channels), round=i, judged=check is not None,
@@ -270,7 +281,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         raws = await take_production_read(
             spec, channels, measurement=plan.production_measurement,
             executor=WorkflowExecutor(manager, data_store=data_store, run_id=run_id),
-            sample_uuid_by_channel=uuids, extra_tags_by_channel=tags)
+            sample_uuid_by_channel=uuids, extra_tags_by_channel=tags,
+            re_connection=analysis.re_connection)
     except Exception as exc:
         raws = {}
         emit("production_read_failed", channels=list(channels),
@@ -299,7 +311,8 @@ def _extract(well: AdoptedWell, raw: Any, analysis: _Analysis, emit: Callable) -
     try:
         return analysis.objective.channel_extractor(
             {name: raw}, well.channel, thickness_for=analysis.thickness_for,
-            kind=analysis.kind, step_tags={name: {"channel": str(well.channel)}},
+            kind=analysis.kind,
+            step_tags={name: {"channel": str(well.channel), **analysis.step_tags()}},
             regime=analysis.regime, cell_capacitance_for=analysis.c_cell)
     except Exception as exc:
         logger.warning("adopt_well_extraction_failed", channel=well.channel, exc_info=True)
@@ -397,7 +410,7 @@ def _open_run(spec: Any, plan: AdoptionPlan, *, manager: Any, data_store: Any,
 
 
 def _resolve_analysis(spec: Any, plan: AdoptionPlan, data_store: Any,
-                      emit: Callable) -> _Analysis:
+                      emit: Callable, re_connection: str | None = None) -> _Analysis:
     """The modality's scripts, the regime settings, C_cell, A8's thickness, the objective."""
     from softae.analysis.eis.regime_route import regime_settings
     from softae.core.modality_registry import get_modality
@@ -413,7 +426,8 @@ def _resolve_analysis(spec: Any, plan: AdoptionPlan, data_store: Any,
     emit("objective_resolved", objective=kind, direction=direction,
          thickness_run_id=plan.dead_run_id)
     return _Analysis(thickness_for=thickness_for, regime=regime, c_cell=c_cell,
-                     objective=modality.objective(kind), kind=kind)
+                     objective=modality.objective(kind), kind=kind,
+                     re_connection=re_connection)
 
 
 def _park_on_abort(manager: Any, spec: Any, run_id: str, data_store: Any,
@@ -459,6 +473,7 @@ async def run_adoption(
     sleep: Any = None,
     now: Any = None,
     settle_exclude: frozenset[int] = frozenset(),
+    re_connection: str | None = None,
 ) -> AdoptionResult:
     """A3-A9 on a CONNECTED manager. Refuses a plan with refusals before writing.
 
@@ -472,9 +487,17 @@ async def run_adoption(
 
     *settle_exclude* (Q11): channels measured like every other well but kept out of
     the settle criterion; an excluded channel the plan does not adopt is refused.
+
+    *re_connection* is the launch's RE-jumper label (``launch_jumper``): tagged on
+    every settle-round and production step and used in their analysis. ``None``
+    tags nothing, and every row is ``bridged_by_sample`` as before.
     """
     if not plan.ok:
         raise AdoptionRefused("; ".join(plan.refusals))
+    try:
+        require_label(re_connection)
+    except ValueError as exc:
+        raise AdoptionRefused(str(exc)) from None
     settle_exclude = frozenset(int(ch) for ch in settle_exclude)
     if not settle_exclude <= set(plan.channels):
         raise AdoptionRefused(f"settle_exclude {sorted(settle_exclude - set(plan.channels))} "
@@ -491,7 +514,7 @@ async def run_adoption(
         temp.run_id, temp.data_store, temp.on_event = run_id, data_store, _temp_event
         conditions_pub = _open_run(spec, plan, manager=manager, data_store=data_store,
                                    run_id=run_id, emit=emit, rig_claim=rig_claim)
-        analysis = _resolve_analysis(spec, plan, data_store, emit)
+        analysis = _resolve_analysis(spec, plan, data_store, emit, re_connection)
         await _establish_conditions(plan, spec, manager=manager, data_store=data_store,
                                     run_id=run_id, emit=emit)
         outcome, raws = await _settle_and_read(

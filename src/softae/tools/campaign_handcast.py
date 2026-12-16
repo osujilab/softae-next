@@ -3,9 +3,10 @@
     python -m softae.tools.campaign_handcast plan    <sheet.toml> --project <dir>
         [--route measure|run]
     python -m softae.tools.campaign_handcast measure <sheet.toml> --project <dir>
-        [--head-up|--head-down] [--yes] [--mock]
+        [--head-up|--head-down] [--re-tied|--re-untied] [--yes] [--mock]
     python -m softae.tools.campaign_handcast read    <sheet.toml> --project <dir> --run <run A>
-        [--head-up|--head-down] [--yes] [--mock] [--anneal-ended-utc ISO] [--anneal-note TEXT]
+        [--head-up|--head-down] [--re-tied|--re-untied] [--yes] [--mock]
+        [--anneal-ended-utc ISO] [--anneal-note TEXT]
     python -m softae.tools.campaign_handcast run     ...   (build step 2: refuses, exit 3)
 
 Spec: ``docs/SubAgent docs/handcast_adopt_spec.md`` §7 (rulings 2026-12-14). The
@@ -16,6 +17,8 @@ built (a refusing plan prints its page and ends, nothing read or asked) →
 measurement temperature (stage read,
 prompt; ``--measure-temp-c``; ``read`` defaults to run A's pin; the sheet's cure
 is refused) → page printed → head (``softae-campaign``'s flag semantics, Q4) →
+RE-to-CE jumper (the same semantics; ``read`` shows run A's answer, never as the
+default) → the page's Reference-electrode section printed →
 Final-Check confirmation → unclean-shutdown detection → connect →
 recovery park → the work → disconnect → release.
 
@@ -51,20 +54,23 @@ from softae.tools.campaign import (
     EXIT_FAILED,
     EXIT_OK,
     EXIT_USAGE,
+    _earlier_jumper,
     _earlier_pin,
+    _jumper_answer,
     _measure_temp,
     _refuse_mock_into_production,
     _register_head_state,
     _report_park,
+    add_jumper_flags,
     add_measure_temp_flag,
 )
 from softae.tools.campaign_adopt import _on_event_printer, _rig_busy, _unfinished_runs
 
 
-def _printer(store: Any, head: dict[str, Any], pin: Any = None):
+def _printer(store: Any, head: dict[str, Any], pin: Any = None, *, jumper: Any):
     """Adopt's event printer, except ``suggestion``: a hand-cast ratio may be ``None``
     (ruling Q3), which ``tools.campaign._fmt`` cannot format (it floats every value)."""
-    shared = _on_event_printer(store, head, pin)
+    shared = _on_event_printer(store, head, pin, jumper=jumper)
 
     def _on_event(event: dict[str, Any]) -> None:
         if event.get("type") != "suggestion":
@@ -145,12 +151,29 @@ def _at_measure_temp(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[A
     return (sheet if spec is sheet.spec else replace(sheet, spec=spec)), pin
 
 
+def _with_jumper_section(fc: Any, store: Any, jumper: Any) -> Any:
+    """*fc* plus the Reference-electrode section for *jumper*, printed as an addendum.
+
+    The page was printed before the head question, so the jumper answer arrives
+    after it (G4): the section is printed now, and the confirmation is judged on the
+    page that includes it. A hand cast is not cast on the rig, so no tied WARN (Q3).
+    """
+    from softae.core.final_check import re_connection_section, render_added_section
+
+    section = re_connection_section(jumper.label, store, casts=False)
+    print(render_added_section(section))
+    return replace(fc, sections=fc.sections + (section,))
+
+
 def _prepare(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, ...] | int:
-    """``(plan, head, sheet, pin)`` for the verb, or an exit code after printing why not.
+    """``(plan, head, sheet, pin, jumper)`` for the verb, or an exit code after
+    printing why not.
 
     The measurement temperature is chosen before the page is printed (spec §6a A1),
     so the page carries it; a plan that refuses whatever the temperature refuses
-    first, before anything is read or asked.
+    first, before anything is read or asked. The RE jumper is asked after the head
+    (``read`` shows run A's declaration, never as the default), and its section is
+    added to the page before the confirmation.
     """
     plan, fc, page = _build(args, sheet, store)
     pin = None
@@ -168,15 +191,20 @@ def _prepare(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, ...]
     head = _register_head_state(manager, args)
     if head is None:
         return EXIT_DECLINED
+    previous = _earlier_jumper(store, args.run) if args.command == "read" else None
+    jumper = _jumper_answer(args, previous=previous)
+    if jumper is None:
+        return EXIT_DECLINED
+    fc = _with_jumper_section(fc, store, jumper)
     from softae.core.final_check import confirm_final_check
 
     if fc.has_block or not confirm_final_check(fc, assume_yes=args.yes):
         return EXIT_DECLINED
-    return plan, head, sheet, pin
+    return plan, head, sheet, pin, jumper
 
 
 async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[str, Any],
-                  unfinished: Any, command: str, pin: Any = None) -> Any:
+                  unfinished: Any, command: str, pin: Any = None, *, jumper: Any) -> Any:
     """Connect → recovery park → run A and/or run B → disconnect.
 
     Parks on any unwind EXCEPT a run-A failure or a run-B plan refusal: neither has
@@ -189,12 +217,14 @@ async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[st
     try:
         if unfinished:
             recover_from_unclean_shutdown(manager, store, unfinished=unfinished, report=print)
-        printer = _printer(store, head, pin)
+        printer = _printer(store, head, pin, jumper=jumper)
         if command == "measure":
             return await core.run_handcast(plan, manager=manager, data_store=store,
-                                           on_event=printer, sleep=sleep, now=now)
+                                           on_event=printer, sleep=sleep, now=now,
+                                           re_connection=jumper.label)
         result = await core.run_read(sheet, plan, manager=manager, data_store=store,
-                                     on_event=printer, sleep=sleep, now=now)
+                                     on_event=printer, sleep=sleep, now=now,
+                                     re_connection=jumper.label)
         return core.HandcastResult(run_a=plan.dead_run_id, adoption=result)
     except (core.RegistrationFailed, core.HandcastReadRefused):
         raise
@@ -239,11 +269,11 @@ def _cmd_rig(args: Any) -> int:
         prepared = _prepare(args, sheet, store, manager)
         if isinstance(prepared, int):
             return prepared
-        plan, head, sheet, pin = prepared
+        plan, head, sheet, pin, jumper = prepared
         unfinished = _unfinished_runs(store, holder)
         with install_signal_park(guard):
             result = asyncio.run(_on_rig(manager, store, sheet, plan, head, unfinished,
-                                         args.command, pin))
+                                         args.command, pin, jumper=jumper))
     except KeyboardInterrupt:
         print(f"\nInterrupted — {guard.describe()}.")
         return EXIT_FAILED
@@ -301,6 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="mock instruments; refused against [data] project_dir")
         if name in ("measure", "read"):
             add_measure_temp_flag(sp)
+            add_jumper_flags(sp)
         if name == "read":
             sp.add_argument("--run", required=True, help="run id of run A")
             sp.add_argument("--anneal-ended-utc", default=None,

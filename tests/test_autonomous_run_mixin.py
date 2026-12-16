@@ -283,6 +283,16 @@ class TestHandover:
         return shown
 
     @staticmethod
+    def _answer_jumper(monkeypatch, answer: bool | None = False) -> list:
+        """Answer the RE-jumper modal without entering it (``False``: untied, today's
+        state); returns one entry per time it was asked."""
+        asked: list = []
+        monkeypatch.setattr(
+            "softae.gui.widgets.jumper_question.ask_launch_jumper",
+            lambda parent=None: asked.append(parent) or answer)
+        return asked
+
+    @staticmethod
     def _arm(host, monkeypatch, *, released=None, spawned=None, lock=None,
              digest=True):
         """Drive the handover synchronously and let nothing reach the rig.
@@ -299,6 +309,7 @@ class TestHandover:
 
         released = [] if released is None else released
         spawned = [] if spawned is None else spawned
+        TestHandover._answer_jumper(monkeypatch)
         if digest is not None:
             TestHandover._answer_digest(monkeypatch, digest)
         monkeypatch.setattr(
@@ -342,6 +353,8 @@ class TestHandover:
         # and an unstated head position is a refusal to start at all.
         assert "--yes" in argv
         assert "--head-up" in argv or "--head-down" in argv
+        # And an unstated RE jumper is likewise a refusal: `_arm` answers "no".
+        assert "--re-untied" in argv and "--re-tied" not in argv
 
     def test_handover_releases_the_rig_before_it_spawns(
         self, panel_host, monkeypatch
@@ -355,6 +368,7 @@ class TestHandover:
         async def _disconnect():
             order.append("disconnect")
 
+        self._answer_jumper(monkeypatch)
         self._answer_digest(monkeypatch)
         monkeypatch.setattr(panel_host._manager, "disconnect_all", _disconnect)
         monkeypatch.setattr(
@@ -371,6 +385,77 @@ class TestHandover:
 
         panel_host._hand_over_to_a_detached_campaign(self._spec())
         assert order == ["disconnect", "release", "spawn"]
+
+    def test_handover_jumper_asked_before_digest_and_release_argv_carries_answer(
+        self, panel_host, monkeypatch
+    ):
+        """G1: asked first in the handover (the head gate ran in ``_on_run``), the
+        digest shows the answer, and the child's argv carries it as a flag."""
+        import asyncio
+
+        import softae.gui.campaign_launch as launch
+        from softae.core.final_check import RE_SECTION_TITLE
+
+        order: list[str] = []
+        spawned: list = []
+        pages: list = []
+        monkeypatch.setattr("softae.gui.widgets.jumper_question.ask_launch_jumper",
+                            lambda parent=None: order.append("jumper") or True)
+        monkeypatch.setattr(
+            "softae.gui.widgets.final_check_dialog.show_final_check_dialog",
+            lambda parent, fc: order.append("digest") or pages.append(fc) or True)
+        real_head = panel_host._head_state_after_gate
+        monkeypatch.setattr(panel_host, "_head_state_after_gate",
+                            lambda: order.append("head read") or real_head())
+        monkeypatch.setattr(panel_host, "_schedule",
+                            lambda coro, done: done(asyncio.run(coro) is None))
+        monkeypatch.setattr("softae.core.rig_session.release_rig_session",
+                            lambda *a, **k: order.append("release") or True)
+        monkeypatch.setattr("softae.core.run_lock.read_run_lock", lambda *a, **k: None)
+        monkeypatch.setattr(launch, "spawn_campaign",
+                            lambda argv, *, log_file: order.append("spawn")
+                            or spawned.append(argv) or 7)
+        monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+        boxes = self._no_modal_boxes(monkeypatch)
+
+        assert panel_host._hand_over_to_a_detached_campaign(
+            self._spec(), on_answered=lambda: order.append("answered")) is True
+
+        assert order == ["jumper", "answered", "digest", "head read", "release", "spawn"]
+        assert boxes == []
+        assert [a for a in spawned[0] if a.startswith("--re-")] == ["--re-tied"]
+        section = next(s for s in pages[0].sections if s.title == RE_SECTION_TITLE)
+        assert "tied_to_ce" in dict(section.rows)["declared at launch"]
+
+    @staticmethod
+    def _no_modal_boxes(monkeypatch) -> list:
+        """Record, never open, a warning / critical / question box."""
+        boxes: list = []
+        for name in ("warning", "critical", "question"):
+            monkeypatch.setattr(
+                QMessageBox, name,
+                staticmethod(lambda *a, _n=name, **k: boxes.append(_n)
+                             or QMessageBox.StandardButton.Cancel))
+        return boxes
+
+    def test_handover_jumper_cancelled_releases_nothing_launches_nothing(
+        self, panel_host, monkeypatch
+    ):
+        spawned: list = []
+        released: list = []
+        answered: list = []
+        self._arm(panel_host, monkeypatch, spawned=spawned, released=released)
+        asked = self._answer_jumper(monkeypatch, None)
+        shown = self._answer_digest(monkeypatch)
+        boxes = self._no_modal_boxes(monkeypatch)
+
+        assert panel_host._hand_over_to_a_detached_campaign(
+            self._spec(), on_answered=lambda: answered.append(True)) is False
+
+        assert asked and shown == [] and released == [] and spawned == []
+        assert answered == [] and boxes == []
+        assert list((panel_host._project_dir() / "launched").glob("*")) == []
+        assert any("jumper question was not answered" in line for line in panel_host.logs)
 
     def test_handover_refuses_to_spawn_while_an_instrument_is_still_connected(
         self, panel_host, monkeypatch

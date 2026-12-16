@@ -1,7 +1,7 @@
 """``softae-campaign`` — run an autonomous campaign headlessly (P6.2).
 
     softae-campaign check   <spec.toml>            # parse + project, run nothing
-    softae-campaign run     <spec.toml> [--yes] [--resume] [--mock]
+    softae-campaign run     <spec.toml> [--yes] [--resume] [--mock] [--re-tied|--re-untied]
     softae-campaign resume  <spec.toml>            # alias for `run --resume`
     softae-campaign control pause|resume|abort     # reach a campaign already running
 
@@ -9,12 +9,12 @@ Exit codes: 0 ok · 1 campaign parked or failed · 2 usage/spec error · 3 decli
 4 rig busy.
 
 **3 and 4 are split because a wrapper answers them oppositely.** 3 is a decision —
-a gate was answered no, a projected shortfall was not accepted, the head state was
-not stated, ``check`` found a Final-Check BLOCK — and re-running changes nothing
-until a person changes something. 4 is a schedule collision: another process holds
-the rig, it will finish, and retrying later is exactly right. Unattended overnight
-running is the production path, so a cron wrapper must be able to tell "give up and
-page me" from "come back in an hour" without parsing stdout.
+a gate was answered no, a projected shortfall was not accepted, the head state or
+the RE jumper was not stated, ``check`` found a Final-Check BLOCK — and re-running
+changes nothing until a person changes something. 4 is a schedule collision: another
+process holds the rig, it will finish, and retrying later is exactly right.
+Unattended overnight running is the production path, so a cron wrapper must be able
+to tell "give up and page me" from "come back in an hour" without parsing stdout.
 
 **This does not reimplement the campaign.** It calls the same
 :func:`~softae.core.autonomous_wiring.run_autonomous_campaign` the GUI does, so
@@ -32,6 +32,15 @@ window to raise a dialog in. Every one of them defaults to the **safe** answer:
   even when a flag was given (the flag becomes the default) and even under
   ``--yes``. A flag without a terminal is taken as-is, with no prime: the
   launcher (the GUI) primed before its own dialog.
+* **RE-to-CE jumper** (``run`` and ``resume``: directly after the head question):
+  "Is RE tied to CE (jumper on)?", asked by the head question's rule
+  (:func:`softae.core.launch_jumper.resolve`): on a terminal always, even under
+  ``--yes``, with ``--re-tied`` / ``--re-untied`` as the default and ``[y/n]``
+  (no default) without one; without a terminal the flag is taken, and no flag
+  declines (exit 3) before anything connects. The answer is stamped on every
+  spectrum, so it is never assumed. On resume the earlier run's answer is shown,
+  never defaulted. Adopt asks it after its head question; hand-cast after its
+  head question, then prints the page's Reference-electrode section.
 * **Measurement temperature** (``run`` and ``resume``: after the head question,
   before the projection): the stage reading and the controller setpoint are read,
   read-only, and the operator picks the one temperature every stage setpoint
@@ -316,6 +325,31 @@ def _record_head_registration(run_dir: Any, head: dict[str, Any]) -> None:
               flush=True)
 
 
+# ── RE-to-CE jumper (launch prompt) ──────────────────────────────────────────
+
+def _jumper_answer(args, *, previous: str | None = None, not_asked: str | None = None):
+    """The launch's :class:`~softae.core.launch_jumper.JumperAnswer`, or ``None``
+    after one printed line (the caller declines, exit 3). Asked only on a terminal —
+    the head question's rule, ``--yes`` included; *previous* is shown, never the default.
+    """
+    from softae.core import launch_jumper as lj
+
+    flag = lj.flag_value(args.re_tied, args.re_untied)
+    try:
+        return lj.resolve(flag, tty=bool(sys.stdin) and sys.stdin.isatty(),
+                          not_asked=not_asked, previous=previous)
+    except lj.LaunchJumperDeclined as exc:
+        print(str(exc))
+        return None
+
+
+def _earlier_jumper(store, run_id: str | None) -> str | None:
+    """The jumper label *run_id* declared, or ``None`` (none named, or none declared)."""
+    from softae.core.launch_jumper import declared_label
+
+    return declared_label(store.run_dir(run_id)) if run_id else None
+
+
 # ── Measurement temperature (launch prompt) ──────────────────────────────────
 
 def _measure_temp(spec, manager, args, *, pinned: float | None = None,
@@ -593,6 +627,7 @@ def _cmd_run(args) -> int:
 
     from softae.core.autonomous_wiring import run_autonomous_campaign
     from softae.core.data_store import DataStore
+    from softae.core.launch_jumper import record as record_jumper
     from softae.core.launch_temperature import checkpoint_run_id, record_pin
     from softae.core.reservoir import attach_reservoir_ledger
     # Local, not module-level, and that is load-bearing rather than style.
@@ -709,10 +744,13 @@ def _cmd_run(args) -> int:
         head = _register_head_state(manager, args)
         if head is None:
             return EXIT_DECLINED
+        earlier = checkpoint_run_id(store, spec.name) if args.resume else None
+        jumper = _jumper_answer(args, previous=_earlier_jumper(store, earlier))
+        if jumper is None:
+            return EXIT_DECLINED
         # Before the projection, so the page and its y/N show the value that runs.
         # On resume the default is the checkpointed run's own pin.
-        pinned = (_earlier_pin(store, checkpoint_run_id(store, spec.name), "resume")
-                  if args.resume else None)
+        pinned = _earlier_pin(store, earlier, "resume") if args.resume else None
         chosen = _measure_temp(spec, manager, args, pinned=pinned)
         if isinstance(chosen, int):
             return chosen
@@ -735,7 +773,7 @@ def _cmd_run(args) -> int:
 
         _digest = build_final_check(
             spec, data_store=store, source=str(args.spec),
-            task_catalog=_task_catalog_or_none())
+            task_catalog=_task_catalog_or_none(), re_connection=jumper.label)
         print(render_final_check(_digest))
         if not confirm_final_check(_digest, assume_yes=args.yes):
             return EXIT_DECLINED
@@ -765,8 +803,9 @@ def _cmd_run(args) -> int:
               f"{' (resuming)' if args.resume else ''}...", flush=True)
 
         def _on_event(event: dict[str, Any]) -> None:
-            """``_emit``, plus the head registration and a one-time pointer at
-            the durable transcript.
+            """``_emit``, plus the head registration, the measurement-temperature
+            pin, the RE-jumper declaration and a one-time pointer at the durable
+            transcript.
 
             Printed at ``run_started`` rather than at the end so it survives the
             exits that matter: an operator who comes back to a killed process
@@ -778,6 +817,7 @@ def _cmd_run(args) -> int:
                 run_dir = store.run_dir(str(event.get("run_id")))
                 _record_head_registration(run_dir, head)
                 record_pin(run_dir, measure_temp)
+                record_jumper(run_dir, jumper)
                 print(f"   transcript: {run_dir / EVENTS_FILENAME}", flush=True)
 
         async def _go():
@@ -800,6 +840,7 @@ def _cmd_run(args) -> int:
                     on_board_exchange=None,
                     on_board_check=None,
                     resume=bool(args.resume),
+                    re_connection=jumper.label,
                 )
             except BaseException:
                 # The campaign parks in its own catch-all, and the guard makes
@@ -959,6 +1000,20 @@ def add_measure_temp_flag(parser: argparse.ArgumentParser) -> None:
              "(never the cure); at a terminal it is the prompt's default")
 
 
+def add_jumper_flags(parser: argparse.ArgumentParser) -> None:
+    """``--re-tied`` / ``--re-untied``: shared by every route that measures on the rig."""
+    from softae.core.launch_jumper import FLAG_TIED, FLAG_UNTIED
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(FLAG_TIED, action="store_true",
+                       help="RE is tied to CE (jumper on); at a terminal it is the "
+                            "prompt's default, and without one it is the answer: a "
+                            "launch that would ask refuses if neither this nor "
+                            f"{FLAG_UNTIED} is given")
+    group.add_argument(FLAG_UNTIED, action="store_true",
+                       help="RE is not tied to CE (jumper off; the film closes the loop)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="softae-campaign",
@@ -996,6 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="dispenser head is raised")
     head.add_argument("--head-down", action="store_true",
                       help="dispenser head is lowered")
+    add_jumper_flags(run)
     add_measure_temp_flag(run)
 
     res = _common(sub.add_parser("resume", help="alias for `run --resume`"),
@@ -1006,6 +1062,7 @@ def build_parser() -> argparse.ArgumentParser:
     rhead = res.add_mutually_exclusive_group()
     rhead.add_argument("--head-up", action="store_true")
     rhead.add_argument("--head-down", action="store_true")
+    add_jumper_flags(res)
 
     # A subcommand with an action argument rather than three top-level verbs:
     # `resume` is already taken here and means "continue a saved checkpoint",

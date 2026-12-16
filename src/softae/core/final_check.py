@@ -49,6 +49,7 @@ __all__ = [
     "Finding", "Section", "FinalCheck",
     "build_final_check", "render_final_check", "confirm_final_check", "main",
     "board_is_full", "board_full_text",
+    "RE_SECTION_TITLE", "re_connection_section", "render_added_section",
 ]
 
 OK = "ok"
@@ -487,6 +488,63 @@ def _environment_section(spec: Any, data_store: Any,
     return Section("Environment & calibration", tuple(rows), tuple(findings))
 
 
+# ── 5a. Reference electrode (only when the launch asked) ─────────────────────
+
+#: Title of the RE-jumper section; a hand-cast page appends it by this name.
+RE_SECTION_TITLE = "Reference electrode"
+
+
+def re_connection_section(label: str, data_store: Any, *, casts: bool) -> Section:
+    """The launch's RE-jumper answer beside the board's last recorded state.
+
+    WARN, never BLOCK: when the two differ tied-vs-untied (the jumper moved since
+    the last session on this board, or the answer is wrong), and — *casts* — when
+    a campaign that casts is declared tied (ruling Q3: a two-electrode read is
+    legitimate, so it is recorded, not refused). The store is read once, read-only;
+    no store, a store that could not be read, or nothing recorded is a row, not a
+    finding — and the first two say NOT CHECKED, never "nothing recorded". A board
+    baseline (read tied by construction) is shown but not compared.
+    """
+    from softae.core.launch_jumper import (
+        RE_TIED,
+        LastRecorded,
+        Unreadable,
+        describe_label,
+        disagrees,
+        last_on_board,
+    )
+
+    if data_store is None:
+        last, recorded = None, "NOT CHECKED — no project directory supplied"
+    else:
+        last = last_on_board(data_store)
+        recorded = (f"NOT CHECKED — could not read the store ({last.reason})"
+                    if isinstance(last, Unreadable) else
+                    "nothing recorded on this board" if last is None else last.describe())
+    rows = (("declared at launch", describe_label(label)),
+            ("board last recorded", recorded))
+    findings: list[Finding] = []
+    if disagrees(label, last):
+        findings.append(Finding(
+            WARN, f"The RE jumper is declared {describe_label(label)}, but the last "
+                  f"session on board {last.board_id} recorded "
+                  f"{describe_label(last.re_connection)}. Check the connector before "
+                  f"answering: the declaration is stamped on every spectrum."))
+    elif isinstance(last, LastRecorded) and last.is_baseline:
+        findings.append(Finding(
+            OK, f"Board {last.board_id}'s last record is its baseline, read with RE "
+                f"tied to CE by construction: not compared with the declaration."))
+    elif isinstance(last, LastRecorded):
+        findings.append(Finding(
+            OK, f"The RE jumper declaration matches board {last.board_id}'s last "
+                f"recorded session ({last.re_connection})."))
+    if casts and label == RE_TIED:
+        findings.append(Finding(
+            WARN, "RE is declared tied to CE on a campaign that casts: every film is "
+                  "read two-electrode, and its spectra are recorded tied_to_ce."))
+    return Section(RE_SECTION_TITLE, rows, tuple(findings))
+
+
 # ── 6. Projection ────────────────────────────────────────────────────────────
 
 def _projection_section(spec: Any, task_catalog: Any, ledger: Any,
@@ -550,6 +608,7 @@ def build_final_check(
     sol_catalog: Any = None,
     config: Mapping[str, Any] | None = None,
     source: str | None = None,
+    re_connection: str | None = None,
 ) -> FinalCheck:
     """The digest for *spec*, read from whatever context is supplied.
 
@@ -559,6 +618,10 @@ def build_final_check(
     *sol_catalog* default to the shared chemistry seam
     (:func:`~softae.core.campaign_spec_fields.catalogs`), which a test replaces
     to avoid depending on this machine's ``data/``.
+
+    *re_connection* is the launch's RE-jumper label (``launch_jumper``). ``None`` —
+    not declared — adds nothing; a label adds :func:`re_connection_section` after
+    the environment, as a campaign that casts.
     """
     from softae.core.campaign_spec_fields import catalogs
     from softae.core.reservoir import ReservoirLedger
@@ -571,6 +634,8 @@ def build_final_check(
     ledger = ReservoirLedger(data_store) if data_store is not None else None
     project_dir = getattr(data_store, "project_dir", None)
 
+    jumper = (() if re_connection is None
+              else (re_connection_section(re_connection, data_store, casts=True),))
     return FinalCheck(
         title=str(getattr(spec, "name", "campaign")),
         sections=(
@@ -579,6 +644,7 @@ def build_final_check(
             _sequence_section(spec, task_catalog),
             _board_section(spec, data_store),
             _environment_section(spec, data_store, config),
+            *jumper,
             _projection_section(spec, task_catalog, ledger, project_dir),
         ),
     )
@@ -595,6 +661,17 @@ def _row_lines(label: str, value: str, pad: int, width: int) -> list[str]:
                          subsequent_indent=" " * (pad + 5)) or [head]
 
 
+def _section_rows(section: Section, width: int) -> list[str]:
+    pad = max((len(label) for label, _ in section.rows), default=0)
+    return [line for label, value in section.rows
+            for line in _row_lines(label, value, pad, width)]
+
+
+def _finding_lines(finding: Finding, width: int) -> list[str]:
+    return textwrap.wrap(f"   [{_TAG.get(finding.severity, '?')}] {finding.text}",
+                         width=width, subsequent_indent=" " * 11) or [finding.text]
+
+
 def render_final_check(fc: FinalCheck, width: int = 80) -> str:
     """The digest as plain monospace text — no colour, no cursor control.
 
@@ -606,16 +683,12 @@ def render_final_check(fc: FinalCheck, width: int = 80) -> str:
     for index, section in enumerate(fc.sections, start=1):
         lines.append("")
         lines.append(f"{index}. {section.title}")
-        pad = max((len(label) for label, _ in section.rows), default=0)
-        for label, value in section.rows:
-            lines.extend(_row_lines(label, value, pad, width))
+        lines.extend(_section_rows(section, width))
 
     lines.append("")
     lines.append(f"{len(fc.sections) + 1}. {_VERIFY_TITLE}")
     for finding in fc.findings:
-        lines.extend(textwrap.wrap(
-            f"   [{_TAG.get(finding.severity, '?')}] {finding.text}",
-            width=width, subsequent_indent=" " * 11) or [finding.text])
+        lines.extend(_finding_lines(finding, width))
     if not fc.findings:
         lines.append("   nothing to verify — no checks produced a finding")
 
@@ -623,6 +696,18 @@ def render_final_check(fc: FinalCheck, width: int = 80) -> str:
     lines.append(f"{fc.n_block} blocking, {fc.n_warn} warning(s). "
                  + ("Resolve the blocking item(s) before launching."
                     if fc.has_block else "Read them, then answer."))
+    return "\n".join(lines)
+
+
+def render_added_section(section: Section, width: int = 80) -> str:
+    """One section added to a page already printed, with its own findings.
+
+    For a launch question answered after the page (the hand-cast RE jumper): the
+    rows and findings the confirmation is now judged on, without reprinting the page.
+    """
+    lines = [f"FINAL CHECK, added: {section.title}", *_section_rows(section, width)]
+    for finding in section.findings:
+        lines.extend(_finding_lines(finding, width))
     return "\n".join(lines)
 
 

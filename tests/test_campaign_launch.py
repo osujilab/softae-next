@@ -82,6 +82,28 @@ class TestArgv:
                                         mock=False, head_up=True)
         assert argv[argv.index("--project") + 1] == str(tmp_path)
 
+    @pytest.mark.parametrize("re_tied, flag", [(True, "--re-tied"),
+                                               (False, "--re-untied")])
+    def test_campaign_run_argv_jumper_answer_appends_its_flag(
+        self, tmp_path, re_tied, flag
+    ):
+        argv = launch.campaign_run_argv(tmp_path / "s.toml", tmp_path, head_up=True,
+                                        re_tied=re_tied)
+        assert [a for a in argv if a.startswith("--re-")] == [flag]
+
+    def test_campaign_run_argv_no_jumper_answer_appends_no_flag(self, tmp_path):
+        """Which the child, with no terminal, refuses (exit 3) rather than guess."""
+        argv = launch.campaign_run_argv(tmp_path / "s.toml", tmp_path, head_up=True)
+        assert not [a for a in argv if a.startswith("--re-")]
+
+    def test_campaign_run_argv_jumper_flag_parses_in_the_child_cli(self, tmp_path):
+        from softae.tools.campaign import build_parser
+
+        argv = launch.campaign_run_argv(tmp_path / "s.toml", tmp_path, head_up=True,
+                                        re_tied=True)
+        args = build_parser().parse_args(argv[2:])
+        assert (args.re_tied, args.re_untied) == (True, False)
+
 
 class TestSpecFile:
     def test_the_launched_spec_is_written_beside_the_project(self, tmp_path):

@@ -120,11 +120,13 @@ def session(monkeypatch, capsys):
     declines.
     """
     log: list[tuple[str, str]] = []
-    replies = {"head": "y", "temp": "", "confirm": "n", "stock": "y"}
+    replies = {"head": "y", "jumper": "n", "temp": "", "confirm": "n", "stock": "y"}
 
     def _kind(prompt: str) -> str:
         if "dispenser head" in prompt:
             return "head"
+        if "Is RE tied to CE" in prompt:
+            return "jumper"
         if "Measurement temperature" in prompt:
             return "temp"
         if "Start anyway" in prompt:
@@ -181,7 +183,7 @@ def test_campaign_run_flag_no_terminal_value_reaches_page_run_and_pin(
     monkeypatch.setattr("builtins.input", _never)
     project_dir = tmp_path / "proj"
     rc = cli.main(["run", str(campaign_spec), "--mock", "--yes", "--head-up",
-                   "--measure-temp-c", "30", "--project", str(project_dir)])
+                   "--re-untied", "--measure-temp-c", "30", "--project", str(project_dir)])
     out = capsys.readouterr().out
     assert rc == cli.EXIT_OK, out
     assert "using 30 C (flag; nothing asked)" in out
@@ -202,7 +204,7 @@ def test_campaign_run_no_flag_no_terminal_file_value_runs(
     """The control for the flag: with nothing given, the file's 25 C runs."""
     monkeypatch.setattr("sys.stdin", None)
     rc = cli.main(["run", str(campaign_spec), "--mock", "--yes", "--head-up",
-                   "--project", str(tmp_path / "proj")])
+                   "--re-untied", "--project", str(tmp_path / "proj")])
     out = capsys.readouterr().out
     assert rc == cli.EXIT_OK, out
     assert "using 25 C (file; nothing asked)" in out and "baseline: T 25 °C" in out
@@ -216,7 +218,7 @@ def test_campaign_run_terminal_prompt_after_head_before_page_and_confirm(
     rc = cli.main(["run", str(campaign_spec), "--mock", "--project", str(tmp_path / "p")])
     assert rc == cli.EXIT_DECLINED
     asks = [a for a in _asks(log) if a != "stock"]
-    assert asks == ["head", "temp", "final"]
+    assert asks == ["head", "jumper", "temp", "final"]
     assert "Measurement temperature" not in _out_before(log, "head")
     before_temp = _out_before(log, "temp")
     assert "stage reading" in before_temp and "FINAL CHECK" not in before_temp
@@ -237,7 +239,7 @@ def test_campaign_run_flag_refused_exit_usage_nothing_started(
     monkeypatch.setattr("sys.stdin", None)
     project_dir = tmp_path / "proj"
     rc = cli.main(["run", str(campaign_spec), "--mock", "--yes", "--head-up",
-                   "--measure-temp-c", "500", "--project", str(project_dir)])
+                   "--re-untied", "--measure-temp-c", "500", "--project", str(project_dir)])
     assert rc == cli.EXIT_USAGE
     assert "outside the rig's setpoint limits" in capsys.readouterr().out
     assert not list(project_dir.rglob("events.jsonl"))
@@ -337,7 +339,7 @@ def test_campaign_resume_changed_temperature_proceeds_warns_and_pins_flag(
     project_dir = tmp_path / "proj"
     _real_checkpoint(project_dir, planned_spec, ran_at=28.0, pinned=28.0)
     rc = cli.main(["resume", str(planned_spec), "--mock", "--yes", "--head-up",
-                   "--measure-temp-c", "30", "--project", str(project_dir)])
+                   "--re-untied", "--measure-temp-c", "30", "--project", str(project_dir)])
     out = capsys.readouterr().out
     assert rc == cli.EXIT_OK, out
     assert _PLAN_WARNING in out
@@ -353,7 +355,7 @@ def test_campaign_resume_at_pinned_temperature_no_warning_pins_resumed_pin(
     project_dir = tmp_path / "proj"
     _real_checkpoint(project_dir, planned_spec, ran_at=28.0, pinned=28.0)
     rc = cli.main(["resume", str(planned_spec), "--mock", "--yes", "--head-up",
-                   "--project", str(project_dir)])
+                   "--re-untied", "--project", str(project_dir)])
     out = capsys.readouterr().out
     assert rc == cli.EXIT_OK, out
     assert "using 28 C (resumed-pin; nothing asked)" in out and _PLAN_WARNING not in out
@@ -368,7 +370,7 @@ def test_campaign_resume_earlier_run_unpinned_file_value_no_warning(
     project_dir = tmp_path / "proj"
     _real_checkpoint(project_dir, planned_spec, ran_at=25.0, pinned=None)
     rc = cli.main(["resume", str(planned_spec), "--mock", "--yes", "--head-up",
-                   "--project", str(project_dir)])
+                   "--re-untied", "--project", str(project_dir)])
     out = capsys.readouterr().out
     assert rc == cli.EXIT_OK, out
     assert "no `measurement_temp_pinned` found" in out
@@ -461,7 +463,7 @@ def test_adopt_terminal_prompt_precedes_plan_head_and_confirm(
         dead = make_interrupted_run(store, spec)
     rc = adopt_cli.main(["run", str(spec_path), "--project", str(project), "--run", dead])
     assert rc == adopt_cli.EXIT_DECLINED
-    assert _asks(log) == ["temp", "head", "confirm"]
+    assert _asks(log) == ["temp", "head", "jumper", "confirm"]
     assert "Adopt run " not in _out_before(log, "temp")
     assert "Conditions: equilibrate (31 °C" in _out_before(log, "head")
 
@@ -512,7 +514,8 @@ def test_handcast_measure_flag_page_and_both_runs_pinned(
         tmp_path, chemistry, hc_project, fake_settle, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", None)
     rc = handcast_cli.main(["measure", str(_sheet(tmp_path)), "--project", str(hc_project),
-                            "--mock", "--yes", "--head-up", "--measure-temp-c", "30"])
+                            "--mock", "--yes", "--head-up", "--re-untied",
+                            "--measure-temp-c", "30"])
     out = capsys.readouterr().out
     assert rc == handcast_cli.EXIT_OK, out
     assert out.index("Measurement temperature") < out.index("Hand cast ")
@@ -555,13 +558,14 @@ def test_handcast_read_default_is_run_as_pin(
     monkeypatch.setattr("sys.stdin", None)
     sheet = _sheet(tmp_path)
     assert handcast_cli.main(["measure", str(sheet), "--project", str(hc_project), "--mock",
-                              "--yes", "--head-up", "--measure-temp-c", "30"]) == \
+                              "--yes", "--head-up", "--re-untied",
+                              "--measure-temp-c", "30"]) == \
         handcast_cli.EXIT_FAILED
     run_a = _hc_runs(hc_project)[HANDCAST_MODE][0]["run_id"]
     monkeypatch.setattr(MockTempController, "connect", original)
     capsys.readouterr()
     rc = handcast_cli.main(["read", str(sheet), "--project", str(hc_project), "--run", run_a,
-                            "--mock", "--yes", "--head-up"])
+                            "--mock", "--yes", "--head-up", "--re-untied"])
     out = capsys.readouterr().out
     assert rc == handcast_cli.EXIT_OK, out
     assert "using 30 C (resumed-pin; nothing asked)" in out
@@ -580,7 +584,7 @@ def test_handcast_terminal_prompt_precedes_page_head_and_confirm(
     rc = handcast_cli.main(["measure", str(_sheet(tmp_path)), "--project", str(hc_project),
                             "--mock"])
     assert rc == handcast_cli.EXIT_DECLINED
-    assert _asks(log) == ["temp", "head", "final"]
+    assert _asks(log) == ["temp", "head", "jumper", "final"]
     assert "Hand cast " not in _out_before(log, "temp")
     assert "conditions equilibrate (30 °C" in _out_before(log, "head")
     assert _hc_runs(hc_project) == {}

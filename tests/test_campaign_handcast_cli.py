@@ -65,7 +65,7 @@ def _sheet(tmp_path, **kw):
 
 def _measure(sheet, project, *extra) -> int:
     return cli.main(["measure", str(sheet), "--project", str(project), "--mock", "--yes",
-                     "--head-up", *extra])
+                     "--head-up", "--re-untied", *extra])
 
 
 def _runs(project) -> dict[str, list[dict]]:
@@ -242,7 +242,7 @@ def test_read_after_failed_cooldown_completes(tmp_path, chemistry, project, fake
     run_a = _runs(project)[HANDCAST_MODE][0]["run_id"]
     monkeypatch.setattr(MockTempController, "connect", original)
     rc = cli.main(["read", str(sheet), "--project", str(project), "--run", run_a,
-                   "--mock", "--yes", "--head-up"])
+                   "--mock", "--yes", "--head-up", "--re-untied"])
     assert rc == cli.EXIT_OK, capsys.readouterr()
     statuses = sorted(r["status"] for r in _runs(project)[adopt.ADOPT_MODE])
     assert statuses == ["done", "error"]

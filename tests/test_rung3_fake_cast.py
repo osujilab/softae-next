@@ -183,12 +183,13 @@ def _fast_spec(tmp_path: Path, **over: Any) -> Path:
 
 
 def _run(tmp_path: Path, monkeypatch, *, spec: Path | None = None,
-         channels: str | None = None,
-         thickness_um: float = NOMINAL_UM) -> dict[str, Any]:
+         channels: str | None = None, thickness_um: float = NOMINAL_UM,
+         jumper: str | None = "--re-untied") -> dict[str, Any]:
     """Install this module's two patches, snapshot them, then run the harness.
 
     The snapshot is taken AFTER the patches, which is the point: what the harness
-    must put back is what it found, not what the repository ships.
+    must put back is what it found, not what the repository ships. *jumper* is
+    the RE-to-CE answer passed through (``None``: no flag at all).
     """
     built = _install_mock_factory(monkeypatch)
     _install_fast_dwells(monkeypatch)
@@ -196,6 +197,8 @@ def _run(tmp_path: Path, monkeypatch, *, spec: Path | None = None,
     project = tmp_path / "project"
     argv = [str(spec or _fast_spec(tmp_path)), "--project", str(project),
             "--thickness-um", str(thickness_um), "--mock", "-y"]
+    if jumper is not None:
+        argv.append(jumper)
     if channels is not None:
         argv += ["--channels", channels]
     return {"code": harness.main(argv), "project": project, "built": built,
@@ -500,9 +503,56 @@ def test_a_busy_rig_is_reported_as_busy_and_still_restores_both_patches(
 
     code = harness.main([
         str(_fast_spec(tmp_path)), "--project", str(tmp_path / "project"),
-        "--thickness-um", str(NOMINAL_UM), "-y",
+        "--thickness-um", str(NOMINAL_UM), "-y", "--re-untied",
     ])
     assert code == campaign.EXIT_BUSY
     assert built == [], "the refusal must return before any manager is built"
     assert "NOT STARTING" in capsys.readouterr().out
     _assert_restored(originals)
+
+
+# ── the RE-to-CE jumper: the operator's answer, forwarded, never supplied ─────
+
+@pytest.mark.parametrize("given", [["--re-tied"], ["--re-untied"], []])
+def test_harness_jumper_flag_forwarded_only_when_given(tmp_path, monkeypatch, given):
+    """The wrapper passes the campaign CLI exactly the jumper flag it was given,
+    and none when it was given none — it never answers for the operator."""
+    from softae.tools import campaign
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(campaign, "main", lambda argv: seen.append(list(argv)) or 0)
+    outcome = _run(tmp_path, monkeypatch, jumper=given[0] if given else None)
+
+    assert outcome["code"] == 0 and len(seen) == 1
+    assert [a for a in seen[0] if a.startswith("--re-")] == given
+    _assert_restored(outcome["originals"])
+
+
+def test_harness_no_jumper_flag_no_terminal_declines_before_campaign(
+    tmp_path, monkeypatch, capsys
+):
+    """No flag and no terminal: the real campaign CLI declines (exit 3) and the
+    campaign coroutine is never entered, so no run is recorded."""
+    import io
+
+    from softae.core import autonomous_wiring
+    from softae.core.data_store import DataStore
+    from softae.tools import campaign
+
+    entered: list = []
+    monkeypatch.setattr(autonomous_wiring, "run_autonomous_campaign",
+                        lambda *a, **k: entered.append(a))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))     # isatty() is False
+
+    outcome = _run(tmp_path, monkeypatch, jumper=None)
+
+    assert outcome["code"] == campaign.EXIT_DECLINED == 3
+    assert outcome["built"], "premise: the CLI got as far as building the manager"
+    assert entered == []
+    assert "RE-to-CE jumper state unknown" in capsys.readouterr().out
+    store = DataStore(outcome["project"])
+    try:
+        assert store.query_runs() == []
+    finally:
+        store.close()
+    _assert_restored(outcome["originals"])

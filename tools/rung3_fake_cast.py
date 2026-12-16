@@ -32,6 +32,16 @@ locality is load-bearing precisely so a monkeypatch applied beforehand is seen.
 This module patches those two module attributes, calls `campaign.main(...)`, and
 restores both in a `finally`. `campaign.py` itself is never edited.
 
+THE RE-TO-CE JUMPER IS THE OPERATOR'S ANSWER, NOT THIS WRAPPER'S
+-----------------------------------------------------------------
+`campaign run` asks "Is RE tied to CE (jumper on)?" and records the answer on
+every spectrum (spec: `docs/SubAgent docs/launch_jumper_question_spec.md`). This
+wrapper never supplies it: ``--re-tied`` / ``--re-untied`` here are the campaign
+CLI's own flags and are forwarded only when given. With neither, the campaign
+asks at a terminal and, without one, declines (exit 3) before it connects.
+
+    python tools/rung3_fake_cast.py SPEC --project DIR --thickness-um 200 --re-untied
+
 The dispense goes inert because `AsyncLiquidHandler` resolves its
 sub-instruments through ``self.manager.get(name)`` at CALL time, not at
 construction: `single_drop_simul` and `precondition_flush` are catalog tasks on
@@ -319,10 +329,14 @@ def main(argv: list[str] | None = None) -> int:
                              "'mock' subfolder or another directory.")
     parser.add_argument("--yes", "-y", action="store_true",
                         help="pass -y through to the campaign CLI.")
+    from softae.tools import campaign
+
+    # The campaign CLI's own pair, forwarded only when given (see the docstring).
+    campaign.add_jumper_flags(parser)
     args = parser.parse_args(argv)
 
     from softae.core.campaign_spec_io import SpecLoadError, load_campaign_spec
-    from softae.tools import campaign
+    from softae.core.launch_jumper import flag_value
 
     requested = _parse_channels(args.channels)
     try:
@@ -372,6 +386,9 @@ def main(argv: list[str] | None = None) -> int:
                 return campaign.EXIT_BUSY
 
         argv_out = ["run", args.spec, "--project", args.project, "--head-up"]
+        jumper = flag_value(args.re_tied, args.re_untied)
+        if jumper is not None:
+            argv_out.append(jumper)
         if args.yes:
             argv_out.append("-y")
         if args.mock:

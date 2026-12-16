@@ -86,6 +86,7 @@ from softae.core.formulation import (
     solve_formulation,
 )
 from softae.core.geometry import well_capacity_uL
+from softae.core.launch_jumper import RE_UNTIED, require_label
 from softae.core.measurement_spec import (
     LEGACY_UNSET,
     MeasurementSpec,
@@ -2080,6 +2081,53 @@ def _stamp_sample_uuids(
     wf.teardown = [_stamp(s) for s in wf.teardown]
 
 
+def step_re_connection(tags: Mapping[str, Any] | None) -> str:
+    """The ``re_connection`` a measurement step's tags carry; the film-closed loop
+    (:data:`~softae.core.launch_jumper.RE_UNTIED`) when they carry none — the label
+    ``router.py`` stores for an untagged sample, so the row and the analysis agree."""
+    return str((tags or {}).get("re_connection") or RE_UNTIED)
+
+
+def _stamp_re_connection(wf: Workflow | None, re_connection: str | None) -> Workflow | None:
+    """Tag *wf*'s measurement steps with the launch's RE-jumper answer; return *wf*.
+
+    Only the steps the workflow's :data:`_MEASUREMENT_TAGS_KEY` index names — the
+    ones ``router.py`` records and the extractors read — and the index is refreshed
+    so both see the tag. ``None`` (no question was asked) touches nothing, so a
+    caller that passes no answer runs exactly the workflow it ran before. Rebuilds
+    the step lists, as :func:`_stamp_sample_uuids` does, for the same reason.
+
+    With a label, a workflow carrying no index, or an index naming a step the
+    workflow does not have, is logged (``re_connection_untagged``): that step's
+    row would be stored as the untied default, not as the answer given.
+    """
+    if wf is None or re_connection is None:
+        return wf
+    index = (wf.metadata or {}).get(_MEASUREMENT_TAGS_KEY)
+    if index is None:
+        logger.warning("re_connection_untagged", workflow=wf.name,
+                       re_connection=re_connection, reason="no measurement index")
+        return wf
+    names = set(index)
+    # The index keys resolved names; a loop step resolves to `<name>__iter<i>`.
+    bases = {n.split("__iter")[0] for n in names}
+
+    def _stamp(step: WorkflowStep) -> WorkflowStep:
+        return step.with_tags(re_connection=re_connection) if step.name in bases else step
+
+    wf.setup = [_stamp(s) for s in wf.setup]
+    wf.loop_steps = [_stamp(s) for s in wf.loop_steps]
+    wf.teardown = [_stamp(s) for s in wf.teardown]
+    resolved = [s for s in wf.resolve_steps() if s.name in names]
+    missing = sorted(names - {s.name for s in resolved})
+    if missing:
+        logger.warning("re_connection_untagged", workflow=wf.name, steps=missing,
+                       re_connection=re_connection, reason="indexed step not in workflow")
+    wf.metadata = {**wf.metadata, _MEASUREMENT_TAGS_KEY: {
+        s.name: dict(s.tags) for s in resolved}}
+    return wf
+
+
 def _measurement_step_tags(
     wf: Workflow, measure_by_channel: dict[int, WorkflowStep] | None
 ) -> dict[str, dict[str, str]]:
@@ -2308,9 +2356,12 @@ def settle_round_fits(
     regime: Any = None,
     cell_capacitance_for: Callable[[int], float | None] | None = None,
     z_max_ohm: float | None = None,
+    re_connection: str = RE_UNTIED,
 ) -> list["RoundFit"]:
     """The criterion's tracked quantity per channel, one round — **always one
     entry per channel**.
+
+    *re_connection* is the launch's RE-jumper label, the one the round's rows carry.
 
     *z_max_ohm* is the instrument ceiling (:func:`settle_z_max_ohm`). Given, every
     round with a spectrum carries its finite-point count and how many of those
@@ -2357,7 +2408,7 @@ def settle_round_fits(
         if film_route and raw is not None:
             film = _film_round_fit(int(channel), _spectrum_report_from_raw(
                 raw, channel=int(channel), thickness_um=thickness, engine="gated",
-                regime=regime, cell_capacitance=c_cell))
+                regime=regime, cell_capacitance=c_cell, re_connection=re_connection))
             if film is not None:
                 out.append(replace(film, **ceiling))
                 continue
@@ -2381,7 +2432,8 @@ def settle_round_fits(
                   _spectrum_report_from_raw(raw, channel=int(channel),
                                             thickness_um=thickness,
                                             engine="legacy", regime=regime,
-                                            cell_capacitance=c_cell))
+                                            cell_capacitance=c_cell,
+                                            re_connection=re_connection))
         sigma = _report_sigma(report)
         # The tool path's own three-way split (`eis_validate_hold._round_fit`), reused
         # rather than re-spelled: a sweep that never happened and a fit that did not
@@ -3539,7 +3591,8 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
                          thickness_um: float | None = None,
                          kind: str | None = None,
                          regime: Any = None,
-                         cell_capacitance: float | None = None) -> Any:
+                         cell_capacitance: float | None = None,
+                         re_connection: str = RE_UNTIED) -> Any:
     """The trial metric for one EIS step result, or None if unusable.
 
     mean |Z| (a float) under a volume campaign; under a σ campaign, whatever
@@ -3605,7 +3658,8 @@ def _scalar_from_eis_raw(raw: Any, *, channel: int = 0,
     # *would* have returned, so the two can be compared over a real campaign before
     # anything is flipped — the same observe-before-acting posture as [purge] actuate.
     sigma = _sigma_from_eis_raw(raw, channel=channel, thickness_um=thickness_um,
-                                regime=regime, cell_capacitance=cell_capacitance)
+                                regime=regime, cell_capacitance=cell_capacitance,
+                                re_connection=re_connection)
     if _trial_objective_kind(kind, has_thickness=thickness_um is not None) == "sigma":
         # No thickness under a σ campaign means *unmeasured*, never mean |Z|: handing
         # a maximiser an impedance for one channel would score the worst conductor in
@@ -3636,7 +3690,8 @@ def _told_sigma(objective: Any) -> Any:
 def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
                         thickness_um: float | None = None,
                         regime: Any = None,
-                        cell_capacitance: float | None = None) -> Any:
+                        cell_capacitance: float | None = None,
+                        re_connection: str = RE_UNTIED) -> Any:
     """σ for one EIS step result: a ``SigmaObservation``, or ``None``.
 
     Three answers, read off :func:`~softae.analysis.eis.observation.sigma_observation`
@@ -3673,7 +3728,8 @@ def _sigma_from_eis_raw(raw: Any, *, channel: int = 0,
     Never raises: a broken analysis path must not discard a measurement.
     """
     report = _spectrum_report_from_raw(raw, channel=channel, thickness_um=thickness_um,
-                                       regime=regime, cell_capacitance=cell_capacitance)
+                                       regime=regime, cell_capacitance=cell_capacitance,
+                                       re_connection=re_connection)
     if report is None:
         return None
     from softae.analysis.eis.observation import VALUE, sigma_observation
@@ -3717,7 +3773,8 @@ def _spectrum_report_from_raw(raw: Any, *, channel: int = 0,
                               thickness_um: float | None = None,
                               engine: str | None = None,
                               regime: Any = None,
-                              cell_capacitance: float | None = None) -> Any | None:
+                              cell_capacitance: float | None = None,
+                              re_connection: str = RE_UNTIED) -> Any | None:
     """One EIS step result → a ``SpectrumReport``, or ``None`` if it cannot be built.
 
     **The single raw → physics hop on the campaign path.** σ and R₁ come out of
@@ -3741,6 +3798,10 @@ def _spectrum_report_from_raw(raw: Any, *, channel: int = 0,
     call. ``None`` is *unmeasured*: the B route then reports ``c_cell_unmeasured``,
     never a value against a default band. The engine does no DB I/O for it.
 
+    ``re_connection`` is the launch's RE-jumper answer (``launch_jumper``): the cell
+    constant and the analysis both get it. The default is the film-closed loop,
+    which is what every caller that does not ask gets, as before the question.
+
     Never raises: a broken analysis path must not discard a measurement.
     """
     try:
@@ -3760,7 +3821,7 @@ def _spectrum_report_from_raw(raw: Any, *, channel: int = 0,
         um, method = _thickness_parts(thickness_um)
         cell = cell_constant_for_sample(
             **({f"{method}_um": um} if method != "unavailable" else {}),
-            re_connection="bridged_by_sample")
+            re_connection=re_connection)
 
         # The rig cast this film across the coplanar gap itself, so material spanning
         # the stripes is a fact of the workflow rather than a guess — and the RE stripe
@@ -3800,7 +3861,7 @@ def _spectrum_report_from_raw(raw: Any, *, channel: int = 0,
         # that equality is coincidence — two defaults in two modules that nothing keeps
         # in step, so naming ours here means the settle gate and the objective cannot
         # silently start fitting different circuits the day either default moves.
-        return analyze_spectrum(eis, cell=cell, re_connection="bridged_by_sample",
+        return analyze_spectrum(eis, cell=cell, re_connection=re_connection,
                                 model_name=SETTLE_CIRCUIT_MODEL, engine=engine,
                                 regime=regime, cell_capacitance=cell_capacitance)
     except Exception:
@@ -3943,7 +4004,8 @@ def eis_impedance_objective(
     for name, channel, raw in measured:
         value = _scalar_from_eis_raw(
             raw, channel=channel, thickness_um=thickness[name], kind=settled,
-            regime=regime, cell_capacitance=_c_cell(cell_capacitance_for, channel))
+            regime=regime, cell_capacitance=_c_cell(cell_capacitance_for, channel),
+            re_connection=step_re_connection((step_tags or {}).get(name)))
         if value is None:
             continue
         if hasattr(value, "counts_as_measured") and not value.counts_as_measured:
@@ -4043,22 +4105,23 @@ def eis_impedance_objective_for_channel(
     counted as measured — comes back as its ``SigmaObservation`` (see
     :func:`_sigma_from_eis_raw`), never coerced.
     """
+    raw, chosen_tags = None, None
     if step_tags is None:
         raw = step_results.get(measure_step_name(channel))
     else:
-        raw = None
         want = str(channel)
         for name, candidate in step_results.items():
             tags = step_tags.get(name)
             if is_primary_measurement(tags) and str(tags.get("channel")) == want:
-                raw = candidate
+                raw, chosen_tags = candidate, tags
                 break
     if raw is None:
         return None
     thickness = thickness_for(channel) if thickness_for is not None else None
     scalar = _scalar_from_eis_raw(raw, channel=channel, thickness_um=thickness,
                                   kind=kind, regime=regime,
-                                  cell_capacitance=_c_cell(cell_capacitance_for, channel))
+                                  cell_capacitance=_c_cell(cell_capacitance_for, channel),
+                                  re_connection=step_re_connection(chosen_tags))
     if scalar is None or hasattr(scalar, "counts_as_measured"):
         return scalar
     return float(scalar)
@@ -4287,8 +4350,15 @@ async def run_autonomous_campaign(
     resume: bool = False,
     heartbeat_s: float | None = None,
     conditions_poll_s: float | None = None,
+    re_connection: str | None = None,
 ) -> CampaignResult:
     """Wire and drive a full autonomous campaign, headlessly.
+
+    ``re_connection`` is the launch's RE-jumper answer
+    (:mod:`softae.core.launch_jumper`): every trial, confirmation, settle-round and
+    production measurement step is tagged with it, so ``router.py`` stores it, and
+    the settle fits and the objective analyse under it. ``None`` — no question was
+    asked — tags nothing, and every row is ``bridged_by_sample`` exactly as before.
 
     Any of ``manager`` / ``data_store`` may be supplied by the caller (e.g. to
     share a live session or inspect the DB afterwards); when omitted, a mock
@@ -4334,6 +4404,8 @@ async def run_autonomous_campaign(
     from softae.core.campaign_spec_io import check_thickness_binding
 
     check_thickness_binding(spec)
+    # And a jumper label from outside the two the launch question can give.
+    require_label(re_connection)
     # And a fifth: a full board (operator ruling 2026-12-09). Asked here only when
     # no handler can answer FRESH — the headless default, and the CLI's — so the
     # refusal costs no run row and this function issues no abort park (the CLI's
@@ -4806,6 +4878,9 @@ async def run_autonomous_campaign(
         trial_step_tags: dict[str, dict[str, str]] = {}
 
         def _reindex_step_tags(wf: Workflow) -> Workflow:
+            # Every trial builder returns through here, so the jumper tag lands on
+            # every trial measurement before the index the extractors read is taken.
+            _stamp_re_connection(wf, re_connection)
             trial_step_tags.clear()
             trial_step_tags.update(wf.metadata.get(_MEASUREMENT_TAGS_KEY) or {})
             return wf
@@ -5115,7 +5190,8 @@ async def run_autonomous_campaign(
             process (a workflow that nests another is unaffected), and the outer
             executor has already returned by the time this runs.
             """
-            wf = build_confirmation_workflow(spec, channel, attempt)
+            wf = _stamp_re_connection(
+                build_confirmation_workflow(spec, channel, attempt), re_connection)
             if wf is None:
                 return None
             from softae.workflows.workflow_executor import WorkflowExecutor
@@ -5251,7 +5327,9 @@ async def run_autonomous_campaign(
             round_channels: list[int], round_index: int
         ) -> dict[int, Any]:
             """One round: re-read every channel in scope. No cast, no new well."""
-            wf = build_settle_round_workflow(spec, round_channels, round_index)
+            wf = _stamp_re_connection(
+                build_settle_round_workflow(spec, round_channels, round_index),
+                re_connection)
             if wf is None:
                 return {}
             from softae.core.data_store import _now_iso
@@ -5417,7 +5495,7 @@ async def run_autonomous_campaign(
                 fits_from=lambda raws: watch_basis(settle_round_fits(
                     raws, round_channels, thickness_for=_thickness_for,
                     regime=_regime, cell_capacitance_for=_c_cell_for,
-                    z_max_ohm=z_max)),
+                    z_max_ohm=z_max, re_connection=re_connection or RE_UNTIED)),
                 r1_bound_ohms=settle_r1_bound_ohms(),
                 rh_for_round=_settle_round_rh,
                 on_round=_on_settle_round,
@@ -5444,7 +5522,8 @@ async def run_autonomous_campaign(
                     executor=WorkflowExecutor(manager, data_store=data_store,
                                               run_id=run_id),
                     sample_uuid_by_channel=trial_sample_uuids,
-                    extra_tags_by_channel=settle_tags_by_channel)
+                    extra_tags_by_channel=settle_tags_by_channel,
+                    re_connection=re_connection)
             except Exception as exc:
                 # A read that RAISES is a failed read, and gets the same answer as
                 # one that returns `None` — per channel, labelled, below. Letting

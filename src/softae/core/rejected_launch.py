@@ -80,8 +80,9 @@ class PreservedLaunch:
                 "",
                 "Or run it from a terminal without the GUI, once the rig is free:",
                 f"    {self.command}",
-                "(`run` asks for the dispenser-head position; answer it up front "
-                "with --head-up or --head-down.)",
+                "(`run` asks for the dispenser-head position and the RE-to-CE "
+                "jumper; answer them up front with --head-up or --head-down, and "
+                "--re-tied or --re-untied.)",
             ]
         elif self.completeness is not None and not self.completeness.complete:
             lines += [

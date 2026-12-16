@@ -133,6 +133,7 @@ def campaign_run_argv(
     *,
     mock: bool = False,
     head_up: bool | None = None,
+    re_tied: bool | None = None,
 ) -> list[str]:
     """The child's argv, in the form ``softae-campaign`` actually parses.
 
@@ -144,15 +145,22 @@ def campaign_run_argv(
 
     ``--yes`` is not optional. The child's stdin is ``DEVNULL``, so every prompt
     ``softae-campaign run`` would otherwise raise — the projection approval, the
-    head question — resolves to a refusal, and the campaign would exit before it
-    connected. The prompts the flag skips are the ones this window has already
-    asked (:meth:`~softae.gui.tabs._autonomous_run.AutonomousRunMixin._preflight_projection_ok`,
+    head question, the RE jumper question — resolves to a refusal, and the campaign
+    would exit before it connected. The prompts the flag skips are the ones this
+    window has already asked
+    (:meth:`~softae.gui.tabs._autonomous_run.AutonomousRunMixin._preflight_projection_ok`,
     :meth:`~softae.gui.tabs._autonomous_run.AutonomousRunMixin._verify_head_position`).
 
     *head_up* is passed through for the same reason and must be genuinely known:
     the loop drives the head with **conditional** commands, so a guess costs one
     wrong flip. ``None`` produces no flag, which the child refuses to start on —
     which is the correct outcome, loudly, rather than a guess.
+
+    *re_tied* is the operator's answer to "Is RE tied to CE (jumper on)?", asked by
+    this window after its head gate (``--re-tied`` / ``--re-untied``). It is stamped
+    on every spectrum the child records, so the same rule holds: ``None`` produces
+    no flag, and the child, which has no terminal to ask on, refuses to start
+    (exit 3) rather than assume either state.
 
     Under *mock* the child's ``--project`` is ``<project_dir>/mock``: the window's
     store is the production store, which ``softae-campaign run --mock`` refuses.
@@ -167,6 +175,10 @@ def campaign_run_argv(
         argv.append("--mock")
     if head_up is not None:
         argv.append("--head-up" if head_up else "--head-down")
+    if re_tied is not None:
+        from softae.core.launch_jumper import FLAG_TIED, FLAG_UNTIED
+
+        argv.append(FLAG_TIED if re_tied else FLAG_UNTIED)
     return argv
 
 

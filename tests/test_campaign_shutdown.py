@@ -405,7 +405,7 @@ def _run_cli(tmp_path: Path, monkeypatch, fake_campaign) -> int:
     monkeypatch.setattr(
         "softae.core.autonomous_wiring.run_autonomous_campaign", fake_campaign)
     return cli.main(["run", _spec_file(tmp_path), "--mock", "--yes", "--head-up",
-                     "--project", str(tmp_path / "proj")])
+                     "--re-untied", "--project", str(tmp_path / "proj")])
 
 
 class TestExitCode:

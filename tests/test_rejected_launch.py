@@ -107,6 +107,8 @@ class TestTheCommandIsEarned:
                                        now=WHEN)
         assert "--head-up" not in out.command and "--head-down" not in out.command
         assert "--head-up" in out.describe()      # said, rather than guessed
+        assert "--re-untied" not in out.command   # the jumper, likewise unasked
+        assert "--re-tied or --re-untied" in out.describe()
 
     def test_preserve_emits_head_flag_when_the_position_is_known(self, tmp_path):
         out = preserve_rejected_launch(project_dir=tmp_path, spec=_plain_spec(),
