@@ -226,6 +226,7 @@ graph TD
     HC_CLI["tools.campaign_handcast (softae-campaign-handcast)"]
     LTEMP[core.launch_temperature]
     HEADLINE[core.head_line]
+    LJUMP[core.launch_jumper]
     RSUM_CLI -- exit codes --> CAMP_CLI
     ADOPT --> AUTOWIRE
     ADOPT --> ADOPT_PLAN
@@ -258,6 +259,14 @@ graph TD
     HEADLINE -. lazy .-> RIG
     LTEMP -. lazy .-> HW
     LTEMP -. lazy .-> RIG
+    AUTOWIRE --> LJUMP
+    ADOPT --> LJUMP
+    CAMP_CLI -. lazy .-> LJUMP
+    ADOPT_CLI -. lazy .-> LJUMP
+    JQ -. lazy .-> LJUMP
+    GUI_TABS -. lazy .-> LJUMP
+    LJUMP --> POLICY
+    LJUMP -. lazy .-> BB_WF
 ```
 
 **Commissioning and board baseline (added 2026-12-03).** The diagram's other nodes are package families; this cluster goes down to individual modules because the 2026-12-03 split (`76c3d56`) is a module-level structure. Edges come from the `import` statements. Notes:
@@ -302,11 +311,12 @@ graph TD
 
 **Run summary (2026-12-11, landed in `39fade9`).** Reads a finished campaign run's stored records and writes `run_summary.md` / `run_summary.csv` beside the raw data; no DataStore write. `core.run_summary` collects and writes (`write_run_summary_safely` is the hook entry, never raises `Exception`), `core.run_summary_sources` holds the read-only readers, `core.run_summary_render` the Markdown/CSV formatting. Both campaign finish paths call it as the last statement of their outer `finally`, after the rig claim is released; `tools.run_summary` is the regeneration CLI and shares the exit codes of `tools.campaign`. The catalog gains an optional `Chemical.label` (`core.formulation`), which the render step reads for composition column headers. Edges checked against the `import` statements in the working tree: the two finish paths import `write_run_summary_safely` at module load and call it from the `finally`; `run_summary_render` imports `RunSummary` / `WellSummary` for type checking only (no runtime edge back) and `core.composition_axes._slug`; `core.formulation` is imported lazily.
 
-**Campaign launch, adoption and hand cast (2026-12-10 to 2026-12-15; landed in `7041d77`, `24b81a6`, `fe1f700`, `f1305ec` and `71f0ebf`).** Edges checked against the `import` statements at `71f0ebf`; solid edges are module-load imports, dotted `lazy` edges imports inside functions.
+**Campaign launch, adoption and hand cast (2026-12-10 to 2026-12-16; landed in `7041d77`, `24b81a6`, `fe1f700`, `f1305ec`, `71f0ebf` and `01aef8c`).** Edges checked against the `import` statements at `01aef8c`; solid edges are module-load imports, dotted `lazy` edges imports inside functions.
 
 - `core.campaign_adopt` settles and reads the cast wells of an interrupted run on `core.autonomous_wiring`'s settle machinery; `core.campaign_adopt_plan` is its planning half (`plan_adoption`). `tools.campaign_adopt` is the command line (`plan`, `run`; no console script, run as `python -m softae.tools.campaign_adopt`) and reuses `tools.campaign`'s exit codes, head registration and `--measure-temp-c` flag rather than repeating them.
 - Hand cast: `core.handcast_sheet` loads and validates a cast sheet, with compositions from `core.handcast_composition`; `core.campaign_handcast_plan` plans the registration run and its Final Check; `core.campaign_handcast` registers the wells and reads them through `core.campaign_adopt`; `core.campaign_handcast_anneal` holds the anneal core. `tools.campaign_handcast` imports helpers from both `tools.campaign_adopt` and `tools.campaign`, so the three command-line modules form a one-way chain: `campaign_handcast` to `campaign_adopt` to `campaign`.
 - `core.head_line` (drive the dispenser-head line low before the head question) and `core.launch_temperature` (read the stage and choose the measurement setpoint) import `core.hardware_safety` and `core.run_lock` lazily, which skip them on a real rig that is not armed or is held by another process. `drivers.async_syringe` imports only the event name `PRIME_EVENT` from `core.head_line`; `gui.app` (lazily) and `gui.widgets.head_check_dialog` call the prime.
+- `core.launch_jumper` (`01aef8c`) asks whether RE is tied to CE, takes `--re-tied` / `--re-untied` in place of the prompt, records the answer as the `re_connection_declared` event and supplies the `re_connection` label stamped on every spectrum. `core.autonomous_wiring` and `core.campaign_adopt` import it at module load; `tools.campaign`, `tools.campaign_adopt`, `gui.widgets.jumper_question` and `gui.tabs._campaign_handover` lazily, as do `core.final_check` (the Reference electrode section) and `gui.campaign_launch`, which are not nodes. It imports `analysis.eis.policy` (`RE_STATES`) at module load and `workflows.board_baseline` lazily.
 - Not drawn: imports of modules that are not nodes (for example `core.campaign_events`, `core.campaign_spec_io`, `core.run_plan`, `core.anneal_override`); the command-line modules' `core.project_arg` imports (as for `tools.campaign` above); and the remaining lazy imports of these modules (for example `core.run_lock`, `core.shutdown`, `core.data_store`, `drivers.factory`, `workflows.*`, `core.formulation`).
 
 ## Workflow Execution Flowchart (DAG-Tier Executor)
