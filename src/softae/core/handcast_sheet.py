@@ -1,8 +1,9 @@
 """The hand-cast sheet: wells cast by hand, read back into the system's own chemistry.
 
 ``docs/SubAgent docs/handcast_adopt_spec.md`` §4 (rulings 2026-12-14). One TOML file
-carries the cast (``[handcast]``), an optional operator anneal (``[handcast.anneal]``),
-the solutions as parts of catalog stocks (``[solutions.<key>]``), the wells
+carries the cast (``[handcast]``), an optional operator anneal (``[handcast.anneal]``)
+OR the campaign that cures the board (``[handcast.cure]``, never both), the
+solutions as parts of catalog stocks (``[solutions.<key>]``), the wells
 (``[[wells]]``) and an embedded campaign spec (``[spec]``). The campaign loader refuses
 the file as a whole (``handcast`` is not a spec field), so it cannot be launched as a
 campaign by mistake.
@@ -96,6 +97,9 @@ class HandcastSheet:
     solutions: dict[str, SheetSolution]
     wells: tuple[SheetWell, ...]
     spec: Any
+    #: ``[handcast.cure] campaign``: the campaign that cures this board (single-read
+    #: spec §2.3). Exclusive with :attr:`anneal`; the run id is passed in (``--with-run``).
+    cure_campaign: str | None = None
 
     @property
     def electrodes(self) -> list[int]:
@@ -155,6 +159,13 @@ def _anneal(block: Any) -> AnnealReport | None:
         hold_ended_at=_text(block.get("hold_ended_at")), note=str(block.get("note", "")))
 
 
+def _cure(block: Any) -> str | None:
+    """``[handcast.cure] campaign``; ``""`` for a block that names none (a refusal)."""
+    if block is None:
+        return None
+    return str(block.get("campaign", "")).strip() if isinstance(block, dict) else ""
+
+
 def _text(value: Any) -> str:
     """A TOML datetime (unquoted) or a string, as text; ``""`` when absent."""
     if isinstance(value, datetime):
@@ -201,7 +212,7 @@ def load_sheet(path: str | Path) -> HandcastSheet:
         cast_ended_at=_text(head.get("cast_ended_at")),
         tolerance_pct=float(head.get("target_tolerance_pct", 2.0)),
         anneal=_anneal(head.get("anneal")), solutions=solutions, wells=sheet_wells,
-        spec=spec)
+        spec=spec, cure_campaign=_cure(head.get("cure")))
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -274,6 +285,11 @@ def validate_sheet(sheet: HandcastSheet, *, now: datetime | None = None,
         out.append("[handcast] cast_started_at is after cast_ended_at")
     if sheet.anneal is not None:
         _validate_anneal(sheet.anneal, start, setpoint_limits, now, out)
+    if sheet.cure_campaign is not None and sheet.anneal is not None:
+        out.append("[handcast.cure] and [handcast.anneal] are both present: the board is "
+                   "cured once, by the campaign or by hand — keep one")
+    if sheet.cure_campaign == "":
+        out.append("[handcast.cure] names no campaign (campaign = \"<campaign name>\")")
     out += _validate_wells(sheet)
     return out
 

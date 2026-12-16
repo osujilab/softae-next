@@ -46,6 +46,12 @@ from softae.core.autonomous_wiring import (
     settle_z_max_ohm,
     step_re_connection,
 )
+from softae.core.campaign_adopt_control import (
+    ABORTED_STATUS,
+    AdoptionAborted,
+    AdoptionControl,
+    active_control,
+)
 from softae.core.campaign_adopt_plan import (
     ADOPT_MODE,
     ADOPTED_FROM_EVENT,
@@ -61,6 +67,7 @@ from softae.core.campaign_adopt_plan import (
     parse_utc,
     plan_adoption,
 )
+from softae.core.campaign_adopt_sources import thickness_lookup
 from softae.core.campaign_events import open_conditions_publisher, open_narrator
 from softae.core.launch_jumper import require_label
 from softae.core.run_summary import write_run_summary_safely
@@ -69,8 +76,8 @@ __all__ = [  # the plan half's public names, then the run half's
     "ADOPT_MODE", "ADOPTED_FROM_EVENT", "ANNEAL_DEVIATION_EVENT", "ANNEAL_SOURCE_OPERATOR",
     "ANNEAL_SOURCE_UNKNOWN", "AdoptedWell", "AdoptionPlan", "AdoptionRefused", "AnnealRecord",
     "adoption_record", "measure_conditions", "parse_utc", "plan_adoption",
-    "ADOPTION_SIDECAR", "EXTRACTION_FAILED_EVENT", "AdoptionResult", "ConditionsNotReached",
-    "run_adoption", "settle_clock",
+    "ADOPTION_SIDECAR", "EXTRACTION_FAILED_EVENT", "AdoptionAborted", "AdoptionControl",
+    "AdoptionResult", "ConditionsNotReached", "run_adoption", "settle_clock",
 ]
 
 logger = structlog.get_logger(__name__)
@@ -136,13 +143,19 @@ class _Emitter:
 
 
 async def _run_workflow(manager: Any, data_store: Any, run_id: str, wf: Any) -> dict[str, Any]:
+    """Run *wf*; the run's control (if one is active) reaches its executor.
+
+    The control comes from :func:`active_control`, not a parameter: this
+    four-argument signature is the seam tests replace.
+    """
     from softae.workflows.workflow_executor import WorkflowExecutor
 
     captured: dict[str, Any] = {}
     executor = WorkflowExecutor(manager, data_store=data_store, run_id=run_id)
     executor.on_step_complete = (
         lambda step, idx, total, result, *_: captured.update({step.name: result}))
-    await executor.run(wf)
+    with active_control().attached(executor):
+        await executor.run(wf)
     return captured
 
 
@@ -151,7 +164,8 @@ class ConditionsNotReached(RuntimeError):
 
 
 async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
-                                data_store: Any, run_id: str, emit: Callable) -> None:
+                                data_store: Any, run_id: str, emit: Callable,
+                                control: AdoptionControl | None = None) -> None:
     """A6, first half: pick up the cool-down and the humidity, and WAIT for both.
 
     The steps are :meth:`PhaseSetpoints.establish_steps`, the call the deposition
@@ -167,6 +181,8 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
     A cool-down the wait *held* (:data:`COOLDOWN_HELD`, within 5 °C above target) is
     the campaign's rule too and is not a miss: conditions are established
     off-nominal, and ``conditions_established`` says so with both setpoints.
+
+    An operator abort that cut a wait is reported as the abort, not as a miss.
     """
     import time
 
@@ -174,10 +190,12 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
     from softae.drivers.async_temp_controller import COOLDOWN_HELD
     from softae.workflows.workflow_model import Workflow
 
+    control = control or active_control()
     cond = plan.conditions
     if cond is None:
         emit("conditions_not_driven")
         return
+    await control.gate("conditions")
     before = read_environment(manager)
     emit("conditions_approach_started", condition=cond.name,
          temp_setpoint_C=cond.temp_setpoint_C, rh_setpoint_pct=cond.rh_setpoint_pct,
@@ -195,10 +213,13 @@ async def _establish_conditions(plan: AdoptionPlan, spec: Any, *, manager: Any,
     try:
         results = await _run_workflow(manager, data_store, run_id, wf)
     except Exception as exc:
+        if control.abort_requested:
+            raise control.aborted_error("conditions") from exc
         emit("conditions_approach_failed", condition=cond.name,
              waited_s=round(time.monotonic() - t0, 1),
              error=f"{type(exc).__name__}: {exc}")
         raise ConditionsNotReached(f"{cond.label()}: {exc}") from exc
+    control.check("conditions")           # a wait the abort cut returned False
     waited = round(time.monotonic() - t0, 1)
     after = read_environment(manager)
     temp_waits = [s.name for s in steps
@@ -223,23 +244,33 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
                            manager: Any, data_store: Any, run_id: str, emit: Callable,
                            sleep: Any = None, now: Any = None,
                            settle_exclude: frozenset[int] = frozenset(),
+                           control: AdoptionControl | None = None,
                            ) -> tuple[Any, dict[int, Any]]:
     """A6 second half + A7. MIRRORS ``_equilibrate`` minus the loop bookkeeping.
 
     *settle_exclude* channels are measured every round and in the production read,
     but their fits never reach the settle gate, which names them ``reference``
     (Q11, hand-cast reference wells; F6 S2).
+
+    *control* (§2.5b) gates each round and the read, cuts a sleep on abort, and
+    takes its paused seconds off the settle clock; ``settle.json`` records them as
+    ``paused_s`` when there were any.
     """
+    import asyncio
+    import time
+
     from softae.analysis.equilibration import round_rh_median
     from softae.core.data_store import _now_iso
     from softae.core.production_read import take_production_read
     from softae.workflows.workflow_executor import WorkflowExecutor
 
+    control = control or active_control()
     channels = plan.channels
     uuids = plan.sample_uuid_by_channel
     window: dict[int, tuple[str, str]] = {}
 
     async def _round(i: int) -> dict[int, Any]:         # MIRRORS _settle_round
+        await control.gate("settle_round", i)
         wf = _stamp_re_connection(build_settle_round_workflow(spec, channels, i),
                                   analysis.re_connection)
         if wf is None:
@@ -248,6 +279,10 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         started = _now_iso()
         try:
             captured = await _run_workflow(manager, data_store, run_id, wf)
+        except Exception as exc:
+            if control.abort_requested:
+                raise control.aborted_error("settle_round") from exc
+            raise
         finally:
             window[int(i)] = (started, _now_iso())
         return {ch: captured.get(settle_step_name(ch, i)) for ch in channels}
@@ -263,6 +298,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
 
     watch = SettleBasisWatch(lambda **kw: emit("settle_basis_changed", **kw))
     z_max = settle_z_max_ohm()
+    base_sleep = sleep or asyncio.sleep
+    paused_before = control.paused_s()
     outcome, last_raws = await drive_settle_phase(
         plan.settle, channels=channels, measure_round=_round,
         fits_from=lambda raws: watch(settle_round_fits(
@@ -274,19 +311,28 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         on_round=lambda i, check: emit(
             "settle_round", channels=list(channels), round=i, judged=check is not None,
             **(asdict(check) if check is not None else {})),
-        sleep=sleep, now=now, reference_channels=sorted(settle_exclude))
+        sleep=lambda s: control.sleep(base_sleep, s),
+        now=control.unpaused(now or time.monotonic),
+        reference_channels=sorted(settle_exclude))
+    paused_s = round(control.paused_s() - paused_before, 1)
 
     tags = settle_relay_tags(outcome, channels, reference_channels=sorted(settle_exclude))
+    await control.gate("production_read")
     try:
-        raws = await take_production_read(
-            spec, channels, measurement=plan.production_measurement,
-            executor=WorkflowExecutor(manager, data_store=data_store, run_id=run_id),
-            sample_uuid_by_channel=uuids, extra_tags_by_channel=tags,
-            re_connection=analysis.re_connection)
+        with control.attached(WorkflowExecutor(manager, data_store=data_store,
+                                               run_id=run_id)) as executor:
+            raws = await take_production_read(
+                spec, channels, measurement=plan.production_measurement,
+                executor=executor, sample_uuid_by_channel=uuids,
+                extra_tags_by_channel=tags, re_connection=analysis.re_connection)
     except Exception as exc:
+        if control.abort_requested:
+            raise control.aborted_error("production_read") from exc
         raws = {}
         emit("production_read_failed", channels=list(channels),
              error=f"{type(exc).__name__}: {exc}")
+    control.check("production_read")       # an abort during the last well
+    control.end()
     for ch in channels:                                 # MIRRORS the labelled fallback
         if raws.get(ch) is None and last_raws.get(ch) is not None:
             raws[ch] = last_raws[ch]
@@ -294,6 +340,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     payload = {"channels": list(channels), **outcome.as_dict()}   # MIRRORS _record_settle
     if settle_exclude:
         payload["settle_excluded_references"] = sorted(settle_exclude)
+    if paused_s > 0:
+        payload["paused_s"] = paused_s
     emit("settle_verdict", **payload)
     try:
         (data_store.run_dir(run_id) / "settle.json").write_text(
@@ -376,7 +424,9 @@ def _start_run(spec: Any, plan: AdoptionPlan, data_store: Any) -> str:
         pcb_name=resolve_pcb(spec.pcb_name)[0], eis_preset=spec.measurement.preset,
         campaign=spec.name, config_hash=config_hash,
         annotation=json.dumps({"adopted_from": record["adopted_from"],
-                               "anneal": record["anneal"]}, default=str))
+                               "anneal": record["anneal"],
+                               **({"sources": [s["run_id"] for s in record["sources"]]}
+                                  if "sources" in record else {})}, default=str))
     try:
         (data_store.run_dir(run_id) / ADOPTION_SIDECAR).write_text(
             json.dumps(record, indent=2, default=str), encoding="utf-8")
@@ -397,10 +447,10 @@ def _open_run(spec: Any, plan: AdoptionPlan, *, manager: Any, data_store: Any,
         retitle_run_lock(what=what, log_path=str(run_dir))
     emit.narrator = open_narrator(run_dir)
     emit("run_started", run_id=run_id, spec=spec.name, mode=ADOPT_MODE)
-    emit(ADOPTED_FROM_EVENT, **{k: v for k, v in adoption_record(plan).items()
-                                if k != "anneal"})
-    if plan.anneal is not None:
-        emit(ANNEAL_DEVIATION_EVENT, **plan.anneal.as_event(plan.dead_run_id))
+    record = adoption_record(plan)
+    emit(ADOPTED_FROM_EVENT, **{k: v for k, v in record.items() if k != "anneal"})
+    if record["anneal"] is not None:
+        emit(ANNEAL_DEVIATION_EVENT, **record["anneal"])
     if emit.narrator is not None:
         emit.narrator.start_heartbeat()
     conditions_pub = open_conditions_publisher(run_dir, manager=manager)
@@ -421,18 +471,20 @@ def _resolve_analysis(spec: Any, plan: AdoptionPlan, data_store: Any,
     emit("regime_settings", regime_aware=regime.enabled, regime_b=regime.regime_b)
     c_cell = CellCapacitanceLookup(data_store, plan.channels, emit=emit)
     c_cell.resolve()
-    thickness_for = make_thickness_lookup(data_store, plan.dead_run_id)   # A8
+    thickness_for, runs = thickness_lookup(               # A8, per source (S5)
+        plan, lambda run: make_thickness_lookup(data_store, run))
     direction, kind = resolve_direction(spec)
     emit("objective_resolved", objective=kind, direction=direction,
-         thickness_run_id=plan.dead_run_id)
+         thickness_run_id=plan.dead_run_id,
+         **({"thickness_run_ids": runs} if len(runs) > 1 else {}))
     return _Analysis(thickness_for=thickness_for, regime=regime, c_cell=c_cell,
                      objective=modality.objective(kind), kind=kind,
                      re_connection=re_connection)
 
 
 def _park_on_abort(manager: Any, spec: Any, run_id: str, data_store: Any,
-                   emit: Callable, exc: BaseException) -> None:
-    """MIRRORS ``run_autonomous_campaign``'s catch-all park, then closes an open row ``error``.
+                   emit: Callable, exc: BaseException, status: str = "error") -> None:
+    """MIRRORS ``run_autonomous_campaign``'s catch-all park, then closes an open row *status*.
 
     Never raises.
     """
@@ -458,7 +510,7 @@ def _park_on_abort(manager: Any, spec: Any, run_id: str, data_store: Any,
     finally:
         try:
             if run_id and not (data_store.run_outcome(run_id) or {}).get("finished", True):
-                data_store.finish_run(run_id, "error")
+                data_store.finish_run(run_id, status)
         except Exception:
             logger.warning("adopt_finalize_failed", run_id=run_id, exc_info=True)
 
@@ -474,6 +526,7 @@ async def run_adoption(
     now: Any = None,
     settle_exclude: frozenset[int] = frozenset(),
     re_connection: str | None = None,
+    control: AdoptionControl | None = None,
 ) -> AdoptionResult:
     """A3-A9 on a CONNECTED manager. Refuses a plan with refusals before writing.
 
@@ -491,7 +544,15 @@ async def run_adoption(
     *re_connection* is the launch's RE-jumper label (``launch_jumper``): tagged on
     every settle-round and production step and used in their analysis. ``None``
     tags nothing, and every row is ``bridged_by_sample`` as before.
+
+    Operator control (§2.5b): the run polls its ``control.json`` like a campaign
+    (:mod:`~softae.core.campaign_adopt_control`). An abort parks as above but closes
+    the row ``aborted``, emits ``run_finished`` and raises :class:`AdoptionAborted`
+    carrying ``run_id`` and ``adopted_from`` for the caller's recovery line.
+    *control* lets a caller pass one in (already paused, say); ``None`` makes one.
     """
+    import time
+
     if not plan.ok:
         raise AdoptionRefused("; ".join(plan.refusals))
     try:
@@ -504,6 +565,9 @@ async def run_adoption(
                               "names channel(s) this adoption does not read")
 
     emit = _Emitter(on_event)
+    control = control or AdoptionControl()
+    control.clock = now or time.monotonic       # the settle's clock, paused time and all
+    active = control.activate()                 # reaches every _run_workflow executor
     conditions_pub = None
     run_id: str | None = None
     rig_claim = ExitStack()
@@ -514,12 +578,14 @@ async def run_adoption(
         temp.run_id, temp.data_store, temp.on_event = run_id, data_store, _temp_event
         conditions_pub = _open_run(spec, plan, manager=manager, data_store=data_store,
                                    run_id=run_id, emit=emit, rig_claim=rig_claim)
+        control.open(data_store.run_dir(run_id), emit=emit, manager=manager)
         analysis = _resolve_analysis(spec, plan, data_store, emit, re_connection)
         await _establish_conditions(plan, spec, manager=manager, data_store=data_store,
-                                    run_id=run_id, emit=emit)
+                                    run_id=run_id, emit=emit, control=control)
         outcome, raws = await _settle_and_read(
             plan, spec, analysis, manager=manager, data_store=data_store, run_id=run_id,
-            emit=emit, sleep=sleep, now=now, settle_exclude=settle_exclude)
+            emit=emit, sleep=sleep, now=now, settle_exclude=settle_exclude,
+            control=control)
 
         result = AdoptionResult(run_id=run_id, status="done", settle=outcome.as_dict())
         for well in plan.wells:                          # A8 + A9
@@ -533,9 +599,22 @@ async def run_adoption(
              n_wells=len(plan.wells), n_measured=result.n_measured)
         return result
     except BaseException as exc:
-        _park_on_abort(manager, spec, run_id or "", data_store, emit, exc)
-        raise
+        aborted = control.abort_requested and isinstance(exc, Exception)
+        control.release_hold_flags()             # before the park: AutonomousLoop._run
+        _park_on_abort(manager, spec, run_id or "", data_store, emit, exc,
+                       status=ABORTED_STATUS if aborted else "error")
+        if not aborted:
+            raise
+        error = exc if isinstance(exc, AdoptionAborted) else control.aborted_error()
+        error.run_id, error.adopted_from = run_id, plan.dead_run_id
+        emit("run_finished", run_id=run_id, status=ABORTED_STATUS, stage=error.stage,
+             reason=error.reason, n_wells=len(plan.wells), n_measured=0)
+        if error is exc:
+            raise
+        raise error from exc
     finally:
+        await control.aclose()                   # first: no request reaches a finished run
+        control.deactivate(active)
         if conditions_pub is not None:
             await conditions_pub.aclose()
         if getattr(temp, "on_event", None) is _temp_event:

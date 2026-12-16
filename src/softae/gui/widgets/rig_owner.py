@@ -56,12 +56,16 @@ from __future__ import annotations
 
 from typing import Any
 
+from softae.core.campaign_discovery import KIND_NOUNS, parse_run_claim
+
 #: The Init tab's word for "a different process holds the rig". Shared so the two
 #: renderings cannot drift into two vocabularies.
 OCCUPIED = "OCCUPIED"
 
 #: ``what`` prefix a campaign stamps on the lock (see ``run_lock`` D8). The rest
-#: is ``<campaign name>:<run id>``.
+#: is ``<campaign name>:<run id>``. Kept as an alias for callers that name it;
+#: identity is now :func:`~softae.core.campaign_discovery.parse_run_claim`, which
+#: also accepts the adoption, hand-cast and chain kinds.
 CAMPAIGN_PREFIX = "campaign:"
 
 #: The word for "*this window* opened none of the sessions it can see". Distinct
@@ -148,6 +152,9 @@ def owner_status_line(
     if identity is None:
         return f"{OCCUPIED} — {owner_line(rig_lock)}"
     name = identity[0] or "campaign"
+    noun = run_noun(rig_lock)
+    if noun != "campaign":
+        name = f"{name} ({noun})"
     if not phase:
         return f"{name} · waiting for the first heartbeat — See Monitoring tab"
     return f"{name} · {phase} · {_age(phase_age_s)} — See Monitoring tab"
@@ -174,7 +181,7 @@ def attached_owner_line(
     degenerate case — something holds the rig and publishes no identity — and is
     rendered as "another process" rather than invented into a campaign.
     """
-    line = f"{ATTACHED} — {_holder_phrase(campaign)} owns the rig"
+    line = f"{ATTACHED} — {_holder_phrase(campaign, rig_lock)} owns the rig"
     return line if rig_lock is None else f"{line}: {owner_line(rig_lock)}"
 
 
@@ -219,27 +226,42 @@ def attached_connect_refusal(
     )
 
 
-def _holder_phrase(campaign: tuple[str, str] | None) -> str:
-    """``campaign 'x' (run y)``, or ``another process`` when no identity was published."""
+def _holder_phrase(campaign: tuple[str, str] | None, rig_lock: Any = None) -> str:
+    """``campaign 'x' (run y)``, or ``another process`` when no identity was published.
+
+    The word is the lock's kind when *rig_lock* is given (``hand-cast read 'x'``,
+    ruled Q16); without a lock there is no kind to read, and ``campaign`` stays.
+    """
     if not campaign:
         return "another process"
     name, run_id = campaign
-    return f"campaign '{name}' (run {run_id})" if run_id else f"campaign '{name}'"
+    noun = run_noun(rig_lock)
+    return f"{noun} '{name}' (run {run_id})" if run_id else f"{noun} '{name}'"
+
+
+def run_noun(rig_lock: Any) -> str:
+    """The holder's kind as the operator reads it; ``"campaign"`` if it has none.
+
+    ``"campaign"`` for no lock too: the callers that pass none are rendering a
+    launch decision's ``(name, run_id)``, which predates the kind and was always
+    called a campaign.
+    """
+    claim = parse_run_claim(getattr(rig_lock, "what", "")) if rig_lock is not None else None
+    return KIND_NOUNS[claim.kind] if claim else "campaign"
 
 
 def campaign_identity(rig_lock: Any) -> tuple[str, str] | None:
-    """``(campaign name, run id)`` if *rig_lock* is a campaign's, else ``None``.
+    """``(name, run id)`` if *rig_lock* is a controllable run's, else ``None``.
 
     The lock's ``what`` is the discovery channel: a campaign stamps
-    ``campaign:<name>:<run_id>`` on it, so reading ownership and identifying the
-    run are one file read rather than a registry. A workflow-scoped lock (the
-    executor's ``workflow '<name>'``) has no campaign identity and correctly
-    returns ``None`` — an HT sequence is not a campaign and must not be labelled
-    as one.
+    ``campaign:<name>:<run_id>`` on it — and an adoption read, a hand-cast read
+    and the chain stamp their own kinds in the same grammar — so reading
+    ownership and identifying the run are one file read rather than a registry.
+    The parse is :func:`~softae.core.campaign_discovery.parse_run_claim`, the one
+    discovery uses, so this and the Pause/Abort target cannot disagree. A
+    workflow-scoped lock (the executor's ``workflow '<name>'``) has no identity
+    and correctly returns ``None`` — an HT sequence is not a campaign and must
+    not be labelled as one.
     """
-    what = getattr(rig_lock, "what", "") or ""
-    if not what.startswith(CAMPAIGN_PREFIX):
-        return None
-    rest = what[len(CAMPAIGN_PREFIX):]
-    name, _, run_id = rest.partition(":")
-    return name, run_id
+    claim = parse_run_claim(getattr(rig_lock, "what", ""))
+    return None if claim is None else (claim.name, claim.run_id)

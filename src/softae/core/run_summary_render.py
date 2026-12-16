@@ -158,13 +158,29 @@ def _row(cells: list[str]) -> str:
     return "| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |"
 
 
+def param_value(summary: "RunSummary", well: "WellSummary", key: str) -> Any:
+    """*well*'s value for a rendered *key*: its own key, or the first alias it carries."""
+    for name in summary.aliases.get(key, (key,)):
+        if name in well.params:
+            return well.params[name]
+    return None
+
+
+def has_method(summary: "RunSummary") -> bool:
+    """The Method column renders only for a multi-source read (single-source unchanged)."""
+    return any(w.method for w in summary.wells)
+
+
 def table_lines(summary: "RunSummary") -> list[str]:
-    heads = ["Well", *(summary.headers[k] for k in summary.param_keys), "Conductivity (S/cm)",
+    method = has_method(summary)
+    heads = ["Well", *(["Method"] if method else []),
+             *(summary.headers[k] for k in summary.param_keys), "Conductivity (S/cm)",
              "Kind", "Above instrument ceiling?"]
     lines = [_row(heads), "|" + "---|" * len(heads)]
     for w in summary.wells:
-        lines.append(_row([w.well, *(format_composition(k, w.params.get(k))
-                                     for k in summary.param_keys),
+        lines.append(_row([w.well, *([w.method or DASH] if method else []),
+                           *(format_composition(k, param_value(summary, w, k))
+                             for k in summary.param_keys),
                            format_sigma(w.reported, w.kind), kind_label(w.kind),
                            ceiling_cell(w)]))
     return lines
@@ -249,13 +265,53 @@ def run_notes(wells: list["WellSummary"], settle: list[dict], adoption: dict | N
     if actual is not None and spec is not None and round(actual) != round(spec):
         notes.append(f"Anneal deviation: {actual:.0f} s actual hold vs {spec:.0f} s spec "
                      f"({anneal.get('source', 'unstated source')}).")
-    if adoption and adoption.get("adopted_from"):
+    if adoption and adoption.get("sources"):
+        notes += source_notes(wells, adoption)
+    elif adoption and adoption.get("adopted_from"):
         notes.append(f"Adopted from `{adoption['adopted_from']}`.")
     cal = _calibration_note(observed)
     notes += [cal] if cal else []
     notes += [f"{f'Well {w.well}' if w.channel else w.well.capitalize()}: {n}."
               for w in wells for n in w.notes]
     return notes
+
+
+def source_notes(wells: list["WellSummary"], adoption: dict) -> list[str]:
+    """A multi-source read: who cast what, and the one cure every well shared."""
+    counts: dict[str, int] = {}
+    for w in wells:
+        counts[w.method] = counts.get(w.method, 0) + 1
+    parts = [f"`{s.get('run_id')}` ({s.get('method') or '?'}, "
+             f"{counts.get(s.get('method') or '', 0)})" for s in adoption["sources"]]
+    notes = ["Adopted from " + " and ".join(parts) + "."]
+    anneal = adoption.get("anneal") or {}
+    if not anneal:
+        return notes
+    held = anneal.get("actual_hold_s")
+    hold = "unknown" if held is None else f"{float(held):.0f} s"
+    target = anneal.get("target_C")
+    at = "" if target is None else f" at {float(target):g} °C"
+    text = (f"Anneal: campaign `{adoption.get('anneal_run_id')}`, hold {hold}{at} "
+            f"({anneal.get('source', 'unstated source')}), applies to all {len(wells)} wells")
+    hand = [w for w in adoption.get("wells") or [] if w.get("method") == "hand"]
+    starts = [t for t in (_utc_or_none(w.get("cast_started_at")) for w in hand) if t]
+    ends = [t for t in (_utc_or_none(w.get("cast_ended_at")) for w in hand) if t]
+    ramp = next((_utc_or_none(s.get("anneal_started_at")) for s in adoption["sources"]
+                 if s.get("anneal_started_at")), None)
+    if starts and ends:
+        text += (f"; hand wells cast {min(starts).strftime('%H:%M')}–"
+                 f"{max(ends).strftime('%H:%M')} UTC")
+        if ramp is not None:
+            lead = (ramp - max(ends)).total_seconds() / 60.0
+            text += f", {lead:.0f} min before the ramp"
+    return notes + [text + "."]
+
+
+def _utc_or_none(text: Any) -> datetime | None:
+    try:
+        return _utc(str(text)) if text else None
+    except ValueError:
+        return None
 
 
 def _cell(value: Any) -> str:
@@ -294,13 +350,16 @@ def csv_fields(well: "WellSummary", z_max_ohm: float | None) -> dict[str, Any]:
 def render_csv(summary: "RunSummary") -> str:
     """One row per well at full precision (``repr`` floats)."""
     keys = list(summary.param_keys)
+    method = has_method(summary)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow([*CSV_HEAD, *keys, *(f"{k}_label" for k in keys), *CSV_TAIL])
+    writer.writerow([*CSV_HEAD, *(["method"] if method else []), *keys,
+                     *(f"{k}_label" for k in keys), *CSV_TAIL])
     for w in summary.wells:
         row = csv_fields(w, summary.z_max_ohm)
         writer.writerow([_cell(w.well), _cell(w.iteration), _cell(w.sample_uuid),
-                         *(_cell(w.params.get(k)) for k in keys),
+                         *([_cell(w.method)] if method else []),
+                         *(_cell(param_value(summary, w, k)) for k in keys),
                          *(summary.headers[k] for k in keys),
                          *(_cell(row.get(name)) for name in CSV_TAIL)])
     return buf.getvalue()

@@ -868,3 +868,63 @@ class TestUncontrolledCampaign:
         # And it was refused, not obeyed: the campaign ran to completion.
         assert result.park_reason is None
         assert result.n_trials > 0
+
+
+# ── `softae-campaign control`: the note is the run kind's ────────────────────
+
+
+class TestControlCliNoteByKind:
+    """A read (adopt, hand-cast, the chain's read) keeps no checkpoint, so the CLI
+    must not tell its operator "the checkpoint is kept" on Abort (spec §2.5a)."""
+
+    @staticmethod
+    def _run_dir(tmp_path: Path, mode: "str | None") -> Path:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        payload = {"type": "run_started", "run_id": "r1", **({"mode": mode} if mode else {})}
+        (run_dir / "events.jsonl").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        return run_dir
+
+    @pytest.mark.parametrize("mode", ["campaign_adopt", "campaign_handcast"])
+    def test_control_cli_adopt_target_note_names_kind_latency(self, tmp_path, capsys, mode):
+        from argparse import Namespace
+
+        from softae.core.campaign_discovery import READ_LATENCY_NOTES
+        from softae.tools import campaign as campaign_cli
+
+        run_dir = self._run_dir(tmp_path, mode)
+        rc = campaign_cli._cmd_control(
+            Namespace(run_dir=str(run_dir), action="abort", reason=""))
+        out = capsys.readouterr().out
+        assert rc == campaign_cli.EXIT_OK
+        assert READ_LATENCY_NOTES["abort"] in out
+        assert "checkpoint is kept" not in out
+
+    def test_control_cli_campaign_run_dir_keeps_the_campaign_note(self, tmp_path, capsys):
+        from argparse import Namespace
+
+        from softae.core.campaign_discovery import ABORT_LATENCY_NOTE
+        from softae.tools import campaign as campaign_cli
+
+        run_dir = self._run_dir(tmp_path, None)
+        campaign_cli._cmd_control(Namespace(run_dir=str(run_dir), action="abort", reason=""))
+        assert ABORT_LATENCY_NOTE in capsys.readouterr().out
+
+    def test_control_cli_discovered_chain_target_prints_the_chain_note(
+            self, tmp_path, capsys, monkeypatch):
+        from argparse import Namespace
+
+        from softae.core import campaign_discovery
+        from softae.core.campaign_discovery import CHAIN_LATENCY_NOTES
+        from softae.core.run_lock import RunLock
+        from softae.tools import campaign as campaign_cli
+
+        lock = RunLock(pid=4321, what="campaign_handcast_chain:sheet:c1",
+                       started_at="2026-12-15T07:30:00+00:00", host="some-other-machine",
+                       log_path=str(tmp_path))
+        monkeypatch.setattr(campaign_discovery, "read_run_lock", lambda *a, **k: lock)
+        rc = campaign_cli._cmd_control(Namespace(run_dir=None, action="pause", reason=""))
+        out = capsys.readouterr().out
+        assert rc == campaign_cli.EXIT_OK, out
+        assert "   chain: campaign_handcast_chain:sheet:c1" in out
+        assert CHAIN_LATENCY_NOTES["pause"] in out

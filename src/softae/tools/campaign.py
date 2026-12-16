@@ -554,6 +554,32 @@ def _calibration_advisory(spec) -> None:
     print()
 
 
+# ── The launch page ──────────────────────────────────────────────────────────
+
+def campaign_launch_page(spec, manager, store, *, source: str, assume_yes: bool,
+                         re_connection: str | None = None, projection_store=None):
+    """Print the projection, the calibration advisory and the Final-Check; return the digest.
+
+    The one page ``run``, ``check`` and the hand-cast chain
+    (``softae-campaign-handcast run --campaign``) show, so none of them mirrors it.
+    ``None`` when a projected stock shortfall was not accepted (``run`` declines). A
+    ``PlanCompileError`` from the projection propagates: a named task the catalog
+    lacks is a refusal. *projection_store* is the store whose purge overrides the
+    projection bills (``run``: the run's; ``check``: none, the config's own).
+    Asks nothing else and confirms nothing: the caller judges the digest.
+    """
+    from softae.core.final_check import build_final_check, render_final_check
+
+    if not _project(spec, manager, assume_yes=assume_yes, store=projection_store):
+        return None
+    _calibration_advisory(spec)
+    digest = build_final_check(spec, data_store=store, source=source,
+                               task_catalog=_task_catalog_or_none(),
+                               re_connection=re_connection)
+    print(render_final_check(digest))
+    return digest
+
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 def _cmd_check(args) -> int:
@@ -573,8 +599,6 @@ def _cmd_check(args) -> int:
     # Attached here too, so `check` projects the run that `run` would perform
     # rather than a purge-free variant of it.
     _attach_purge(manager, None)
-    _project(spec, manager, assume_yes=True, store=None)
-    _calibration_advisory(spec)
 
     from softae.core.data_store import DataStore
 
@@ -595,12 +619,8 @@ def _cmd_check(args) -> int:
         # With no `--project` there is no store, and the digest says the board is
         # *unchecked* rather than clean — the absence is reported, not defaulted,
         # and it is a warning, so it does not move the code either.
-        from softae.core.final_check import build_final_check, render_final_check
-
-        digest = build_final_check(
-            spec, data_store=store, source=str(args.spec),
-            task_catalog=_task_catalog_or_none())
-        print(render_final_check(digest))
+        digest = campaign_launch_page(spec, manager, store, source=str(args.spec),
+                                      assume_yes=True)
 
         if store is not None:
             from softae.core.campaign_resume import describe_resume, load_resume_plan
@@ -755,9 +775,6 @@ def _cmd_run(args) -> int:
         if isinstance(chosen, int):
             return chosen
         spec, measure_temp = chosen
-        if not _project(spec, manager, assume_yes=args.yes, store=store):
-            return EXIT_DECLINED
-        _calibration_advisory(spec)
 
         # The last thing before anything connects: what the file intends, beside
         # what the bench holds. Sited here because the digest needs the store,
@@ -765,17 +782,12 @@ def _cmd_run(args) -> int:
         # safe rather than awkward: `finally: rig_claim.close()` hands it back on
         # this return, so a declined launch occupies the rig for the length of
         # one prompt and nothing else.
-        from softae.core.final_check import (
-            build_final_check,
-            confirm_final_check,
-            render_final_check,
-        )
+        from softae.core.final_check import confirm_final_check
 
-        _digest = build_final_check(
-            spec, data_store=store, source=str(args.spec),
-            task_catalog=_task_catalog_or_none(), re_connection=jumper.label)
-        print(render_final_check(_digest))
-        if not confirm_final_check(_digest, assume_yes=args.yes):
+        _digest = campaign_launch_page(spec, manager, store, source=str(args.spec),
+                                       assume_yes=args.yes, re_connection=jumper.label,
+                                       projection_store=store)
+        if _digest is None or not confirm_final_check(_digest, assume_yes=args.yes):
             return EXIT_DECLINED
 
         # Queried before anything connects so the operator is told early, but
@@ -919,18 +931,24 @@ def _cmd_control(args) -> int:
     whole reason the channel is a file: terminating the other process instead
     would be exactly the un-parked death this is here to avoid.
     """
-    from softae.core.campaign_discovery import CONTROL_LATENCY_NOTES
+    from softae.core.campaign_discovery import (
+        KIND_NOUNS,
+        find_running_campaign,
+        latency_notes,
+    )
     from softae.core.campaign_events import write_control_request
 
     run_dir = args.run_dir
+    kind = _run_dir_kind(run_dir) if run_dir else ""
     if not run_dir:
-        run_dir, detail = _running_campaign_run_dir()
+        target = find_running_campaign()
+        run_dir, detail, kind = target.run_dir, target.detail, target.kind
         if run_dir is None:
             print(f"No campaign to control: {detail}", file=sys.stderr)
             print("Pass --run-dir <project>/runs/<run_id> to name one explicitly.",
                   file=sys.stderr)
             return EXIT_USAGE
-        print(f"   campaign: {detail}", flush=True)
+        print(f"   {KIND_NOUNS.get(kind, 'campaign')}: {detail}", flush=True)
 
     import os
 
@@ -943,13 +961,32 @@ def _cmd_control(args) -> int:
     print(f"{args.action} requested (seq {request.seq}) -> "
           f"{run_dir}/control.json", flush=True)
     # Said plainly, because the latency is not uniform and promising that it is
-    # would be the wrong kind of reassurance (R3). One string per action, shared
-    # with the GUI's button tooltips: an operator must not be told two different
-    # things about what Pause guarantees depending on which surface they used.
-    note = CONTROL_LATENCY_NOTES.get(args.action)
+    # would be the wrong kind of reassurance (R3). One string per action and per
+    # run kind, shared with the GUI's button tooltips: an operator must not be told
+    # two different things about what Pause guarantees depending on which surface
+    # they used — nor be promised a checkpoint a read does not keep.
+    note = latency_notes(kind or "campaign").get(args.action)
     if note:
         print(f"   {note}", flush=True)
     return EXIT_OK
+
+
+def _run_dir_kind(run_dir: str) -> str:
+    """The controllable kind of an explicitly named run directory, ``""`` if unknown.
+
+    Read from the run's own ``run_started`` ``mode`` (adopt and hand-cast runs write
+    it); a campaign's carries none, and an unreadable transcript is unknown — both
+    fall back to the campaign's sentences, which is what ``--run-dir`` always printed.
+    """
+    from softae.core.campaign_discovery import CONTROLLABLE_KINDS
+    from softae.core.campaign_events import read_events
+
+    try:
+        events = read_events(run_dir)[0]
+    except Exception:  # noqa: BLE001 - unknown, not an error: the request still goes
+        return ""
+    mode = next((e.get("mode") for e in events if e.get("type") == "run_started"), None)
+    return mode if mode in CONTROLLABLE_KINDS else ""
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────

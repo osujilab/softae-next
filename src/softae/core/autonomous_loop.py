@@ -36,6 +36,10 @@ logger = structlog.get_logger(__name__)
 #: pass ``gate_timeout_s=None`` to opt back into waiting forever.
 DEFAULT_GATE_TIMEOUT_S = 3600.0
 
+#: ``doe_parameters.outcome`` of a well a cast-only plan closed (C1): cast and
+#: cured by design, never measured by this run, and not a failure.
+OUTCOME_CAST_ONLY = "cast_only"
+
 #: Outcomes of a campaign control request (:meth:`AutonomousLoop.pause`,
 #: :meth:`~AutonomousLoop.resume`, :meth:`~AutonomousLoop.abort`).
 #:
@@ -234,6 +238,7 @@ class AutonomousLoop:
         max_channel_retries: int = 1,
         park_after_failed_trials: int = 3,
         gate_timeout_s: float | None = DEFAULT_GATE_TIMEOUT_S,
+        cast_only: bool = False,
     ) -> None:
         if workflow_template is None and workflow_builder is None:
             raise ValueError(
@@ -313,6 +318,11 @@ class AutonomousLoop:
         self._consecutive_untold = 0
         self._park_reason: str | None = None
         self._gate_timeout_s = gate_timeout_s
+        # C1 (handcast_single_read_spec §2.1): the caller's plan has no MEASURE
+        # phase, so every well closes cast-only — no extraction, no tell, no
+        # failure count, no park. Decided by the plan's STRUCTURE, never by an
+        # absent observation: a measuring plan's unmeasured wells must still park.
+        self._cast_only = bool(cast_only)
 
         self._state = LoopState.IDLE
         self._pending_params: dict[str, Any] | None = None
@@ -363,6 +373,8 @@ class AutonomousLoop:
         # trace was a structlog warning, so a well that gave nothing was silent
         # in the run's durable record.
         self.on_trial_unmeasured: Callable[[dict[str, Any]], Any] | None = None
+        # C1: a well of a cast-only plan was closed (iteration, channel, params).
+        self.on_well_cast_only: Callable[[dict[str, Any]], Any] | None = None
         # D5/D4: a well was cast — fired from the deposit step itself, not at
         # round end, with (board, channel, iteration, params, sample_uuid,
         # confirmed). ``confirmed`` is False when the deposit step failed: the
@@ -921,6 +933,9 @@ class AutonomousLoop:
 
             # 4. ANALYZE
             self._set_state(LoopState.ANALYZING)
+            if self._cast_only:
+                self._close_cast_only(params, doe_id, None)
+                continue
             try:
                 objective = self._extract_objective(step_results)
             except Exception as exc:
@@ -1759,6 +1774,23 @@ class AutonomousLoop:
                 self.on_bound_streak(self._consecutive_untold,
                                      self._park_after_failed_trials)
 
+    def _close_cast_only(self, params: dict[str, Any], doe_id: Any,
+                         channel: int | None) -> None:
+        """C1: close a well of a plan with no MEASURE phase. Not a failure.
+
+        The DOE row stays (objective NULL) with ``outcome = "cast_only"``; nothing
+        is extracted or told and the failure streak is untouched, so a cast and
+        cure campaign ends at its budget instead of parking after three wells.
+        """
+        try:
+            self._data_store.update_doe_outcome(doe_id=doe_id, outcome=OUTCOME_CAST_ONLY)
+        except Exception:
+            logger.warning("doe_outcome_record_failed", doe_id=doe_id, exc_info=True)
+        iteration = self._iteration
+        self._advance_iteration()
+        self._notify("on_well_cast_only", {"iteration": iteration, "channel": channel,
+                                           "params": dict(params)})
+
     def _close_round(self, wells: Any) -> bool:
         """Close every well of a round, THEN act on a park or convergence (R8).
 
@@ -1774,6 +1806,9 @@ class AutonomousLoop:
         park_reason: str | None = None
         converged = False
         for params, doe_id, extract, channel in wells:
+            if self._cast_only:
+                self._close_cast_only(params, doe_id, channel)
+                continue
             try:
                 objective = extract()
             except Exception as exc:

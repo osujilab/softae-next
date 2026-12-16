@@ -24,8 +24,13 @@ from softae.core.handcast_sheet import (
 
 #: ``experiments.workflow_mode`` of run A (the registration run).
 HANDCAST_MODE = "campaign_handcast"
+#: Run A's event naming the campaign run that cured the board ({campaign, run_id}).
+CURED_BY_EVENT = "handcast_cured_by"
 ROUTE_MEASURE = "measure"
 ROUTE_RUN = "run"
+#: ``run <sheet> --campaign <spec>`` (single-read spec §2.4): the campaign casts and
+#: cures in-process, so the cure run id does not exist yet when this route is planned.
+ROUTE_CHAIN = "chain"
 #: The Final-Check sections that fit a hand cast (F15): no stock, no board allocation.
 FINAL_CHECK_SECTIONS = ("Sequence", "Environment & calibration")
 _NO_ANNEAL = ("no [handcast.anneal] block: the anneal is not stated and run B records "
@@ -52,6 +57,13 @@ class HandcastPlan:
     anneal_phase: Any = None
     anneal_steps: tuple[Any, ...] = ()
     rest_head: str | None = None
+    #: ``--with-run`` (single-read spec §2.3): the cast-only campaign run that cured
+    #: the board, planned as run B's extra source BEFORE run A registers anything.
+    with_run: str | None = None
+    anneal_ended_utc: str | None = None
+    extra: Any = None                  # campaign_adopt_sources.SourcePlan | None
+    cure_anneal: Any = None            # AnnealRecord | None
+    run_unknown: bool = False
 
     @property
     def ok(self) -> bool:
@@ -97,15 +109,30 @@ class HandcastPlan:
         if self.confound is not None:
             rows.append(f"   thickness layout (sample wells): r = "
                         f"{self.confound.correlation:+.3f}, {self.confound.verdict}")
+        if self.extra is not None:
+            rows.append(f"   {len(self.wells)} to register (hand), "
+                        f"{len(self.extra.wells)} adopted from campaign run "
+                        f"{self.extra.source.run_id} (rig):")
+            rows += [f"   {w.channel:>3} rig  {w.sample_uuid}  pred {w.predicted_thickness_um:.4g}"
+                     f"  {', '.join(f'{k}={v}' for k, v in w.params.items())}"
+                     for w in self.extra.wells]
         return rows
 
     def _run_a_lines(self) -> list[str]:
         if self.route != ROUTE_RUN:
             anneal = self.sheet.anneal
-            return ["Run A (registration): occupancy, formulations (no pump volumes), "
-                    "suggestion + well_cast events; NO anneal, NO motion, NO dispense",
-                    f"   anneal (operator-reported, NOT performed): "
-                    f"{anneal.describe() if anneal else 'not stated'}"]
+            lines = ["Run A (registration): occupancy, formulations (no pump volumes), "
+                     "suggestion + well_cast events; NO anneal, NO motion, NO dispense"]
+            if self.sheet.cure_campaign is None:
+                return lines + [f"   anneal (operator-reported, NOT performed): "
+                                f"{anneal.describe() if anneal else 'not stated'}"]
+            pending = ("(this chain's campaign run)" if self.route == ROUTE_CHAIN
+                       else "(not given)")
+            lines.append(f"   cured by campaign '{self.sheet.cure_campaign}' run "
+                         f"{self.with_run or pending} (event {CURED_BY_EVENT})")
+            if self.cure_anneal is not None:
+                lines.append("   " + self.cure_anneal.describe().replace("\n", "\n   "))
+            return lines
         rp, lines = self.anneal_phase, ["Run A (registration, then ANNEAL ON THE RIG): "
                                         "occupancy, formulations (no pump volumes), "
                                         "suggestion + well_cast events, then"]
@@ -168,13 +195,81 @@ def _board_refusals(sheet: HandcastSheet, data_store: Any, channels: list[int]) 
 
 def _route_refusals(sheet: HandcastSheet, route: str) -> tuple[list[str], list[str]]:
     if route == ROUTE_MEASURE:
-        return [], ([] if sheet.anneal else [_NO_ANNEAL])
+        return [], ([] if sheet.anneal or sheet.cure_campaign is not None else [_NO_ANNEAL])
+    if route == ROUTE_CHAIN:
+        return _chain_route_refusals(sheet), []
     if route != ROUTE_RUN:
-        return [f"unknown route {route!r} (expected {ROUTE_MEASURE!r} or {ROUTE_RUN!r})"], []
+        return [f"unknown route {route!r} (expected {ROUTE_MEASURE!r}, {ROUTE_RUN!r} "
+                f"or {ROUTE_CHAIN!r})"], []
     if sheet.anneal is not None:
         return ["the file declares a manual anneal ([handcast.anneal]); `run` would cure "
                 "the board a second time — use `measure` (ruling Q13)"], []
+    if sheet.cure_campaign is not None:
+        return [f"the file names its cure campaign ([handcast.cure] "
+                f"'{sheet.cure_campaign}'); `run`'s rig anneal would cure the board a "
+                "second time — give `--campaign <its spec.toml>` (the one-command chain), "
+                "or use `measure --with-run <campaign run>`"], []
     return [], []
+
+
+def _chain_route_refusals(sheet: HandcastSheet) -> list[str]:
+    """``run --campaign``: the sheet must name its cure campaign, and state no anneal."""
+    out = []
+    if sheet.anneal is not None:
+        out.append("the file declares a manual anneal ([handcast.anneal]) and --campaign "
+                   "cures the board too: one cure, stated once ([handcast.cure])")
+    if sheet.cure_campaign is None:
+        out.append("--campaign needs the sheet to name its cure campaign: add "
+                   "[handcast.cure] campaign = \"<the spec's name>\"")
+    return out
+
+
+def _cure_plan(sheet: HandcastSheet, data_store: Any, route: str, with_run: str | None,
+               ended_utc: str | None) -> tuple[dict[str, Any], list[str], list[str]]:
+    """§2.3: ``--with-run`` planned as run B's extra source, before run A exists.
+
+    ``(HandcastPlan fields, refusals, warnings)``. Writes nothing.
+    """
+    from softae.core.campaign_adopt_plan import already_measured_refusal
+    from softae.core.campaign_adopt_sources import cure_candidates, cure_record, plan_extra
+
+    if with_run is None:
+        out = []
+        if ended_utc:
+            out.append("--anneal-ended-utc corrects a campaign cure's MISSING hold end; it "
+                       "needs --with-run (a hand anneal's end is the sheet's)")
+        if sheet.cure_campaign and route == ROUTE_MEASURE:
+            found = cure_candidates(data_store, sheet.cure_campaign, sheet.board_id)
+            out.append(f"[handcast.cure] names campaign '{sheet.cure_campaign}': give "
+                       f"--with-run <run id> (runs of it on board {sheet.board_id}: "
+                       f"{found or 'none'})")
+        return {}, out, []
+    if route == ROUTE_RUN:
+        return {}, ["--with-run on the `run` route: its rig anneal would be a second "
+                    "cure — use `measure --with-run`"], []
+    fields: dict[str, Any] = {"with_run": with_run, "anneal_ended_utc": ended_utc}
+    refusals: list[str] = []
+    if not sheet.cure_campaign:
+        refusals.append("--with-run names a campaign cure, but the sheet has no "
+                        "[handcast.cure] block naming its campaign")
+    extra, more, unknown = plan_extra(sheet.spec, data_store, with_run)
+    refusals += more
+    if extra is None:
+        return {**fields, "run_unknown": unknown}, refusals, []
+    if sheet.cure_campaign and extra.source.campaign != sheet.cure_campaign:
+        refusals.append(f"--with-run {with_run} is a run of campaign "
+                        f"'{extra.source.campaign}', not '{sheet.cure_campaign}' "
+                        "([handcast.cure])")
+    clash = sorted(set(sheet.electrodes) & set(extra.source.channels))
+    if clash:
+        refusals.append(f"electrode(s) {clash} are both on the sheet and cast by campaign "
+                        f"run {with_run}")
+    refusals += already_measured_refusal(data_store, extra.occupancy_uuids)
+    record, cure_refusals, warnings = cure_record(
+        extra, hand_cast_ended_at=sheet.cast_ended_at, sheet_anneal=sheet.anneal is not None,
+        ended_utc=ended_utc, note=None)
+    return ({**fields, "extra": extra, "cure_anneal": record},
+            refusals + cure_refusals, warnings)
 
 
 def resolve_rest_head() -> str:
@@ -328,11 +423,14 @@ def handcast_final_check(spec: Any, data_store: Any, source: str | None = None,
 
 def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_MEASURE,
                   now: datetime | None = None, chem: Any = None,
-                  sols: Any = None, tasks: Any = None) -> HandcastPlan:
+                  sols: Any = None, tasks: Any = None, with_run: str | None = None,
+                  anneal_ended_utc: str | None = None) -> HandcastPlan:
     """H1-H4: everything ``measure`` or ``run`` would do, from the sheet and the store.
 
     **Writes nothing, opens nothing.** Every problem is a refusal on one page.
     *tasks* is the task catalog (loaded from ``data/tasks.toml`` when omitted).
+    *with_run* is the cast-only campaign run that cured the board (``[handcast.cure]``),
+    planned here as run B's extra source so a wrong id refuses before run A exists.
     """
     from softae.core.anneal_override import cure_setpoint_limits
     from softae.core.campaign_adopt_plan import measure_conditions
@@ -355,6 +453,10 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
         refusals += anneal_refusals
         warnings += anneal_warnings
     refusals += _board_refusals(sheet, data_store, sheet.electrodes)
+    cure, cure_refusals, cure_warnings = _cure_plan(sheet, data_store, route, with_run,
+                                                    anneal_ended_utc)
+    refusals += cure_refusals
+    warnings += cure_warnings
     settle, production, read_refusals = _read_settings(spec)
     refusals += read_refusals
     objective, objective_refusals = _objective(spec)
@@ -371,4 +473,5 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
         board_id=sheet.board_id, settle=settle, production_measurement=production,
         conditions=measure_conditions(spec), confound=confound,
         final_check=handcast_final_check(spec, data_store, str(sheet.path), tasks),
-        refusals=tuple(refusals), warnings=tuple(warnings), objective=objective, **anneal)
+        refusals=tuple(refusals), warnings=tuple(warnings), objective=objective, **anneal,
+        **cure)

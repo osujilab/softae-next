@@ -850,6 +850,41 @@ def ack_answers_request(ack: dict[str, Any], request: Any) -> bool:
     return seq == getattr(request, "seq", None)
 
 
+def unanswered_request(run_dir: str | Path) -> ControlRequest | None:
+    """The request in *run_dir*'s ``control.json`` that no ``control_ack`` answered.
+
+    For a process that hands control from one run directory to the next — the
+    hand-cast chain, at each stage boundary — and so must not drop a request
+    written into the directory it is leaving. A request is answered when its
+    ``seq`` is at or below the highest ``seq`` acknowledged in the run's stream,
+    **whatever the outcome**: an ``ignored_pre_existing`` or ``ignored_stale``
+    ack is still the run's answer, and re-obeying it would be the spurious halt
+    the watcher's pre-existing rule exists to prevent.
+
+    Only an ack that **quotes a request** (it carries ``action``) counts. The
+    file-level ``unreadable`` ack quotes none, and on disk it still has a
+    ``seq`` — the narrator's own stream counter, which every record carries and
+    which only a quoted request's ``seq`` overrides — so reading ``seq`` off it
+    would mark an unrelated request answered.
+
+    ``None`` when there is no request at all, or it was answered. Never raises,
+    as both readers it composes never do.
+    """
+    request = read_control_request(run_dir)
+    if request is None:
+        return None
+    events, _ = read_events(run_dir)
+    answered = 0
+    for record in events:
+        if record.get("type") != "control_ack" or "action" not in record:
+            continue
+        try:
+            answered = max(answered, int(record.get("seq")))
+        except (TypeError, ValueError):
+            continue
+    return request if request.seq > answered else None
+
+
 class ControlWatcher:
     """Poll ``control.json`` and dispatch what it finds. Never raises.
 

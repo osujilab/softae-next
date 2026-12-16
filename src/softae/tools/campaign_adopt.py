@@ -220,6 +220,8 @@ async def _adopt_on_rig(manager: Any, store: Any, spec: Any, plan: core.Adoption
             spec, plan, manager=manager, data_store=store,
             on_event=_on_event_printer(store, head, pin, jumper=jumper), sleep=sleep,
             now=now, re_connection=jumper.label)
+    except core.AdoptionAborted:
+        raise                          # an operator's abort: run_adoption has parked
     except BaseException:
         park_on_shutdown(manager, "campaign adopt CLI unwinding")
         raise
@@ -283,6 +285,15 @@ def _cmd_run(args: Any) -> int:
     except core.ConditionsNotReached as exc:
         print(f"\n!! PARKED: conditions not reached — {exc}\n   The adopted wells are "
               "untouched; re-run the same command once the chamber can get there.")
+        return EXIT_FAILED
+    except core.AdoptionAborted as exc:
+        anneal = "".join(f' {flag} "{value}"' for flag, value in (
+            ("--anneal-ended-utc", args.anneal_ended_utc), ("--anneal-note", args.anneal_note))
+            if value)
+        print(f"\n!! ABORTED by operator ({exc.reason}; at {exc.stage}). The rig was "
+              f"parked.\n   Run {exc.run_id}: status {core.ABORTED_STATUS}; the adopted wells "
+              f"are untouched.\n   Re-read with: softae-campaign-adopt run {args.spec} "
+              f"--project {args.project} --run {exc.adopted_from}{anneal}")
         return EXIT_FAILED
     finally:
         store.close()

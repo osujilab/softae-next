@@ -17,8 +17,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import structlog
 
-from softae.core.autonomous_wiring import make_thickness_lookup, production_measurement_override
-from softae.core.campaign_events import conditions_path, events_path, read_events
+from softae.core.autonomous_wiring import production_measurement_override
+from softae.core.campaign_events import conditions_path
 from softae.core.run_plan import PhaseKind
 
 logger = structlog.get_logger(__name__)
@@ -53,13 +53,22 @@ class AdoptionRefused(RuntimeError):
 
 @dataclass(frozen=True)
 class AdoptedWell:
-    """One cast well of the dead run: where it is, what it is, how thick."""
+    """One cast well of the dead run: where it is, what it is, how thick.
+
+    The four defaulted fields are set only on a multi-source plan
+    (:mod:`softae.core.campaign_adopt_sources`): the run the well came from (its
+    thickness is that run's), ``"hand"`` or ``"rig"``, and its cast window.
+    """
 
     channel: int
     sample_uuid: str
     iteration: int
     params: dict[str, Any]
     predicted_thickness_um: float
+    source_run_id: str = ""
+    method: str = ""
+    cast_started_at: str | None = None
+    cast_ended_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +131,11 @@ class AdoptionPlan:
     anneal: AnnealRecord | None
     refusals: tuple[str, ...] = ()
     run_unknown: bool = False
+    #: Multi-source only (``extra_runs``): every source, primary first, and the run
+    #: whose own hold events are the anneal record. ``dead_run_id`` stays the primary.
+    sources: tuple[Any, ...] = ()
+    anneal_run_id: str | None = None
+    warnings: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -135,12 +149,21 @@ class AdoptionPlan:
     def sample_uuid_by_channel(self) -> dict[int, str]:
         return {w.channel: w.sample_uuid for w in self.wells}
 
+    def source_of(self, channel: int) -> str:
+        """The run *channel*'s well came from: its own source, else the primary."""
+        found = next((w.source_run_id for w in self.wells if w.channel == channel), "")
+        return found or self.dead_run_id
+
     def describe(self) -> str:
         lines = [f"Adopt run {self.dead_run_id} on board {self.board_id}: "
                  f"{len(self.wells)} well(s)"]
+        for s in self.sources:
+            lines.append(f"   source {s.role}: {s.run_id} ({s.mode}, {s.method or '?'}, "
+                         f"campaign '{s.campaign}', channels {list(s.channels)})")
         for w in self.wells:
+            how = f"  [{w.method} from {w.source_run_id}]" if w.method else ""
             lines.append(f"   ch{w.channel:<3} it{w.iteration:<3} {w.sample_uuid}  "
-                         f"{_fmt(w.params)}  t={w.predicted_thickness_um:.4g} um")
+                         f"{_fmt(w.params)}  t={w.predicted_thickness_um:.4g} um{how}")
         c = self.conditions
         if c is None:
             lines.append("Conditions: none driven")
@@ -166,23 +189,48 @@ class AdoptionPlan:
         lines.append(f"Production read: {preset or 'the spec measurement block'}")
         if self.anneal is not None:
             lines.append(self.anneal.describe())
+            if self.anneal_run_id:
+                lines.append(f"   from campaign run {self.anneal_run_id}'s own hold "
+                             f"events; applies to all {len(self.wells)} wells")
         lines.append("Not done: cast, anneal, optimizer tell, checkpoint, occupancy write.")
+        for w in self.warnings:
+            lines.append(f"WARNING: {w}")
         for r in self.refusals:
             lines.append(f"REFUSED: {r}")
         return "\n".join(lines)
 
 
 def adoption_record(plan: AdoptionPlan) -> dict[str, Any]:
-    """What an analysis reader of the new run needs: whose wells, and the cure."""
-    return {
+    """What an analysis reader of the new run needs: whose wells, and the cure.
+
+    A single-source record is unchanged. A multi-source one adds ``sources``,
+    ``anneal_run_id`` and, per well, its source run, method and cast window; each
+    well's ``thickness_run_id`` is its own source.
+    """
+    multi = bool(plan.sources)
+
+    def _well(w: AdoptedWell) -> dict[str, Any]:
+        row = {"channel": w.channel, "sample_uuid": w.sample_uuid,
+               "iteration": w.iteration, "params": w.params,
+               "predicted_thickness_um": w.predicted_thickness_um,
+               "thickness_run_id": plan.source_of(w.channel)}
+        if multi:
+            row.update(source_run_id=plan.source_of(w.channel), method=w.method,
+                       cast_started_at=w.cast_started_at, cast_ended_at=w.cast_ended_at)
+        return row
+
+    record = {
         "adopted_from": plan.dead_run_id,
         "board_id": plan.board_id,
-        "wells": [{"channel": w.channel, "sample_uuid": w.sample_uuid,
-                   "iteration": w.iteration, "params": w.params,
-                   "predicted_thickness_um": w.predicted_thickness_um,
-                   "thickness_run_id": plan.dead_run_id} for w in plan.wells],
+        "wells": [_well(w) for w in plan.wells],
         "anneal": None if plan.anneal is None else plan.anneal.as_event(plan.dead_run_id),
     }
+    if multi:
+        record.update(sources=[s.as_record() for s in plan.sources],
+                      anneal_run_id=plan.anneal_run_id)
+        if record["anneal"] is not None:
+            record["anneal"]["anneal_run_id"] = plan.anneal_run_id
+    return record
 
 
 def _fmt(params: Mapping[str, Any]) -> str:
@@ -449,10 +497,26 @@ def _well_from_rows(occ: dict, formulations: list[dict], suggestions: dict[int, 
                        params=dict(params), predicted_thickness_um=float(reading)), []
 
 
+def already_measured_refusal(data_store: Any, sample_uuids: set[str]) -> list[str]:
+    """R1 over *sample_uuids* (one source's, or the union of every source's)."""
+    already = _already_measured(data_store, set(sample_uuids) - {None})
+    return ([f"{len(already)} adopted sample id(s) already carry spectra in this store "
+             "(a finished adoption, or another run's read)"] if already else [])
+
+
 def plan_adoption(spec: Any, data_store: Any, dead_run_id: str, *,
                   anneal_ended_utc: str | None = None,
-                  anneal_note: str | None = None) -> AdoptionPlan:
-    """A1/A2: everything ``run`` would do, decided from the store. **Writes nothing.**"""
+                  anneal_note: str | None = None,
+                  extra_runs: Sequence[str] = ()) -> AdoptionPlan:
+    """A1/A2: everything ``run`` would do, decided from the store. **Writes nothing.**
+
+    *extra_runs* (``handcast_single_read_spec`` §2.2) adds the cast wells of other
+    runs — today one cast-only campaign — each checked against its OWN spec, with
+    the anneal record taken from the campaign run's own hold events
+    (:mod:`softae.core.campaign_adopt_sources`).
+    """
+    from softae.core.campaign_adopt_sources import merge_extra_sources, plan_source
+
     def _plan(**kw: Any) -> AdoptionPlan:
         base = dict(dead_run_id=dead_run_id, board_id=None, wells=(),
                     conditions=measure_conditions(spec), settle=None,
@@ -472,45 +536,15 @@ def plan_adoption(spec: Any, data_store: Any, dead_run_id: str, *,
         refusals.append(f"spec: {exc}")
     if settle is None and not refusals:
         refusals.append("the spec carries no settle plan; adopt settles before it reads")
-    if dead_run_id not in {r["run_id"] for r in data_store.query_runs(campaign=spec.name)}:
-        refusals.append(f"run {dead_run_id} was not a run of campaign '{spec.name}'")
-
-    board, occupancy, board_refusals = _locate_board(data_store, dead_run_id)
-    refusals += board_refusals
-    if data_store.query_measurements(run_id=dead_run_id):
-        refusals.append(f"run {dead_run_id} already has recorded spectra")
-
-    run_dir = data_store.run_dir(dead_run_id)
-    events: list[dict] = []
-    if not events_path(run_dir).exists():
-        refusals.append(f"{events_path(run_dir)} is missing; the wells' compositions "
-                        "cannot be read back")
-    else:
-        events = read_events(run_dir)[0]
-    suggestions = {int(e["iteration"]): dict(e.get("params") or {})
-                   for e in events if e.get("type") == "suggestion"
-                   and e.get("iteration") is not None}
-    well_casts = {int(e["channel"]): e for e in events
-                  if e.get("type") == "well_cast" and e.get("channel") is not None}
-
-    already = _already_measured(data_store,
-                                {o.get("sample_uuid") for o in occupancy} - {None})
-    if already:
-        refusals.append(f"{len(already)} adopted sample id(s) already carry spectra in "
-                        "this store (a finished adoption, or another run's read)")
-
-    formulations = data_store.query_formulations(run_id=dead_run_id)
-    thickness_for = make_thickness_lookup(data_store, dead_run_id)      # A8's own lookup
-    space = set((spec.parameter_space or {}).keys())
-    wells: list[AdoptedWell] = []
-    for occ in occupancy:
-        well, why = _well_from_rows(occ, formulations, suggestions, well_casts,
-                                    thickness_for, space)
-        refusals += why
-        if well is not None:
-            wells.append(well)
-    anneal, anneal_refusals = _anneal_record(spec, events, run_dir,
+    primary = plan_source(spec, data_store, dead_run_id)
+    settings = dict(settle=settle, production_measurement=production)
+    if extra_runs:
+        return _plan(**settings, **merge_extra_sources(
+            spec, data_store, primary, extra_runs, refusals=refusals,
+            anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note))
+    refusals += primary.refusals
+    refusals += already_measured_refusal(data_store, primary.occupancy_uuids)
+    anneal, anneal_refusals = _anneal_record(spec, primary.events, primary.run_dir,
                                              ended_utc=anneal_ended_utc, note=anneal_note)
-    return _plan(board_id=board, wells=tuple(wells), settle=settle,
-                 production_measurement=production, anneal=anneal,
-                 refusals=tuple(refusals + anneal_refusals))
+    return _plan(board_id=primary.source.board_id, wells=primary.wells, **settings,
+                 anneal=anneal, refusals=tuple(refusals + anneal_refusals))

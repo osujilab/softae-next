@@ -211,6 +211,8 @@ CLAIM_CHECKS: dict[tuple[str, str], ClaimCheck] = {
     # _cmd_rig() (its `measure` and `read` verbs) mirrors the adopt command's --
     # peeks foreign_run_lock() and claims with held_run_lock() before the
     # DataStore and before _on_rig(), the helper that runs connect_all and the work.
+    # The one-command chain (`run --campaign`, 2026-12-15) runs through this same
+    # site: the claim (as `campaign_handcast_chain:`) precedes its launch too.
     ("tools/campaign_handcast.py", "_cmd_rig"): ClaimCheck(
         same_function_markers=("foreign_run_lock(", "held_run_lock("),
         before=("DataStore(", "_on_rig("),
@@ -630,3 +632,19 @@ def test_scan_three_sites_claim_before_their_side_effects():
     for key in ORDER_PROXIED_SITES:
         assert CLAIM_CHECKS[key].before, f"{key} lost its order proxy"
         assert _claims_precede(sites[key].func_source, CLAIM_CHECKS[key]), key
+
+
+def test_handcast_chain_runs_through_the_cmd_rig_site_and_adds_none():
+    """The chain (single-read spec §2.4) opens the rig only through ``_cmd_rig``'s
+    existing site: no ``create_manager(`` in its modules, the count stays 14, and the
+    claim precedes the chain's launch in that function."""
+    sites = discover_call_sites(SRC_ROOT)
+    chain_files = {"core/handcast_chain.py", "tools/campaign_handcast_chain.py"}
+    assert not [s for s in sites if s.rel_path in chain_files]
+    assert EXPECTED_SITE_COUNT == 14 and len(sites) == EXPECTED_SITE_COUNT
+    site = next(s for s in sites if (s.rel_path, s.func_name) ==
+                ("tools/campaign_handcast.py", "_cmd_rig"))
+    chained = dataclasses.replace(
+        CLAIM_CHECKS[("tools/campaign_handcast.py", "_cmd_rig")],
+        before=("DataStore(", "chain_cli.launch("))
+    assert _claims_precede(site.func_source, chained)

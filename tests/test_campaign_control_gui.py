@@ -445,3 +445,50 @@ class TestLiveBoTabSurface:
         tab = LiveBOCampaignTab(create_mock_manager(config={}))
         tab._on_control_ack({"action": "abort", "outcome": "handler_failed"})
         assert "handler_failed" in tab._log.toPlainText()
+
+
+# ── The sentences follow the target's kind (spec §2.5a, Q16) ────────────────
+
+
+class TestKindAwareNotes:
+    """An adoption read has no checkpoint; its buttons must not promise one."""
+
+    ADOPT = "campaign_adopt:batch1_sheet:20261215T090000Z_batch1_adopt"
+
+    def _adopt_bar(self, tmp_path, confirm=_yes):
+        lock = _FakeLock(what=self.ADOPT, log_path=str(tmp_path))
+        return CampaignControlBar(
+            discover=lambda: find_running_campaign(lock_reader=_reader(lock)),
+            confirm=confirm)
+
+    def test_control_bar_adopt_target_tooltips_are_the_read_sentences(
+        self, qapp, tmp_path
+    ):
+        from softae.core.campaign_discovery import READ_LATENCY_NOTES
+
+        gui_bar = self._adopt_bar(tmp_path)
+        assert gui_bar.target.kind == "campaign_adopt"
+        assert gui_bar._btn_abort.toolTip() == READ_LATENCY_NOTES["abort"]
+        assert gui_bar._btn_pause.toolTip() == READ_LATENCY_NOTES["pause"]
+        assert "checkpoint is kept" not in gui_bar._btn_abort.toolTip()
+
+    def test_control_bar_adopt_abort_confirm_names_the_read_without_checkpoint(
+        self, qapp, tmp_path
+    ):
+        seen: list[tuple[str, str]] = []
+
+        def capture(title, text):
+            seen.append((title, text))
+            return False
+
+        gui_bar = self._adopt_bar(tmp_path, confirm=capture)
+        gui_bar._btn_abort.click()
+        title, text = seen[0]
+        assert title == "Abort this adoption read?"
+        assert ABORT_LATENCY_NOTE not in text
+        assert "no checkpoint" in text.lower()
+
+    def test_control_bar_adopt_pause_writes_into_the_read_run_dir(self, qapp, tmp_path):
+        gui_bar = self._adopt_bar(tmp_path)
+        gui_bar._btn_pause.click()
+        assert read_control_request(tmp_path).action == "pause"

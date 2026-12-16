@@ -2807,6 +2807,16 @@ def settle_r1_bound_ohms() -> float | None:
     return r1_lower_bound_ohms(SETTLE_CIRCUIT_MODEL)
 
 
+def is_cast_only_plan(spec: Any) -> bool:
+    """C1: the spec's run plan has no MEASURE phase, so the campaign casts and cures only.
+
+    Structural on purpose (ruling Q8): ``measurement.enabled`` does not decide it,
+    and a spec with no run plan is the engine's legacy measuring plan, not cast-only.
+    """
+    plan = getattr(spec, "run_plan", None)
+    return plan is not None and not any(p.kind is PhaseKind.MEASURE for p in plan.phases)
+
+
 def production_measurement_override(spec: CampaignSpec) -> MeasurementSpec | None:
     """The sweep the post-settle production read takes, if the plan names one.
 
@@ -4398,6 +4408,9 @@ async def run_autonomous_campaign(
     # names two different MEASURE blocks is a caller bug, and the place to learn
     # it is now — not after the first trial has already been cast and held.
     production_measurement = production_measurement_override(spec)
+    # C1: a plan with no MEASURE phase casts and cures only; its wells close
+    # `cast_only` instead of counting as unmeasured failures that park the run.
+    cast_only = is_cast_only_plan(spec)
     # And a fourth: a thickness parameter that binds to nothing, or a searched
     # scale with no parameter, is refused for a spec built in Python exactly as
     # the loader refuses it for a file — before a run row exists.
@@ -4625,6 +4638,9 @@ async def run_autonomous_campaign(
         # baseline, which is pinned as the transcript's second line.
         emit("config_snapshot", source=snapshot_source, reason=snapshot_reason,
              config_hash=config_hash)
+        if cast_only:
+            emit("cast_only_plan",
+                 phases=[p.kind.name.lower() for p in spec.run_plan.phases])
 
         # Beats on the event loop, not between steps. Sync instrument methods
         # are dispatched through `run_in_executor` (`server/base_instrument.py`),
@@ -5607,6 +5623,7 @@ async def run_autonomous_campaign(
             equilibration_builder=equilibration_builder if allocator else None,
             track_occupancy=allocator is not None,
             sample_uuid_for=sample_uuid_for,
+            cast_only=cast_only,
         )
 
         if resume_plan is not None:
@@ -5772,6 +5789,7 @@ async def run_autonomous_campaign(
         # line in the durable stream, not only a structlog warning. Rung 3c's
         # wells 22 and 24 left `events.jsonl` with 6 outcomes for 8 trials.
         loop.on_trial_unmeasured = lambda info: emit("trial_unmeasured", **info)
+        loop.on_well_cast_only = lambda info: emit("well_cast_only", **info)
         # D5/D4: each well as it is cast, with the params actually cast into it,
         # so the per-well mapping is on record without reconstructing it from
         # the suggestion order and the allocator.

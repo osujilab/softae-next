@@ -39,8 +39,8 @@ def load_rows(conn: sqlite3.Connection,
               run_id: str) -> tuple[list[dict], list[dict], dict[int, dict]]:
     """The run's DOE rows, sample measurement rows and measurement-stage conditions."""
     doe_rows = [dict(r) for r in conn.execute(
-        "SELECT doe_id, channel, iteration, parameters_json, failure_reason, observation_json "
-        "FROM doe_parameters WHERE run_id = ? ORDER BY doe_id", (run_id,))]
+        "SELECT doe_id, channel, iteration, parameters_json, outcome, failure_reason, "
+        "observation_json FROM doe_parameters WHERE run_id = ? ORDER BY doe_id", (run_id,))]
     rows = [dict(r) for r in conn.execute(
         "SELECT measurement_id, channel, sample_uuid, certification, well_verdict, "
         "payload_path, eis_file_path FROM measurements WHERE run_id = ? "
@@ -112,13 +112,27 @@ def read_abs_z(project_dir: Path, row: dict[str, Any]) -> np.ndarray | None:
 
 
 def read_axes(project_dir: Path, run_dir: Path, adoption: dict | None) -> list[dict] | None:
-    """The spec's composition axes from ``provenance.json`` (an adopt run: its source's)."""
-    from softae.core.composition_axes import CompositionAxis
+    """The spec's composition axes from ``provenance.json`` (an adopt run: its source's).
 
+    A multi-source adoption unions the axes of every source's ``provenance.json``,
+    first source first, one axis per name.
+    """
+    if adoption and adoption.get("sources"):
+        found: dict[str, dict] = {}
+        for s in adoption["sources"]:
+            for a in _axes(project_dir / "runs" / str(s.get("run_id"))) or []:
+                found.setdefault(a["name"], a)
+        return list(found.values()) or None
     source = run_dir
     if adoption and adoption.get("adopted_from"):
         source = project_dir / "runs" / str(adoption["adopted_from"])
-    prov = read_json_file(source / "provenance.json") or {}
+    return _axes(source)
+
+
+def _axes(run_dir: Path) -> list[dict] | None:
+    from softae.core.composition_axes import CompositionAxis
+
+    prov = read_json_file(run_dir / "provenance.json") or {}
     try:
         axes = prov["spec"]["general_formulation"]["axes"]
         return [{**a, "name": CompositionAxis(**a).name} for a in axes] or None

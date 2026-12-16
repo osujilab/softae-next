@@ -33,6 +33,9 @@ logger = structlog.get_logger(__name__)
 
 MD_NAME, CSV_NAME = "run_summary.md", "run_summary.csv"
 CAMPAIGN_MODES = ("autonomous", "campaign_adopt")
+#: C1/C3: the launch event of a plan with no MEASURE phase, and its wells' DOE
+#: outcome (written by ``autonomous_wiring`` / ``autonomous_loop.OUTCOME_CAST_ONLY``).
+CAST_ONLY_PLAN_EVENT, OUTCOME_CAST_ONLY = "cast_only_plan", "cast_only"
 OBSERVATION_KINDS = (None, "value", "upper_bound", "lower_bound")
 REFUSALS = {
     "not_campaign": "not a campaign run (workflow_mode {mode!r}); no summary is produced",
@@ -89,6 +92,8 @@ class WellSummary:
     well_verdict: str | None = None
     settle_excluded: str = ""
     notes: list[str] = field(default_factory=list)
+    #: ``hand`` / ``rig`` from a multi-source ``adoption.json``; ``""`` otherwise.
+    method: str = ""
 
     @property
     def kind(self) -> str | None:
@@ -116,15 +121,29 @@ class RunSummary:
     z_max_reason: str = ""
     notes: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    #: A rendered key read from any of several params keys (Q7: one thickness column).
+    aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+#: Q7: a multi-source read carries the hand wells' ``target_thickness_um`` and the
+#: rig wells' ``thickness_um``; the summary renders them as ONE column.
+THICKNESS_KEYS = ("target_thickness_um", "thickness_um")
+THICKNESS_LEVEL_KEY, THICKNESS_LEVEL_HEADER = "thickness_level_um", "Thickness level (µm)"
 
 
 def classify_run(mode: str, n_doe: int, n_observed: int, n_cast: int,
-                 objective: str = "sigma") -> str:
-    """§7 in order, first match wins: ``forward`` / ``cast_only`` or a refusal class."""
+                 objective: str = "sigma", *, cast_only_plan: bool = False) -> str:
+    """§7 in order, first match wins: ``forward`` / ``cast_only`` or a refusal class.
+
+    *cast_only_plan* (C3): the run announced a plan with no MEASURE phase, so its
+    DOE rows carry no observation by design — a cast table, not ``pre_inception``.
+    """
     if mode not in CAMPAIGN_MODES:
         return "not_campaign"
     if objective != "sigma":
         return "not_conductivity"
+    if cast_only_plan:
+        return "cast_only" if n_cast or n_doe else "nothing_cast"
     if n_doe and not n_observed:
         return "pre_inception"
     if n_doe:
@@ -231,6 +250,9 @@ def _attach_spectrum(well: WellSummary, row: dict | None, project_dir: Path,
 def _not_measured_note(well: WellSummary, doe: dict | None, failures: dict[int, str]) -> None:
     if doe is None:
         well.notes.append("cast, never closed (no DOE row)")
+    elif doe.get("outcome") == OUTCOME_CAST_ONLY:
+        well.notes.append("cast only: the plan has no MEASURE phase, so this run does "
+                          "not read it")
     elif well.channel in failures:
         well.notes.append(f"not measured: well extraction failed ({failures[well.channel]})")
     elif doe["failure_reason"]:
@@ -268,12 +290,14 @@ def _build_wells(doe_rows: list[dict], cast: dict[tuple[int, int], dict],
             well=str(key[0]) if key[0] else f"trial {key[1]}", channel=key[0],
             iteration=key[1], sample_uuid=(rec or {}).get("sample_uuid"),
             params=_params(doe["parameters_json"], doe["doe_id"]),
-            observation=_observation(doe["observation_json"], doe["doe_id"])), doe))
+            observation=_observation(doe["observation_json"], doe["doe_id"]),
+            method=str((rec or {}).get("method") or "")), doe))
     for key, rec in cast.items():
         if key not in closed:
             wells.append((WellSummary(well=str(key[0]), channel=key[0], iteration=key[1],
                                       sample_uuid=rec.get("sample_uuid"),
-                                      params=dict(rec.get("params") or {})), None))
+                                      params=dict(rec.get("params") or {}),
+                                      method=str(rec.get("method") or "")), None))
     for well, doe in wells:
         if well.channel == 0:
             well.notes.append("pointwise objective, not assigned to a channel")
@@ -283,7 +307,7 @@ def _build_wells(doe_rows: list[dict], cast: dict[tuple[int, int], dict],
 
 
 def _columns(wells: list[WellSummary], axes: list[dict] | None,
-             catalog: Any) -> tuple[list[str], dict[str, str], list[str]]:
+             catalog: Any) -> tuple[list[str], dict[str, str], list[str], dict]:
     seen = [k for w in wells for k in w.params]
     by_name = {a["name"]: a for a in axes or []}
     keys = [a["name"] for a in axes or [] if a["name"] in seen]
@@ -291,7 +315,14 @@ def _columns(wells: list[WellSummary], axes: list[dict] | None,
     headers = {k: composition_header(k, by_name.get(k), catalog) for k in keys}
     pinned = [f"Pinned: {composition_header(a['name'], a, catalog)} = {float(a['low']):g}"
               for a in axes or [] if float(a["high"]) <= float(a["low"])]
-    return keys, headers, pinned
+    aliases: dict[str, tuple[str, ...]] = {}
+    if all(k in keys for k in THICKNESS_KEYS):            # Q7: both sources' keys
+        at = min(keys.index(k) for k in THICKNESS_KEYS)
+        keys = [k for k in keys if k not in THICKNESS_KEYS]
+        keys.insert(at, THICKNESS_LEVEL_KEY)
+        headers[THICKNESS_LEVEL_KEY] = THICKNESS_LEVEL_HEADER
+        aliases[THICKNESS_LEVEL_KEY] = THICKNESS_KEYS
+    return keys, headers, pinned, aliases
 
 
 def _source_list(run_id: str, run_dir: Path, wells: list[WellSummary]) -> list[str]:
@@ -333,7 +364,8 @@ def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_i
     cast, objective = _cast_records(events, adoption), resolved_objective(events)
     run_class = classify_run(exp["workflow_mode"], len(doe_rows),
                              sum(d["observation_json"] is not None for d in doe_rows), len(cast),
-                             objective)
+                             objective, cast_only_plan=any(
+                                 e.get("type") == CAST_ONLY_PLAN_EVENT for e in events))
     if run_class in REFUSALS:
         raise SummaryRefused(run_class, REFUSALS[run_class].format(
             mode=exp["workflow_mode"], objective=objective))
@@ -355,8 +387,8 @@ def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_i
         if well.channel:
             _attach_spectrum(well, _spectrum(well, rows, incomplete, certified_run),
                              project_dir, z_max, conditions)
-    keys, headers, pinned = _columns(wells, sources.read_axes(project_dir, run_dir, adoption),
-                                     catalog)
+    keys, headers, pinned, aliases = _columns(
+        wells, sources.read_axes(project_dir, run_dir, adoption), catalog)
     boards = sorted({str(r["board"]) for r in cast.values() if r.get("board") is not None})
     if adoption and adoption.get("board_id") is not None:
         boards = [str(adoption["board_id"])]
@@ -367,7 +399,7 @@ def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_i
         finished_at=exp["finished_at"], board=", ".join(boards), pcb_name=exp["pcb_name"] or "",
         n_cast=max(len(cast), len(doe_rows)), n_closed=len(doe_rows), wells=wells,
         param_keys=keys, headers=headers, z_max_ohm=z_max, z_max_reason=z_reason, notes=notes,
-        sources=_source_list(run_id, run_dir, wells))
+        sources=_source_list(run_id, run_dir, wells), aliases=aliases)
 
 
 def write_run_summary(out_dir: Path | str, markdown: str, csv_text: str) -> list[Path]:

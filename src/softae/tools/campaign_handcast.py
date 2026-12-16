@@ -1,13 +1,27 @@
 """``softae-campaign-handcast`` — register hand-cast wells and read them.
 
     python -m softae.tools.campaign_handcast plan    <sheet.toml> --project <dir>
-        [--route measure|run]
+        [--route measure|run] [--with-run RUN [--anneal-ended-utc ISO]]
     python -m softae.tools.campaign_handcast measure <sheet.toml> --project <dir>
+        [--with-run RUN [--anneal-ended-utc ISO]]
         [--head-up|--head-down] [--re-tied|--re-untied] [--yes] [--mock]
     python -m softae.tools.campaign_handcast read    <sheet.toml> --project <dir> --run <run A>
-        [--head-up|--head-down] [--re-tied|--re-untied] [--yes] [--mock]
+        [--with-run RUN] [--head-up|--head-down] [--re-tied|--re-untied] [--yes] [--mock]
         [--anneal-ended-utc ISO] [--anneal-note TEXT]
-    python -m softae.tools.campaign_handcast run     ...   (build step 2: refuses, exit 3)
+
+``--with-run`` names the cast-only campaign run that cured a ``[handcast.cure]``
+board (``docs/SubAgent docs/handcast_single_read_spec.md`` §2.3): run B then
+reads both sources' wells in one settle and one production read.
+    python -m softae.tools.campaign_handcast run     <sheet.toml> --project <dir>
+        --campaign <spec.toml> [--measure-temp-c C] [--head-up|--head-down]
+        [--re-tied|--re-untied] [--yes] [--mock]
+    python -m softae.tools.campaign_handcast plan    <sheet.toml> --project <dir>
+        --campaign <spec.toml> [--measure-temp-c C]
+
+``run --campaign`` is the one-command chain (§2.4): the campaign casts and cures,
+run A registers the hand wells, run B reads every well — one process, one
+connection (:mod:`softae.tools.campaign_handcast_chain`). ``run`` without
+``--campaign`` is build step 2's hand-only rig anneal: not built, refuses (exit 3).
 
 Spec: ``docs/SubAgent docs/handcast_adopt_spec.md`` §7 (rulings 2026-12-14). The
 work is :mod:`softae.core.campaign_handcast`. ``measure`` and ``read`` run in
@@ -82,7 +96,8 @@ def _printer(store: Any, head: dict[str, Any], pin: Any = None, *, jumper: Any):
 
 
 def _default_route(sheet: Any) -> str:
-    return ROUTE_MEASURE if sheet.anneal is not None else ROUTE_RUN
+    cured = sheet.anneal is not None or sheet.cure_campaign is not None
+    return ROUTE_MEASURE if cured else ROUTE_RUN
 
 
 def _page(plan: Any) -> str:
@@ -108,14 +123,29 @@ def _cmd_plan(args: Any) -> int:
         print(f"No data store at {store_path(project)}: --project must name an existing "
               "project (plan creates nothing).", file=sys.stderr)
         return EXIT_USAGE
+    if args.campaign:
+        from softae.tools import campaign_handcast_chain as chain_cli
+
+        with DataStore(project) as store:
+            return chain_cli.cmd_plan(args, store)
+    if getattr(args, "measure_temp_c", None) is not None:
+        print("--measure-temp-c on `plan` applies to the chain (--campaign) only.",
+              file=sys.stderr)
+        return EXIT_USAGE
     with DataStore(project) as store:
-        plan = plan_handcast(sheet, store, route=args.route or _default_route(sheet))
+        plan = plan_handcast(sheet, store, route=args.route or _default_route(sheet),
+                             with_run=args.with_run, anneal_ended_utc=args.anneal_ended_utc)
     print(_page(plan))
+    if plan.run_unknown:
+        return EXIT_USAGE
     return EXIT_OK if plan.ok and not plan.final_check.has_block else EXIT_DECLINED
 
 
 def _cmd_run(args: Any) -> int:
-    """Build step 2 is not built: the plan names why, and nothing is opened."""
+    """``--campaign``: the chain, through ``_cmd_rig``. Without it, build step 2 is not
+    built: the plan names why, and nothing is opened."""
+    if args.campaign:
+        return _cmd_rig(args)
     args.route = ROUTE_RUN
     return _cmd_plan(args)
 
@@ -123,27 +153,37 @@ def _cmd_run(args: Any) -> int:
 def _build(args: Any, sheet: Any, store: Any) -> tuple[Any, Any, str]:
     """``(plan, final check, page)`` for the verb. Reads only."""
     if args.command == "measure":
-        plan = plan_handcast(sheet, store, route=ROUTE_MEASURE)
+        plan = plan_handcast(sheet, store, route=ROUTE_MEASURE, with_run=args.with_run,
+                             anneal_ended_utc=args.anneal_ended_utc)
         return plan, plan.final_check, _page(plan)
     from softae.core.final_check import render_final_check
 
     plan = core.plan_read(sheet, store, args.run, anneal_ended_utc=args.anneal_ended_utc,
-                          anneal_note=args.anneal_note)
+                          anneal_note=args.anneal_note, with_run=args.with_run)
     fc = handcast_final_check(sheet.spec, store, str(sheet.path))
     return plan, fc, (f"{plan.describe()}\n   settle-excluded reference wells: "
                       f"{sorted(sheet.reference_channels) or 'none'}\n\n"
                       f"{render_final_check(fc)}")
 
 
-def _at_measure_temp(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, Any] | int:
+def _cure_run(plan: Any) -> str | None:
+    """The campaign run that cured the board: ``measure``'s ``--with-run``, ``read``'s source."""
+    return getattr(plan, "with_run", None) or getattr(plan, "anneal_run_id", None)
+
+
+def _at_measure_temp(args: Any, sheet: Any, store: Any, manager: Any,
+                     cure_run: str | None = None) -> tuple[Any, Any] | int:
     """``(sheet, pin)`` at the chosen measurement temperature, or an exit code.
 
-    The sheet's ``[handcast.anneal] setpoint_C`` is the cure report: never
-    substituted, and an answer equal to it is refused. ``read`` defaults to run
-    A's pin.
+    The sheet's ``[handcast.anneal] setpoint_C`` is the cure report, and a campaign
+    cure's setpoints (*cure_run*) are the campaign's: never substituted, and an
+    answer equal to one is refused. ``read`` defaults to run A's pin.
     """
+    from softae.core.campaign_adopt_sources import cure_temperatures
+
     pinned = _earlier_pin(store, args.run, "read") if args.command == "read" else None
     cure = [sheet.anneal.setpoint_C] if sheet.anneal is not None else []
+    cure += cure_temperatures(store, cure_run) if cure_run else []
     chosen = _measure_temp(sheet.spec, manager, args, pinned=pinned, extra_cure=cure)
     if isinstance(chosen, int):
         return chosen
@@ -178,7 +218,7 @@ def _prepare(args: Any, sheet: Any, store: Any, manager: Any) -> tuple[Any, ...]
     plan, fc, page = _build(args, sheet, store)
     pin = None
     if plan.ok:
-        chosen = _at_measure_temp(args, sheet, store, manager)
+        chosen = _at_measure_temp(args, sheet, store, manager, _cure_run(plan))
         if isinstance(chosen, int):
             return chosen
         if chosen[0] is not sheet:
@@ -207,8 +247,9 @@ async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[st
                   unfinished: Any, command: str, pin: Any = None, *, jumper: Any) -> Any:
     """Connect → recovery park → run A and/or run B → disconnect.
 
-    Parks on any unwind EXCEPT a run-A failure or a run-B plan refusal: neither has
-    moved anything, and a park would change conditions the operator set by hand.
+    Parks on any unwind EXCEPT a run-A failure or a run-B plan refusal (neither has
+    moved anything, and a park would change conditions the operator set by hand) and
+    an operator's abort (run B parked before raising it).
     """
     from softae.core.shutdown import park_on_shutdown, recover_from_unclean_shutdown
 
@@ -226,7 +267,7 @@ async def _on_rig(manager: Any, store: Any, sheet: Any, plan: Any, head: dict[st
                                      on_event=printer, sleep=sleep, now=now,
                                      re_connection=jumper.label)
         return core.HandcastResult(run_a=plan.dead_run_id, adoption=result)
-    except (core.RegistrationFailed, core.HandcastReadRefused):
+    except (core.RegistrationFailed, core.HandcastReadRefused, adopt.AdoptionAborted):
         raise
     except BaseException:
         park_on_shutdown(manager, "campaign handcast CLI unwinding")
@@ -253,10 +294,15 @@ def _cmd_rig(args: Any) -> int:
     holder = foreign_run_lock()
     if holder is not None and not rig_is_simulated(manager):
         return _rig_busy(holder)
+    from softae.tools import campaign_handcast_chain as chain_cli
+
+    chained = args.command == "run"
+    what = (chain_cli.claim_what(args, sheet) if chained
+            else f"campaign_handcast:{sheet.spec.name}")
     rig_claim = ExitStack()
     if not rig_is_simulated(manager):
         try:
-            rig_claim.enter_context(held_run_lock(what=f"campaign_handcast:{sheet.spec.name}"))
+            rig_claim.enter_context(held_run_lock(what=what))
         except RunLockHeld as busy:
             return _rig_busy(busy.lock)
     try:
@@ -266,6 +312,8 @@ def _cmd_rig(args: Any) -> int:
         rig_claim.close()
         raise
     try:
+        if chained:
+            return chain_cli.launch(args, sheet, store, manager, guard, holder)
         prepared = _prepare(args, sheet, store, manager)
         if isinstance(prepared, int):
             return prepared
@@ -287,6 +335,13 @@ def _cmd_rig(args: Any) -> int:
               f"   {exc}\n   Fix it, then: softae-campaign-handcast read {args.sheet} "
               f"--project {args.project} --run {exc.run_a}")
         return EXIT_DECLINED
+    except adopt.AdoptionAborted as exc:
+        print(f"\n!! ABORTED by operator during the read ({exc.reason}; at {exc.stage}). "
+              f"The rig was parked.\n   Run B {exc.run_id}: status {adopt.ABORTED_STATUS}; "
+              f"the wells are registered and untouched.\n   Re-read with: "
+              f"softae-campaign-handcast read {args.sheet} --project {args.project} "
+              f"--run {exc.adopted_from}")
+        return EXIT_FAILED
     except adopt.ConditionsNotReached as exc:
         run_a = (plan.dead_run_id if args.command == "read" else
                  max((r["run_id"] for r in store.query_runs(campaign=sheet.spec.name)
@@ -312,15 +367,27 @@ def build_parser() -> argparse.ArgumentParser:
     verbs = {"plan": "print what `measure` would do; open and write nothing",
              "measure": "register the wells (run A), then settle and read them (run B)",
              "read": "settle and read the wells of a registered run A (recovery)",
-             "run": "anneal on the rig, then read (build step 2: not built, refuses)"}
+             "run": "with --campaign: the campaign casts and cures, then every well is "
+                    "registered and read (one command); without it: refuses"}
     for name, helptext in verbs.items():
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("sheet", help="the hand-cast sheet (.toml)")
         sp.add_argument("--project", required=True, help="project directory (data store)")
         add_verbosity_flag(sp)
+        sp.add_argument("--with-run", default=None,
+                        help="the cast-only campaign run that cured the board "
+                             "([handcast.cure]); read defaults to run A's record")
+        sp.add_argument("--anneal-ended-utc", default=None,
+                        help="the campaign's anneal END when its run recorded none "
+                             "(ISO; UTC if no offset); read: correct the anneal end")
+        if name in ("plan", "run"):
+            sp.add_argument("--campaign", default=None, metavar="SPEC",
+                            help="the cast-only campaign that cures the board "
+                                 "([handcast.cure]): the one-command chain")
         if name == "plan":
             sp.add_argument("--route", choices=(ROUTE_MEASURE, ROUTE_RUN), default=None,
                             help="default: measure if [handcast.anneal] is present, else run")
+            add_measure_temp_flag(sp)
             continue
         head = sp.add_mutually_exclusive_group()
         head.add_argument("--head-up", action="store_true", help="dispenser head is raised")
@@ -329,13 +396,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pre-approve the confirmation (BLOCKs still refuse)")
         sp.add_argument("--mock", action="store_true",
                         help="mock instruments; refused against [data] project_dir")
-        if name in ("measure", "read"):
-            add_measure_temp_flag(sp)
-            add_jumper_flags(sp)
+        add_measure_temp_flag(sp)
+        add_jumper_flags(sp)
         if name == "read":
             sp.add_argument("--run", required=True, help="run id of run A")
-            sp.add_argument("--anneal-ended-utc", default=None,
-                            help="correct the anneal END (ISO; UTC if no offset)")
             sp.add_argument("--anneal-note", default=None, help="text for the anneal record")
     return p
 

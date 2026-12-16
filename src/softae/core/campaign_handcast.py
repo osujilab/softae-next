@@ -39,7 +39,12 @@ from softae.core.campaign_handcast_anneal import (  # AnnealFailed re-exported f
     anneal_or_park,
     parked_by_run_a,
 )
-from softae.core.campaign_handcast_plan import HANDCAST_MODE, ROUTE_RUN, HandcastPlan
+from softae.core.campaign_handcast_plan import (
+    CURED_BY_EVENT,
+    HANDCAST_MODE,
+    ROUTE_RUN,
+    HandcastPlan,
+)
 from softae.core.handcast_sheet import ROLE_REFERENCE, HandcastSheet
 
 logger = structlog.get_logger(__name__)
@@ -173,9 +178,11 @@ def _finalise_error(data_store: Any, run_id: str, emit: Callable, exc: BaseExcep
 
 
 async def run_handcast_register(plan: HandcastPlan, *, manager: Any, data_store: Any,
-                                on_event: Callable[[dict[str, Any]], Any] | None = None
-                                ) -> str:
+                                on_event: Callable[[dict[str, Any]], Any] | None = None,
+                                chain_id: str | None = None) -> str:
     """Run A on a CONNECTED manager: register, record, (route ``run``) anneal, ``done``.
+
+    *chain_id* (the one-command chain, single-read spec §2.4) joins the cure link.
 
     Registration writes records and moves nothing, so a failure there does NOT
     park: a safe-park would change heater, lamp and valve state on a rig whose
@@ -211,6 +218,9 @@ async def run_handcast_register(plan: HandcastPlan, *, manager: Any, data_store:
         _register_wells(plan, data_store, run_id, emit)
         _record_thickness_plan(plan, data_store, run_id)
         _anneal_events(plan, env, emit)
+        if plan.with_run:                    # §2.2: the link is recorded once, here
+            emit(CURED_BY_EVENT, campaign=sheet.cure_campaign, run_id=plan.with_run,
+                 **({"chain_id": chain_id} if chain_id else {}))
         if plan.route == ROUTE_RUN:
             await anneal_or_park(plan, manager=manager, data_store=data_store,
                                  run_id=run_id, emit=emit)
@@ -234,19 +244,48 @@ async def run_handcast_register(plan: HandcastPlan, *, manager: Any, data_store:
         claim.close()
 
 
+def _cured_by(data_store: Any, run_a: str, with_run: str | None,
+               sheet: HandcastSheet) -> tuple[str | None, list[str]]:
+    """``(the campaign run that cured run A's board, refusals)`` (§2.2 recovery).
+
+    ``--with-run`` defaults to run A's :data:`CURED_BY_EVENT`; a different value
+    refuses (the link is recorded once). A cure sheet with neither refuses.
+    """
+    try:
+        events = read_events(data_store.run_dir(run_a))[0]
+    except OSError:
+        events = []
+    recorded = next((e.get("run_id") for e in reversed(events)
+                     if e.get("type") == CURED_BY_EVENT), None)
+    if with_run and recorded and with_run != recorded:
+        return None, [f"--with-run {with_run} differs from the campaign run {run_a} "
+                      f"recorded as its cure ({recorded}); the link is recorded once"]
+    chosen = with_run or recorded
+    if chosen is None and sheet.cure_campaign:
+        return None, [f"[handcast.cure] names campaign '{sheet.cure_campaign}', but run "
+                      f"{run_a} recorded no `{CURED_BY_EVENT}` and no --with-run was given"]
+    return chosen, []
+
+
 def plan_read(sheet: HandcastSheet, data_store: Any, run_a: str, *,
-              anneal_ended_utc: str | None = None, anneal_note: str | None = None) -> Any:
-    """Run B's plan: adopt's own, plus two hand-cast refusals.
+              anneal_ended_utc: str | None = None, anneal_note: str | None = None,
+              with_run: str | None = None) -> Any:
+    """Run B's plan: adopt's own, plus the hand-cast refusals.
 
     Run A must be a hand-cast registration, and the sheet's reference wells must be
     the ones run A recorded — the settle exclusion is read from the file, so a file
     edited since registration must not quietly change which wells hold the gate.
+    A board cured by a campaign (``[handcast.cure]``) is read with that campaign
+    run's wells as the extra source (*with_run*, defaulting to run A's record).
     """
+    cured_by, link_refusals = (_cured_by(data_store, run_a, with_run, sheet)
+                               if data_store.run_outcome(run_a) is not None else (None, []))
     plan = adopt.plan_adoption(sheet.spec, data_store, run_a,
-                               anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note)
+                               anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note,
+                               extra_runs=(cured_by,) if cured_by else ())
     if plan.run_unknown:
         return plan
-    extra = []
+    extra = list(link_refusals)
     row = next((r for r in data_store.query_runs() if r["run_id"] == run_a), {})
     if row.get("workflow_mode") != HANDCAST_MODE:
         extra.append(f"run {run_a} is a {row.get('workflow_mode')!r} run, not a hand-cast "
@@ -268,15 +307,18 @@ def plan_read(sheet: HandcastSheet, data_store: Any, run_a: str, *,
 
 async def run_read(sheet: HandcastSheet, adoption: Any, *, manager: Any, data_store: Any,
                    on_event: Callable | None = None, sleep: Any = None,
-                   now: Any = None, re_connection: str | None = None) -> Any:
+                   now: Any = None, re_connection: str | None = None,
+                   control: Any = None) -> Any:
     """Run B: the adoption of run A, reference wells out of the settle criterion (Q11).
 
     *re_connection* is the launch's RE-jumper label (``None``: not asked, as before).
+    *control* is :func:`~softae.core.campaign_adopt.run_adoption`'s (``None``: a fresh
+    one); the chain hands one in, already paused when it carried a pause.
     """
     return await adopt.run_adoption(
         sheet.spec, adoption, manager=manager, data_store=data_store, on_event=on_event,
         sleep=sleep, now=now, settle_exclude=sheet.reference_channels,
-        re_connection=re_connection)
+        re_connection=re_connection, control=control)
 
 
 class HandcastReadRefused(adopt.AdoptionRefused):
@@ -293,7 +335,8 @@ async def run_handcast(plan: HandcastPlan, *, manager: Any, data_store: Any,
     """Run A (on the plan's route), then run B. A run-B plan refusal raises after run A."""
     run_a = await run_handcast_register(plan, manager=manager, data_store=data_store,
                                         on_event=on_event)
-    adoption = plan_read(plan.sheet, data_store, run_a)
+    adoption = plan_read(plan.sheet, data_store, run_a, with_run=plan.with_run,
+                         anneal_ended_utc=plan.anneal_ended_utc)
     if not adoption.ok:
         raise HandcastReadRefused(run_a, adoption)
     result = await run_read(plan.sheet, adoption, manager=manager, data_store=data_store,

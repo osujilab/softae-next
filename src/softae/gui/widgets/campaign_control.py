@@ -58,8 +58,8 @@ from PySide6.QtWidgets import (
 )
 
 from softae.core.campaign_discovery import (
-    ABORT_LATENCY_NOTE,
     CONTROL_LATENCY_NOTES,
+    KIND_CAMPAIGN,
     CampaignTarget,
     find_running_campaign,
 )
@@ -257,7 +257,6 @@ class CampaignControlBar(QGroupBox):
 
         self._btn_abort = QPushButton("⏹  Abort Campaign")
         self._btn_abort.setFixedHeight(30)
-        self._btn_abort.setToolTip(ABORT_LATENCY_NOTE)
         self._btn_abort.clicked.connect(self._on_abort)
         row.addWidget(self._btn_abort)
         root.addLayout(row)
@@ -307,10 +306,13 @@ class CampaignControlBar(QGroupBox):
                 return
         self._target = self._resolve_target()
         self._apply_enabled()
+        self._apply_pause_labelling()
 
     def _resolve_target(self) -> CampaignTarget:
         if self._explicit_run_dir:
-            return CampaignTarget(self._explicit_run_dir, self._explicit_run_dir)
+            # Named by the surface that started the campaign itself.
+            return CampaignTarget(
+                self._explicit_run_dir, self._explicit_run_dir, KIND_CAMPAIGN)
         try:
             return self._discover()
         except Exception as exc:
@@ -332,9 +334,11 @@ class CampaignControlBar(QGroupBox):
         # Confirmed, because it ends a run that may be hours in — and the
         # confirmation quotes the same sentence as the tooltip rather than
         # softening it.
+        notes = self._latency_notes()
+        noun = self._target.noun if self._target is not None else "campaign"
         if not self._confirm(
-            "Abort this campaign?",
-            f"{self._target_name()}\n\n{ABORT_LATENCY_NOTE}",
+            f"Abort this {noun}?",
+            f"{self._target_name()}\n\n{notes['abort']}",
         ):
             return
         self._send("abort", reason="operator abort (GUI)")
@@ -402,10 +406,19 @@ class CampaignControlBar(QGroupBox):
 
     def _apply_pause_labelling(self) -> None:
         action = "resume" if self._paused else "pause"
+        notes = self._latency_notes()
         self._btn_pause.setText(
             "▶  Resume Campaign" if self._paused else "⏸  Pause Campaign"
         )
-        self._btn_pause.setToolTip(CONTROL_LATENCY_NOTES[action])
+        self._btn_pause.setToolTip(notes[action])
+        self._btn_abort.setToolTip(notes["abort"])
+
+    def _latency_notes(self) -> dict[str, str]:
+        """The target kind's sentences; the campaign's before any target is known."""
+        target = self._target
+        if target is None or not target.controllable:
+            return CONTROL_LATENCY_NOTES
+        return target.latency_notes
 
     def _target_name(self) -> str:
         target = self._target

@@ -179,7 +179,25 @@ def _campaign_section(spec: Any, source: str | None) -> Section:
         findings.append(Finding(
             WARN, "Measurement is disabled: this campaign casts and cures but "
                   "records no spectra, so the optimizer is fed nothing."))
+    if _try(lambda: _is_cast_only(spec), False):
+        rows.append(("plan", "cast-only (no MEASURE phase)"))
+        findings.append(Finding(OK, CAST_ONLY_FINDING))
     return Section("Campaign", tuple(rows), tuple(findings))
+
+
+#: C2 (handcast_single_read_spec §2.1). An ``ok`` finding: the plan states it, and
+#: the page has no informational severity of its own.
+CAST_ONLY_FINDING = (
+    "Cast-only plan: this campaign casts and cures, with no settle and no read; its "
+    "wells close cast-only, not as failures. Read them afterwards with "
+    "`softae-campaign-handcast measure <sheet> --with-run <run id>` or "
+    "`softae-campaign-adopt`.")
+
+
+def _is_cast_only(spec: Any) -> bool:
+    from softae.core.autonomous_wiring import is_cast_only_plan
+
+    return is_cast_only_plan(spec)
 
 
 # ── 2. Stock on the pumps ────────────────────────────────────────────────────
