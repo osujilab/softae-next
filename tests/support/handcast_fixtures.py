@@ -103,9 +103,19 @@ def sheet_text(wells: list[tuple] = SMALL_WELLS, *, anneal: bool = True,
                cast_end: str = "2026-12-13T14:40:00-05:00",
                composition: bool = True, licl_uL: float = 81.4,
                production_preset: str | None = "Long", extra_param: str = "",
-               board_label: str = LABEL, name: str = "handcast_test") -> str:
-    """A complete sheet. Every keyword is one thing a test may want to break."""
+               board_label: str = LABEL, name: str = "handcast_test",
+               min_hold_s: float = 480.0, rh_band_pct: float | None = None) -> str:
+    """A complete sheet. Every keyword is one thing a test may want to break.
+
+    ``min_hold_s`` defaults to 480 s (two 240 s gaps), not the ~1500 s a real
+    first setpoint wants: no fixture read is about the floor except the tests that
+    pin it, and 1500 cost every hand-cast read about five extra settle rounds
+    (fix wave 2026-12, item 14). ``rh_band_pct`` writes the settle's
+    ``rh_stability_pct``; ``None`` leaves the key out, so the shipped band applies
+    (it does NOT switch the gate off).
+    """
     channels = sorted(w[0] for w in wells)
+    rh_band = f"  rh_stability_pct = {float(rh_band_pct)!r}\n" if rh_band_pct is not None else ""
     measure = (f'  [spec.run_plan.phases.measurement]\n  preset = "{production_preset}"\n'
                if production_preset else "")
     extra = (f"[spec.parameter_space.{extra_param}]\ntype = \"float\"\nlow = 0.0\n"
@@ -181,10 +191,10 @@ kind = "equilibrate"
 scope = "per_batch"
   [spec.run_plan.phases.settle]
   round_period_s = 240.0
-  min_hold_s = 1500.0
+  min_hold_s = {float(min_hold_s)!r}
   max_hold_s = 3000.0
   settle_tol_rel = 0.2
-  [spec.run_plan.phases.conditions]
+{rh_band}  [spec.run_plan.phases.conditions]
   name = "equilibrate"
   temp_setpoint_C = 27.0
   rh_setpoint_pct = 22.0

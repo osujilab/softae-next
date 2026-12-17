@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import structlog
 from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import QPushButton, QMessageBox
+from PySide6.QtWidgets import QMessageBox, QPushButton
 
 from softae.gui.estop_kinds import LADDER_KINDS, kind_noun
 from softae.gui.estop_ladder import (

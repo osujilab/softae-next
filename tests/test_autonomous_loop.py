@@ -854,8 +854,11 @@ class TestRoundCheckpointInvariant:
 # `_post_measure`: a failing observation seam is itself reportable
 # ---------------------------------------------------------------------------
 #
-# `_post_measure` catches everything `on_trial_measured` raises — that contract
-# is deliberate and is pinned in `tests/test_feasibility_runtime_seam.py`. What
+# `_post_measure` catches everything `on_trial_measured` raises except
+# `AbortedError` — that contract is deliberate and is pinned in
+# `tests/test_feasibility_runtime_seam.py`; the abort, which it re-raises so the
+# round's own abort exit and park run, is pinned in
+# `tests/test_campaign_settle_control.py` (T1). What
 # was missing is that the catch was *silent*: only a `logger.warning`, no
 # campaign event. On the campaign path that hook is the entire settle →
 # production-read → gate sequence, so a raise there silently keeps the trial's

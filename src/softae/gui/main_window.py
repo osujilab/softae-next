@@ -48,7 +48,7 @@ from softae.gui.widgets.emergency_stop import EmergencyStopButton
 from softae.gui.widgets.instrument_poller import InstrumentPoller
 from softae.gui.widgets.monitor_sidebar import MonitorSidebar
 from softae.gui.widgets.purge_indicator import purge_indicator
-from softae.gui.widgets.rig_owner import foreign_rig_lock, owner_status_line
+from softae.gui.widgets.rig_owner import foreign_rig_lock, owner_status_line, run_noun
 from softae.gui.widgets.safe_exit import SafeExitButton
 from softae.gui.widgets.status_indicator import InstrumentStatusBar
 from softae.gui.widgets.webcam_worker import WebcamWorker
@@ -658,7 +658,7 @@ class MainWindow(QMainWindow):
         from softae.gui.widgets.rig_owner import attached_owner_line
 
         mode = self._launch_mode
-        label = QLabel(attached_owner_line(mode.campaign))
+        label = QLabel(attached_owner_line(mode.campaign, mode.holder))
         label.setToolTip(
             mode.reason
             + "\n\nNothing here can park the rig, so Safe Exit is not offered. "
@@ -950,7 +950,9 @@ class MainWindow(QMainWindow):
         mode = self._launch_mode
         if mode.owner:
             return None
-        return f"campaign '{mode.campaign[0]}'" if mode.campaign else "another process"
+        if not mode.campaign:
+            return "another process"
+        return f"{run_noun(mode.holder)} '{mode.campaign[0]}'"
 
     def _on_purge_acknowledged(self) -> None:
         """The operator clicked the purge badge: stop pulsing, for now.

@@ -57,9 +57,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from softae.core import campaign_discovery
 from softae.core.campaign_discovery import (
     CONTROL_LATENCY_NOTES,
     KIND_CAMPAIGN,
+    KIND_NOUNS,
     CampaignTarget,
     find_running_campaign,
 )
@@ -70,6 +72,7 @@ from softae.core.campaign_events import (
     read_events,
     write_control_request,
 )
+from softae.gui.estop_target import Holder, holder_identity
 
 logger = structlog.get_logger(__name__)
 
@@ -78,30 +81,34 @@ logger = structlog.get_logger(__name__)
 #: channel-level answers and
 #: :class:`~softae.core.autonomous_loop.AutonomousLoop` for the loop's — because
 #: an outcome with no gloss would be rendered as a bare identifier at the exact
-#: moment the operator needs a sentence.
+#: moment the operator needs a sentence. ``{noun}`` is the run's kind word
+#: (``campaign_discovery.KIND_NOUNS``): an adoption read is not a campaign.
 CONTROL_OUTCOME_NOTES: dict[str, str] = {
-    "applied": "the campaign accepted it.",
-    "already_paused": "the campaign was already paused — nothing changed.",
-    "not_paused": "the campaign was not paused — nothing changed.",
+    "applied": "the {noun} accepted it.",
+    "already_paused": "the {noun} was already paused — nothing changed.",
+    "not_paused": "the {noun} was not paused — nothing changed.",
     "ended": "the run had already ended, so there was nothing to stop.",
     "ignored_stale": (
-        "IGNORED — the campaign had already acted on a newer request. "
+        "IGNORED — the {noun} had already acted on a newer request. "
         "The run is unchanged."
     ),
     CONTROL_UNREADABLE: (
-        "REFUSED — the campaign could not read the request. The run is "
+        "REFUSED — the {noun} could not read the request. The run is "
         "unchanged; use the toolbar E-Stop if the rig must stop now."
     ),
     "ignored_pre_existing": (
-        "IGNORED — the campaign treated the request as left over from before it "
+        "IGNORED — the {noun} treated the request as left over from before it "
         "started. The run is unchanged."
     ),
     "handler_failed": (
-        "FAILED — the campaign received the request and raised while acting on "
+        "FAILED — the {noun} received the request and raised while acting on "
         "it. The run is unchanged; use the toolbar E-Stop if the rig must stop "
         "now."
     ),
 }
+
+#: Only the hand-cast chain carries a request across a stage (``carried_by``).
+_CARRIER_NOUN = KIND_NOUNS["campaign_handcast_chain"]
 
 #: Outcomes after which the campaign is holding, whichever way it got there.
 _PAUSED_AFTER = {"pause": ("applied", "already_paused")}
@@ -109,7 +116,7 @@ _PAUSED_AFTER = {"pause": ("applied", "already_paused")}
 _RUNNING_AFTER = {"resume": ("applied", "not_paused")}
 
 
-def outcome_note(outcome: str) -> str:
+def outcome_note(outcome: str, noun: str = KIND_NOUNS[KIND_CAMPAIGN]) -> str:
     """The gloss for *outcome*, or an honest fallback for one we do not know.
 
     An unknown outcome is reported as unknown rather than as success: the answers
@@ -117,9 +124,10 @@ def outcome_note(outcome: str) -> str:
     vocabulary is updated, and guessing in the reassuring direction is how an
     operator walks away from a rig that did not stop.
     """
-    return CONTROL_OUTCOME_NOTES.get(
-        outcome, f"the campaign answered '{outcome}', which this window does not recognise."
+    template = CONTROL_OUTCOME_NOTES.get(
+        outcome, "the {noun} answered '{outcome}', which this window does not recognise."
     )
+    return template.format(noun=noun, outcome=outcome)
 
 
 class CampaignControlRequester:
@@ -154,6 +162,8 @@ class CampaignControlRequester:
         self._pending: Any | None = None
         self._pending_at: float = 0.0
         self._cursor: EventCursor | None = None
+        self._provisional: dict[str, Any] | None = None
+        self._holder: Holder | None = None
 
     @property
     def pending(self) -> Any | None:
@@ -180,10 +190,27 @@ class CampaignControlRequester:
         )
         self._pending = request
         self._pending_at = self._clock()
+        self._provisional = self._holder = None
         return request
+
+    @property
+    def provisional(self) -> dict[str, Any] | None:
+        """An ``ended`` answer held back until the run is seen not to carry it."""
+        return self._provisional
 
     def poll(self) -> dict[str, Any] | None:
         """The ack answering the pending request, or ``None`` if none yet.
+
+        **An ``ended`` without ``carried_by`` is provisional.** The campaign
+        stage of a chain answers ``ended`` once it is terminal, and moments later
+        the chain obeys the same request at its boundary and acks it again,
+        ``carried_by`` set. Resolving on the first answer told the operator
+        "nothing to stop" while the chain went on to stop. So it is held until a
+        later ack for the same seq arrives, or the holder no longer holds the rig
+        at this run directory — mirroring the E-Stop ladder's ``awaiting_end``.
+
+        The lock is read **before** the stream: the chain retitles, then acks,
+        so an ack written before the holder moved on is in this read.
 
         Never raises: a run directory that vanished mid-wait leaves the request
         pending and visible, which is the honest state, rather than taking the
@@ -191,21 +218,65 @@ class CampaignControlRequester:
         """
         if self._pending is None:
             return None
+        holder_left = self._provisional is not None and self._holder_left()
         try:
             events, self._cursor = self._reader(self.run_dir, cursor=self._cursor)
         except Exception:
             logger.warning("campaign_control_poll_failed", run_dir=self.run_dir)
             return None
         for record in events:
-            if record.get("type") != "control_ack":
+            if record.get("type") != "control_ack" or not self._answers_pending(record):
                 continue
-            if self._answers_pending(record):
-                self._pending = None
-                return record
+            if record.get("outcome") == "ended" and not record.get("carried_by"):
+                self._provisional = record
+                continue
+            return self._settle(record)
+        if holder_left:
+            return self._settle(self._provisional)
+        if self._provisional is not None and self._holder is None:
+            # Adopt only: a verdict needs a lock read taken before the stream.
+            self._holder = self._holder_here()[1]
         return None
+
+    def _settle(self, ack: dict[str, Any]) -> dict[str, Any]:
+        self._pending = self._provisional = self._holder = None
+        return ack
+
+    def _holder_left(self) -> bool:
+        """Whether the rig is no longer held, by the same process, at this run dir.
+
+        The holder is the one found here when the ``ended`` arrived (or, failing
+        that, at the first read that finds one). A retitle keeps the identity, so
+        the chain retitling at the campaign directory is the same holder, while a
+        resume there is a new one. Unreadable → nothing concluded.
+        """
+        readable, here = self._holder_here()
+        if not readable:
+            return False
+        if here is None:
+            return True
+        if self._holder is None:
+            self._holder = here
+        return here != self._holder
+
+    def _holder_here(self) -> tuple[bool, Holder | None]:
+        """``(lock readable, identity of the holder at this run dir or None)``."""
+        try:
+            lock = campaign_discovery.read_run_lock()
+        except Exception:
+            logger.warning("campaign_control_lock_unreadable", run_dir=self.run_dir)
+            return False, None
+        if lock is None or not _same_dir(getattr(lock, "log_path", "") or "", self.run_dir):
+            return True, None
+        return True, holder_identity(lock)
 
     def _answers_pending(self, ack: dict[str, Any]) -> bool:
         return ack_answers_request(ack, self._pending)
+
+
+def _same_dir(a: str, b: str) -> bool:
+    return bool(a) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(
+        os.path.normpath(b))
 
 
 class CampaignControlBar(QGroupBox):
@@ -233,7 +304,7 @@ class CampaignControlBar(QGroupBox):
         confirm: Callable[[str, str], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("Campaign controls (this campaign, not the rig)", parent)
+        super().__init__(parent)
         self._discover = discover
         self._requester_factory = requester_factory
         self._confirm = confirm if confirm is not None else self._ask
@@ -250,12 +321,12 @@ class CampaignControlBar(QGroupBox):
         root.addWidget(self._lbl_target)
 
         row = QHBoxLayout()
-        self._btn_pause = QPushButton("⏸  Pause Campaign")
+        self._btn_pause = QPushButton()
         self._btn_pause.setFixedHeight(30)
         self._btn_pause.clicked.connect(self._on_pause)
         row.addWidget(self._btn_pause)
 
-        self._btn_abort = QPushButton("⏹  Abort Campaign")
+        self._btn_abort = QPushButton()
         self._btn_abort.setFixedHeight(30)
         self._btn_abort.clicked.connect(self._on_abort)
         row.addWidget(self._btn_abort)
@@ -335,7 +406,7 @@ class CampaignControlBar(QGroupBox):
         # confirmation quotes the same sentence as the tooltip rather than
         # softening it.
         notes = self._latency_notes()
-        noun = self._target.noun if self._target is not None else "campaign"
+        noun = self._noun()
         if not self._confirm(
             f"Abort this {noun}?",
             f"{self._target_name()}\n\n{notes['abort']}",
@@ -361,7 +432,7 @@ class CampaignControlBar(QGroupBox):
             logger.warning("campaign_control_write_failed", action=action, error=str(exc))
             self._lbl_status.setText(
                 f"{action} could NOT be written ({exc.__class__.__name__}: {exc}). "
-                "The campaign has not been asked to stop."
+                f"The {self._noun()} has not been asked to stop."
             )
             self._apply_enabled()
             return
@@ -378,7 +449,10 @@ class CampaignControlBar(QGroupBox):
         elif action == "abort" and outcome == "applied":
             self._paused = False
         self._apply_pause_labelling()
-        self._lbl_status.setText(f"{action or 'request'} → {outcome}: {outcome_note(outcome)}")
+        carrier = ack.get("carried_by")
+        note = outcome_note(outcome, _CARRIER_NOUN if carrier else self._noun())
+        carried = f" (carried by {_CARRIER_NOUN} {carrier} to its next stage)" if carrier else ""
+        self._lbl_status.setText(f"{action or 'request'} → {outcome}{carried}: {note}")
         self.acknowledged.emit(dict(ack))
 
     # ── Rendering ────────────────────────────────────────────────────────────
@@ -390,9 +464,14 @@ class CampaignControlBar(QGroupBox):
         age = self._requester.pending_age_s or 0.0
         self._btn_pause.setEnabled(False)
         self._btn_abort.setEnabled(False)
+        waiting = (
+            f"the {self._noun()} stage answered that it had ended — waiting to see "
+            "whether the run carries the request to its next stage"
+            if self._requester.provisional is not None
+            else f"waiting for the {self._noun()} to acknowledge"
+        )
         self._lbl_status.setText(
-            f"{pending.action} requested (seq {pending.seq}) — waiting for the "
-            f"campaign to acknowledge… {age:.0f}s"
+            f"{pending.action} requested (seq {pending.seq}) — {waiting}… {age:.0f}s"
         )
 
     def _apply_enabled(self) -> None:
@@ -407,9 +486,12 @@ class CampaignControlBar(QGroupBox):
     def _apply_pause_labelling(self) -> None:
         action = "resume" if self._paused else "pause"
         notes = self._latency_notes()
+        noun = self._noun()
+        self.setTitle(f"{noun.capitalize()} controls (this {noun}, not the rig)")
         self._btn_pause.setText(
-            "▶  Resume Campaign" if self._paused else "⏸  Pause Campaign"
+            f"▶  Resume {noun.title()}" if self._paused else f"⏸  Pause {noun.title()}"
         )
+        self._btn_abort.setText(f"⏹  Abort {noun.title()}")
         self._btn_pause.setToolTip(notes[action])
         self._btn_abort.setToolTip(notes["abort"])
 
@@ -419,6 +501,10 @@ class CampaignControlBar(QGroupBox):
         if target is None or not target.controllable:
             return CONTROL_LATENCY_NOTES
         return target.latency_notes
+
+    def _noun(self) -> str:
+        """The target's kind word (``KIND_NOUNS``); ``campaign`` before one is known."""
+        return KIND_NOUNS[KIND_CAMPAIGN] if self._target is None else self._target.noun
 
     def _target_name(self) -> str:
         target = self._target

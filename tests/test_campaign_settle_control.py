@@ -355,6 +355,57 @@ async def test_settle_control_unpaused_clock_excludes_executor_hold(store, manag
     assert control.paused_s() == pytest.approx(50.0)
 
 
+@pytest.mark.asyncio
+async def test_settle_control_run_with_pause_outstanding_holds_before_first_step(
+        store, manager):
+    """Fix wave (a). A pause requested before the executor was attached reached no
+    executor (``loop.pause`` pauses only one registered at that moment), and pausing
+    an IDLE one is a no-op that ``run()`` overwrites. So the hold is taken before
+    the workflow starts, and resume then runs every step."""
+    probe = _Probe(manager.get("temp_controller"))
+    loop = _running_loop(store, manager)
+    events: list[tuple[str, dict]] = []
+    control = LoopSettleControl(loop, lambda kind, **kw: events.append((kind, kw)))
+    control.stage, control.round = "settle_round", 2
+    wf = Workflow(name="round", setup=_Probe.steps("w", 3))
+    loop.pause("look")
+    run = asyncio.ensure_future(control.run(
+        "settle_round", WorkflowExecutor(manager), lambda ex: ex.run(wf)))
+    try:
+        assert await _until(lambda: any(kind == "campaign_pause" for kind, _ in events))
+        await asyncio.sleep(0.1)
+        assert probe.calls == []
+        loop.resume()
+        await asyncio.wait_for(run, timeout=5.0)
+    finally:
+        run.cancel()
+    assert probe.calls == ["w_0", "w_1", "w_2"]
+    holds = [kw for kind, kw in events if kind == "campaign_pause"]
+    assert [(h["phase"], h["stage"], h["round"]) for h in holds] == [
+        ("holding", "settle_round", 2)]
+
+
+@pytest.mark.asyncio
+async def test_settle_control_run_with_pause_outstanding_abort_runs_no_step(
+        store, manager):
+    """Fix wave (a). An abort during that hold raises, and no step ever runs."""
+    probe = _Probe(manager.get("temp_controller"))
+    loop = _running_loop(store, manager)
+    control = LoopSettleControl(loop)
+    wf = Workflow(name="read", setup=_Probe.steps("w", 3))
+    loop.pause("look")
+    run = asyncio.ensure_future(control.run(
+        "production_read", WorkflowExecutor(manager), lambda ex: ex.run(wf)))
+    try:
+        await asyncio.sleep(0.1)
+        loop.abort("stop")
+        with pytest.raises(AbortedError):
+            await asyncio.wait_for(run, timeout=5.0)
+    finally:
+        run.cancel()
+    assert probe.calls == []
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Lane C — end to end through run_autonomous_campaign and control.json
 # ═══════════════════════════════════════════════════════════════════════════
@@ -762,4 +813,37 @@ async def test_loop_exchange_board_abort_with_non_abort_failure_returns_false(
     loop._run_workflow = _failing
     loop._allocator.allocate(1)              # board 0 is now full
     assert await loop._exchange_board() is False
+    assert loop.state is LoopState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_exchange_board_executor_self_abort_does_not_cast(store, manager):
+    """Fix wave (b). The equilibration's executor aborts ITSELF (as
+    ``_hold_for_operator`` does after ``_park_unattended``) with no operator abort:
+    the exchange is not a completed one. Every trial path treats that
+    ``AbortedError`` as STOPPED; so does this one — no suggestion, no cast, and no
+    second park from the loop on top of the executor's own."""
+    probe = _Probe(manager.get("temp_controller"))
+    loop, cast_builds, suggestions, parks = _exchange_campaign(
+        store, manager, probe,
+        equilibration=lambda: Workflow(name="equilibrate",
+                                       setup=_Probe.steps("equil", 3)))
+    probe.block_at = 2              # cast1_0, cast1_1, then equil_0 blocks
+
+    task = asyncio.ensure_future(loop.run())
+    try:
+        assert await _until(lambda: probe.calls[-1:] == ["equil_0"])
+        loop._executor.abort()      # the executor's own abort, not loop.abort()
+        probe.gate.set()
+        await asyncio.wait_for(task, timeout=20.0)
+    finally:
+        probe.gate.set()
+        task.cancel()
+
+    assert loop.abort_requested is False
+    assert probe.calls == ["cast1_0", "cast1_1", "equil_0"]
+    assert cast_builds == [[1]]                     # no second cast was built
+    assert suggestions == [0]                       # no second suggestion
+    assert len(loop._optimizer.history) == 1
+    assert parks == []
     assert loop.state is LoopState.STOPPED

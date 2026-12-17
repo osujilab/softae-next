@@ -125,7 +125,13 @@ class TestTheLoopExposesRawResultsBeforeScoring:
 
     @pytest.mark.asyncio
     async def test_a_raising_handler_never_costs_the_trial(self):
-        """An observation seam must not be able to kill a campaign."""
+        """A handler's own failure must not cost the trial or kill a campaign.
+
+        An ``AbortedError`` is the one exception: it is an operator abort, not
+        the handler failing, and it propagates so the campaign stops and parks
+        (``test_loop_post_measure_aborted_error_propagates`` in
+        ``tests/test_campaign_settle_control.py``).
+        """
         loop = AutonomousLoop.__new__(AutonomousLoop)
         loop._iteration = 0
 

@@ -1,6 +1,11 @@
 """Mock humidity PID controller — runs without hardware.
 
 Simulates the RH control loop with a Trinket PWM output.
+
+Noise comes from a private, seeded ``random.Random`` per instance, never from the
+module-global generator: the readings feed the settle's RH-stability gate, and a
+global draw made a simulated settle's round count depend on whatever earlier code
+(or an earlier test) had done to the global state. See :data:`DEFAULT_SIM_SEED`.
 """
 
 from __future__ import annotations
@@ -19,12 +24,23 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
+#: Seed of each instance's noise when neither the ``seed`` argument nor the
+#: ``sim_seed`` config key names one. Fixed rather than drawn from entropy, so a
+#: simulated session reproduces: the noise only has to look like a sensor, it is
+#: never data, and a rehearsal that went red must go red again when re-run. A
+#: caller wanting a different realisation passes a seed.
+DEFAULT_SIM_SEED = 1
+
 
 class MockRHController(BaseInstrument):
     """In-memory humidity control simulator with PID behaviour."""
 
-    def __init__(self, name: str = "rh_controller", config: dict[str, Any] | None = None):
+    def __init__(self, name: str = "rh_controller", config: dict[str, Any] | None = None,
+                 *, seed: int | None = None):
         super().__init__(name, config)
+        self.sim_seed: int = int(seed if seed is not None
+                                 else self.config.get("sim_seed", DEFAULT_SIM_SEED))
+        self._rng = random.Random(self.sim_seed)
         self._max_rh: float = float(self.config.get("max_rh", 95.0))
         # Same key, same default, same spelling as the real driver — because
         # :meth:`safe_dry` parks at it and a mock that read a different number
@@ -168,7 +184,7 @@ class MockRHController(BaseInstrument):
         if not self._wait_abort.is_set():
             # Clamped into the band: the mock is claiming to have settled, so it
             # must actually satisfy the same check the real driver applies.
-            self._rh = target + max(-tol, min(tol, random.gauss(0, tol * 0.3)))
+            self._rh = target + max(-tol, min(tol, self._rng.gauss(0, tol * 0.3)))
         if raise_on_timeout and abs(self._rh - target) > tol:
             raise InstrumentError(
                 f"RH did not reach {target:g} ±{tol:g} %RH within {timeout:g} s "
@@ -202,11 +218,11 @@ class MockRHController(BaseInstrument):
         self._last_update = now
         # Chamber temperature drifts gently around ambient regardless of the
         # control loop (it is a passive sensor reading, not an actuated value).
-        self._temp += random.gauss(0, 0.05)
+        self._temp += self._rng.gauss(0, 0.05)
         if self._running:
             tau = 20.0
             alpha = min(dt / tau, 1.0)
-            self._rh += alpha * (self._setpoint - self._rh) + random.gauss(0, 0.2)
+            self._rh += alpha * (self._setpoint - self._rh) + self._rng.gauss(0, 0.2)
             self._duty = max(0.01, min(1.0, (self._setpoint - self._rh) * 0.02 + 0.3))
             self._data.append((now - self._t0, self._rh, self._setpoint))
             if len(self._data) > 500:  # mirror the real driver's deque(maxlen=500)

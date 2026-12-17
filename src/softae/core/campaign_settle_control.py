@@ -162,9 +162,18 @@ class LoopSettleControl:
         read as an ordinary failure. An abort during the **last** step lets the
         run return normally, so the check after it is what stops a reading taken
         after the operator's abort from being used.
+
+        **A pause already outstanding is held here, before** ``go``. ``loop.pause``
+        reaches only an executor registered at that moment, and *executor* is not
+        started yet: an IDLE one ignores ``pause()`` and ``run()`` sets RUNNING
+        over it, so a pause that landed after the caller's ``gate`` would run the
+        whole workflow. No ``await`` separates the two today; this keeps one
+        added later from opening that window.
         """
         try:
             with self.attached(executor):
+                if self._loop.is_paused:
+                    await self.gate(self.stage, self.round)
                 result = await go(executor)
         except Exception as exc:
             if self.abort_requested and not isinstance(exc, AbortedError):

@@ -910,6 +910,11 @@ class AutonomousLoop:
         try:
             return await self._run()
         finally:
+            # An exit by exception after an Abort reaches no `_park`; the park is
+            # then the caller's (the wiring's `park_on_shutdown`), and it too is
+            # one `write_sp` the set flag would refuse.
+            if self._abort_requested:
+                self._release_stop_wait()
             self._running = False
 
     async def _run(self) -> tuple[dict[str, Any], float] | None:
@@ -1037,7 +1042,6 @@ class AutonomousLoop:
         # campaign ended because somebody said so, not because it finished, and
         # being able to resume it is exactly why the checkpoint exists.
         if self._abort_requested and self._park_reason is None:
-            self._release_stop_wait()
             self._park(self._abort_reason or "operator abort")
 
         best = self._optimizer.best()
@@ -1388,14 +1392,23 @@ class AutonomousLoop:
                 self._set_state(LoopState.EXECUTING)
                 await self._run_workflow(self._equilibration_builder())
             except AbortedError:
-                logger.warning("equilibration_aborted", board=new_board)
+                # Whoever aborted — the operator, or the executor itself after
+                # `_park_unattended` parked the rig — this exchange did not
+                # complete, and every trial path reads `AbortedError` as STOPPED.
+                # Only the operator's abort sets `_abort_requested`, so the check
+                # below cannot be the one that stops a cast on a parked rig.
+                logger.warning("equilibration_aborted", board=new_board,
+                               operator_abort=self._abort_requested)
+                self._set_state(LoopState.STOPPED)
+                return False
             except Exception:
                 logger.warning("equilibration_failed", exc_info=True)
         if self._abort_requested:
             # O2: an exchange an Abort landed in is not a completed exchange —
-            # whether the equilibration raised `AbortedError`, failed some other
-            # way under the hold flags the abort set, or the abort came at the
-            # prompt. Returning True here let the round suggest, allocate and
+            # whether the equilibration failed some other way under the hold
+            # flags the abort set, or the abort came at the prompt (an
+            # `AbortedError` already left above). Returning True here let the
+            # round suggest, allocate and
             # cast. STOPPED + False is the round paths' own abort exit, and
             # `_run` parks after the loop.
             self._set_state(LoopState.STOPPED)
@@ -1651,7 +1664,17 @@ class AutonomousLoop:
         Hardware is made safe by the caller's ``on_park`` handler (which calls
         :func:`softae.core.safe_park.safe_park`) — the loop's job is to stop and
         say why, not to drive instruments directly.
+
+        **After an Abort, every park releases the hold flags first** — not only
+        the Abort's own park. A trial an Abort cut into can still end in a hard
+        fault or a failure-streak park (the refusal the flag itself causes is
+        enough to feed the streak), and ``on_park``'s ``write_sp(10 °C)`` is
+        refused while ``_stop_wait`` is set. Every caller runs on the loop's own
+        thread after the workflow has returned or raised, which is the condition
+        :meth:`_release_stop_wait` needs.
         """
+        if self._abort_requested:
+            self._release_stop_wait()
         self._park_reason = reason
         logger.error("loop_parked", iteration=self._iteration, reason=reason)
         if self.on_park:

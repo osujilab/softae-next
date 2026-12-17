@@ -211,6 +211,7 @@ def attached_refusal_line(
 def attached_connect_refusal(
     action: str,
     campaign: tuple[str, str] | None,
+    rig_lock: Any = None,
 ) -> str:
     """Why Connect All (or Connect) is not attempted from an attached window.
 
@@ -221,7 +222,7 @@ def attached_connect_refusal(
     """
     return (
         f"{action} was not attempted. This window was opened while "
-        f"{_holder_phrase(campaign)} held the rig and cannot take control. "
+        f"{_holder_phrase(campaign, rig_lock)} held the rig and cannot take control. "
         f"Once that run has finished, {RELAUNCH_TO_TAKE_RIG}."
     )
 

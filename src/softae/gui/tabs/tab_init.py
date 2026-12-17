@@ -643,7 +643,8 @@ class InitCalibrationTab(QWidget):
             self._launch_mode.reason)
         QMessageBox.warning(
             self, "This window cannot take the rig",
-            attached_connect_refusal(action, self._launch_mode.campaign))
+            attached_connect_refusal(action, self._launch_mode.campaign,
+                                     self._launch_mode.holder))
         return True
 
     def _refuse_if_rig_held(self, action: str) -> bool:

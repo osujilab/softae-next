@@ -170,12 +170,17 @@ def rig(fake_clock, monkeypatch):
     assert not the_rig.hooks, f"scripted points never reached: {sorted(the_rig.hooks)}"
 
 
-def _read(tmp_path, store, chemistry, rig: Rig, *, via_run_read: bool = False):
-    """Register run A on the mock rig, then read it (run B). Returns ``(run_a, result)``."""
+def _read(tmp_path, store, chemistry, rig: Rig, *, via_run_read: bool = False,
+          sheet_kw: dict[str, Any] | None = None):
+    """Register run A on the mock rig, then read it (run B). Returns ``(run_a, result)``.
+
+    ``sheet_kw`` goes to :func:`sheet_text` (e.g. ``min_hold_s``, ``rh_band_pct``).
+    """
     from softae.drivers.factory import create_manager
 
     chem, sols = chemistry
-    sheet = load_sheet(write_sheet(tmp_path / "s.toml", sheet_text(PLAIN_WELLS)))
+    sheet = load_sheet(write_sheet(tmp_path / "s.toml",
+                                   sheet_text(PLAIN_WELLS, **(sheet_kw or {}))))
     rig.store = store
 
     async def _go():
@@ -307,23 +312,36 @@ def test_adopt_settle_paused_seconds_do_not_count_toward_min_hold(
     Rounds take no fake time here, so round k ends at 240·k unpaused seconds. A
     1000 s pause after round 0 would put the raw clock past the floor at round 3
     (1720 s); the unpaused clock reaches it only at round 7 (1680 s).
+
+    The floor is pinned here rather than inherited from the fixture, and the RH
+    band is widened to 100 %RH so the room cannot be what holds a round: the mock
+    RH relaxes on wall-clock time under this fake clock, so its noise random-walks
+    against the shipped 1.5 %RH band and, for some draws, blocks rounds 2-4 on RH
+    (mock seed 11) or holds the phase past round 7 (seed 6). The mock σ is the
+    same every round, so with the room ruled out the floor is the ONLY thing that
+    can keep a settled round going -- which is what this test is about.
     """
     held_for_s, min_hold_s, gap_s = 1000.0, 1500.0, 240.0
     rig.hooks[("sleep", 1)] = _pause
     rig.hooks[("event", actl.PAUSE_EVENT, "holding")] = _resume_on_hold(held_for_s)
-    _run_a_id, result = _read(tmp_path, store, chemistry, rig)
+    _run_a_id, result = _read(tmp_path, store, chemistry, rig,
+                              sheet_kw={"min_hold_s": min_hold_s, "rh_band_pct": 100.0})
 
     assert result.status == "done"
     verdict = rig.of("settle_verdict")[0]
+    assert verdict["rh_stability_pct"] == pytest.approx(100.0)  # the band did land
+    assert not verdict["rh_limited"]
     assert verdict["paused_s"] == pytest.approx(held_for_s)
     assert verdict["min_hold_s"] == pytest.approx(min_hold_s)
     assert verdict["settle_outcome"] == "settled"
     assert verdict["held_s"] == pytest.approx(rig.clock.t - held_for_s)
     assert verdict["held_s"] >= min_hold_s > verdict["held_s"] - gap_s
     assert verdict["n_rounds"] == 8
-    # Round 3 settled with the RAW clock already past the floor, and was held.
+    # Round 3 settled with the RAW clock already past the floor, and was held;
+    # so was every settled round after it, up to the last one before round 7.
     assert 3 * gap_s + held_for_s >= min_hold_s
-    assert 3 in verdict["floor_held_rounds"]
+    held = verdict["floor_held_rounds"]
+    assert 3 in held and held == list(range(held[0], 7)), held
 
 
 def test_adopt_mock_pause_during_production_read_lands_between_channels(

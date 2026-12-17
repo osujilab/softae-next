@@ -57,7 +57,6 @@ from softae.gui.widgets.campaign_control import (
 )
 from softae.tools import campaign as campaign_cli
 
-
 # ── Fixtures and helpers ────────────────────────────────────────────────────
 
 
@@ -506,3 +505,122 @@ class TestKindAwareNotes:
         gui_bar = self._adopt_bar(tmp_path)
         gui_bar._btn_pause.click()
         assert read_control_request(tmp_path).action == "pause"
+
+
+# ── An ``ended`` is provisional until the holder leaves (fix wave item 3) ────
+
+
+@dataclass
+class _Holder:
+    """A rig claim the test can move, retitle or release between polls."""
+
+    lock: object = None
+
+    def __call__(self):
+        return self.lock
+
+
+class TestEndedIsProvisional:
+    """The campaign stage of a chain answers ``ended``; the chain then carries.
+
+    The bar used to resolve on the first ack for its seq, so it showed "nothing
+    to stop" while the chain went on to obey the request at its boundary. An
+    ``ended`` without ``carried_by`` now resolves only when a later ack for the
+    same seq arrives, or once the holder no longer holds the rig at this run
+    directory.
+    """
+
+    @pytest.fixture
+    def holder(self, monkeypatch, tmp_path):
+        held = _Holder(_FakeLock(log_path=str(tmp_path)))
+        monkeypatch.setattr("softae.core.campaign_discovery.read_run_lock", held)
+        return held
+
+    def _requester_with_ended(self, tmp_path, action="abort"):
+        requester = CampaignControlRequester(str(tmp_path))
+        requester.request(action)
+        _append_ack(tmp_path, seq=1, action=action, outcome="ended")
+        return requester
+
+    def test_requester_ended_then_carried_ack_resolves_carried(self, holder, tmp_path):
+        requester = self._requester_with_ended(tmp_path)
+        assert requester.poll() is None
+        assert requester.poll() is None
+        _append_ack(tmp_path, seq=1, action="abort", outcome="applied",
+                    carried_by="chain-7")
+        ack = requester.poll()
+        assert ack is not None
+        assert (ack["outcome"], ack["carried_by"]) == ("applied", "chain-7")
+        assert requester.pending is None
+
+    def test_requester_ended_holder_gone_resolves_ended(self, holder, tmp_path):
+        requester = self._requester_with_ended(tmp_path)
+        assert requester.poll() is None
+        holder.lock = None
+        ack = requester.poll()
+        assert ack is not None and ack["outcome"] == "ended"
+        assert requester.pending is None
+
+    def test_requester_ended_holder_still_present_stays_pending(self, holder, tmp_path):
+        requester = self._requester_with_ended(tmp_path)
+        for _ in range(3):
+            assert requester.poll() is None
+        assert requester.pending is not None
+        assert requester.provisional["outcome"] == "ended"
+
+    def test_requester_ended_holder_moved_to_another_dir_resolves_ended(
+        self, holder, tmp_path
+    ):
+        requester = self._requester_with_ended(tmp_path)
+        assert requester.poll() is None
+        holder.lock = _FakeLock(log_path=str(tmp_path / "run_b"))
+        assert requester.poll()["outcome"] == "ended"
+
+    def test_requester_ended_other_process_at_same_dir_resolves_ended(
+        self, holder, tmp_path
+    ):
+        """A resume at the same run directory is a new holder, not the carry."""
+        requester = self._requester_with_ended(tmp_path)
+        assert requester.poll() is None
+        holder.lock = _FakeLock(log_path=str(tmp_path), pid=9999)
+        assert requester.poll()["outcome"] == "ended"
+
+    def test_requester_ended_lock_unreadable_stays_pending(
+        self, monkeypatch, tmp_path
+    ):
+        def explode():
+            raise OSError("lock volume offline")
+
+        monkeypatch.setattr("softae.core.campaign_discovery.read_run_lock", explode)
+        requester = self._requester_with_ended(tmp_path)
+        assert requester.poll() is None
+        assert requester.poll() is None
+        assert requester.pending is not None
+
+    def test_requester_ended_carried_by_chain_resolves_immediately(
+        self, holder, tmp_path
+    ):
+        """The chain's own ``ended`` (it has itself finished) is the true end."""
+        requester = CampaignControlRequester(str(tmp_path))
+        requester.request("abort")
+        _append_ack(tmp_path, seq=1, action="abort", outcome="ended",
+                    carried_by="chain-7")
+        assert requester.poll()["outcome"] == "ended"
+
+    def test_control_bar_ended_then_carried_shows_the_carry(
+        self, holder, bar, tmp_path
+    ):
+        bar._btn_abort.click()
+        _append_ack(tmp_path, seq=1, action="abort", outcome="ended")
+        bar.refresh()
+        bar.refresh()
+        assert bar.pending is not None
+        text = bar._lbl_status.text()
+        assert "nothing to stop" not in text
+        assert "carries" in text
+        _append_ack(tmp_path, seq=1, action="abort", outcome="applied",
+                    carried_by="chain-7")
+        bar.refresh()
+        assert bar.pending is None
+        text = bar._lbl_status.text()
+        assert "applied" in text and "chain-7" in text
