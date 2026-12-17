@@ -51,9 +51,9 @@ same reason the axis keys of a composition are all written out:
   :meth:`~softae.core.run_plan.RunPhase.__post_init__` itself, whose message is
   surfaced rather than restated).
 * **A settle window states all three of its durations.** ``min_hold_s`` is the
-  cure and belongs to the recipe, ``max_hold_s`` is the ceiling that makes the
-  phase terminate, ``round_period_s`` is instrument time per sample; none can be
-  invented.
+  earliest the phase may stop on a settled window (rounds start at once; it is
+  never a wait), ``max_hold_s`` is the ceiling that makes the phase terminate,
+  ``round_period_s`` is the gap after each round; none can be invented.
 
 **Absence and nothing are two different statements, and they are spelled
 differently on purpose.** On a ``conditions`` axis, absence *is* nothing:
@@ -688,10 +688,10 @@ def _settle_from_dict(raw: Any, index: int) -> SettlePlan:
     missing = [k for k in _SETTLE_REQUIRED if k not in raw]
     if missing:
         raise ValueError(
-            f"{where} is missing {missing}. min_hold_s is the cure time and "
-            f"belongs to the recipe, max_hold_s is the ceiling that guarantees "
-            f"the phase terminates, and round_period_s is instrument time spent "
-            f"per sample — none of the three has a safe default")
+            f"{where} is missing {missing}. min_hold_s is the earliest the "
+            f"phase may stop on a settled window, max_hold_s is the ceiling "
+            f"that guarantees the phase terminates, and round_period_s is the "
+            f"gap slept after each round — none of the three has a safe default")
 
     kwargs: dict[str, Any] = {k: _number(raw[k], f"{where} '{k}'")
                               for k in _SETTLE_REQUIRED}

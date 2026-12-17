@@ -181,7 +181,8 @@ class AdoptionPlan:
                          "the wells stay untouched, so the command can be re-run")
         s = self.settle
         lines.append("Settle: none" if s is None else
-                     f"Settle: min_hold {s.min_hold_s:g} s, round {s.round_period_s:g} s, "
+                     f"Settle: rounds from the start, no early stop before "
+                     f"{s.min_hold_s:g} s, gap {s.round_period_s:g} s, "
                      f"max_hold {s.max_hold_s:g} s, tol {s.settle_tol_rel:g}, "
                      f"{s.settle_n_rounds} rounds, criterion {s.criterion}, "
                      f"RH stability {s.rh_stability_pct}")

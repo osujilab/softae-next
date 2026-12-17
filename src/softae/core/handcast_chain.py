@@ -535,6 +535,11 @@ class ChainControl:
 
     # ── the directories the chain has left ───────────────────────────────
 
+    @property
+    def left_dirs(self) -> tuple[Path, ...]:
+        """Every run directory the chain has left, in the order it left them."""
+        return tuple(self._left)
+
     def leave(self, run_dir: Any, run_id: str) -> None:
         """At a boundary, AFTER the retitle: answer what *run_dir* owes, keep polling it."""
         run_dir = Path(run_dir)

@@ -492,6 +492,10 @@ def test_chain_keyboard_interrupt_mid_settle_parks_names_read(
     with DataStore(project) as store:
         run_b = runs_by_mode(project)[adopt.ADOPT_MODE][0]
         assert store.run_outcome(run_b)["status"] != "done"
+        # Mid-settle: the first settle sleep follows round 0 (no pre-round wait
+        # since 2026-12-16), so exactly one round was measured before the interrupt.
+        assert [e["round"] for e in events(store, run_b)
+                if e["type"] == "settle_round"] == [0]
 
 
 def test_chain_partial_cast_reads_what_exists_and_exits1(tmp_path, rig, monkeypatch, capsys):

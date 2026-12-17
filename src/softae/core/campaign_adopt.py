@@ -94,7 +94,7 @@ def settle_clock() -> tuple[Any, Any]:
     """``(sleep, now)`` for the settle hold; ``(None, None)`` is real time.
 
     The one seam the CLI reads, so a test can drive ``run`` end to end on a fake
-    clock instead of spending the spec's 25-minute ``min_hold_s``.
+    clock instead of spending real hours of settle rounds.
     """
     return None, None
 

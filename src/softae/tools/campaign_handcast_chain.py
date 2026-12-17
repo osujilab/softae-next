@@ -18,7 +18,8 @@ three runs.
 
 Pause/Resume/Abort reach the live stage (:class:`~softae.core.handcast_chain.ChainControl`).
 An operator's abort ends exit 1 with its own recovery line (``_aborted_recovery``): a
-boundary abort is parked here; run B's and the campaign's park themselves.
+boundary abort is parked here, and that park is recorded in every run directory the
+chain left (``_record_park``); run B's and the campaign's park themselves.
 """
 
 from __future__ import annotations
@@ -204,6 +205,24 @@ def _printers(store: Any, manager: Any, launch: ChainLaunch):
     return _for
 
 
+def _record_park(run_dirs: tuple[Any, ...], reason: str, result: Any) -> None:
+    """A boundary abort's park, ``park`` then ``safe_park``, in each run directory left.
+
+    The fields the campaign's and run B's own parks write (``_on_park``,
+    ``campaign_adopt._park_on_abort``): the E-Stop ladder waits on them in whichever
+    directory it was pressed against, and ``hold_state`` reads the ``park`` time.
+    Written here, inside ``_cmd_rig``'s claim, so they precede its release. Nothing
+    when *result* is ``None``: the guard had already parked, so this park did not
+    happen (as ``_park_on_abort``).
+    """
+    if result is None:
+        return
+    for run_dir in run_dirs:
+        chain.append_event(run_dir, "park", reason=reason)
+        chain.append_event(run_dir, "safe_park", ok=result.ok, actions=result.actions,
+                           errors=result.errors, skipped=result.skipped)
+
+
 async def _on_rig(manager: Any, store: Any, launch: ChainLaunch, unfinished: Any,
                   box: dict[str, Any]) -> chain.ChainResult:
     """P4 + the stages: connect → recovery park → chain → disconnect (once each)."""
@@ -222,8 +241,9 @@ async def _on_rig(manager: Any, store: Any, launch: ChainLaunch, unfinished: Any
     except _NO_PARK:
         raise
     except chain.ChainAborted as exc:
-        park_on_shutdown(manager, f"campaign handcast chain aborted by operator before "
-                                  f"the {exc.stage} stage: {exc.reason}"[:300])
+        reason = (f"campaign handcast chain aborted by operator before the {exc.stage} "
+                  f"stage: {exc.reason}")[:300]
+        _record_park(runner.control.left_dirs, reason, park_on_shutdown(manager, reason))
         raise
     except BaseException:
         park_on_shutdown(manager, "campaign handcast chain unwinding")

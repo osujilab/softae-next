@@ -156,9 +156,10 @@ class HandcastPlan:
                      + (c.label() if c is not None else "none driven")
                      + (f" (temperature wait <= {c.approach_timeout_s:g} s)" if c else ""))
         if st is not None:
-            lines.append(f"   settle on '{self.spec.measurement.preset}': min_hold "
-                         f"{st.min_hold_s:g} s, round {st.round_period_s:g} s, max_hold "
-                         f"{st.max_hold_s:g} s, tol {st.settle_tol_rel:g}")
+            lines.append(f"   settle on '{self.spec.measurement.preset}': rounds from the "
+                         f"start, no early stop before {st.min_hold_s:g} s, gap "
+                         f"{st.round_period_s:g} s, max_hold {st.max_hold_s:g} s, "
+                         f"tol {st.settle_tol_rel:g}")
         if self.settle_exclude:
             lines.append(f"   reference wells {sorted(self.settle_exclude)}: measured every "
                          "round and in the production read, EXCLUDED from the settle "

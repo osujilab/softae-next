@@ -41,8 +41,12 @@ from softae.core.campaign_discovery import (
     find_running_campaign,
 )
 from softae.core.campaign_events import (
+    CampaignNarrator,
+    ControlWatcher,
+    control_path,
     events_path,
     read_control_request,
+    read_events,
     write_control_request,
 )
 from softae.gui.widgets import campaign_control
@@ -318,14 +322,24 @@ class TestAckResolution:
         assert expected in text
         assert "The run is unchanged" in text
 
-    def test_seqless_unreadable_ack_resolves_the_pending_request(self, bar, tmp_path):
-        """The watcher omits ``seq`` when the file could not be parsed at all.
+    def test_file_level_unreadable_ack_resolves_the_pending_request(self, bar, tmp_path):
+        """The run could not parse the file: its ack quotes no request, and the seq it
+        carries on disk is the narrator's stream counter, not the request's.
 
-        Matching on seq alone would leave that press pending forever — the one
-        outcome where the operator most needs an answer.
+        Written by the real watcher through the real narrator, because that is the
+        shape the bar meets: a hand-written seqless ack is one production cannot
+        write. Matching on seq would leave this press pending forever, the one outcome
+        where the operator most needs an answer.
         """
+        narrator = CampaignNarrator(tmp_path, heartbeat_s=0)
+        watcher = ControlWatcher(tmp_path, handlers={"abort": lambda _req: "applied"},
+                                 on_ack=lambda ack: narrator.record("control_ack", ack))
         bar._btn_abort.click()
-        _append_ack(tmp_path, outcome="unreadable", path=str(tmp_path / "control.json"))
+        control_path(tmp_path).write_text('{"seq": 1, "act', encoding="utf-8")
+        watcher.poll_once()
+        narrator.close()
+        [ack] = [e for e in read_events(tmp_path)[0] if e["type"] == "control_ack"]
+        assert "action" not in ack and ack["seq"] != 1
         bar.refresh()
         assert bar.pending is None
         assert "REFUSED" in bar._lbl_status.text()

@@ -59,6 +59,7 @@ from softae.core.campaign_events import (
     open_control_watcher,
     open_narrator,
 )
+from softae.core.campaign_settle_control import LoopSettleControl
 from softae.core.data_store import DataStore
 from softae.core.electrode_allocator import ElectrodeAllocator
 from softae.core.deposition_recipe import (
@@ -113,6 +114,7 @@ from softae.core.alerts import CRITICAL, WARNING, Alert, raise_alert
 from softae.core.safe_park import safe_park
 from softae.core.shutdown import park_on_shutdown
 from softae.core.task_catalog import TaskCatalog
+from softae.errors import AbortedError
 from softae.optimizers import (
     BaseOptimizer,
     BayesianOptimizer,
@@ -753,9 +755,10 @@ class CampaignSpec:
         if missing:
             raise ValueError(
                 f"equilibration_method='{SETTLE_METHOD}' requires {missing}; "
-                f"min_hold_s is the cure time and belongs to the recipe, and "
-                f"max_hold_s is the ceiling that makes the phase terminate — "
-                f"neither has a safe default"
+                f"min_hold_s is the earliest the phase may stop on a settled "
+                f"window and belongs to the recipe, and max_hold_s is the "
+                f"ceiling that makes the phase terminate — neither has a safe "
+                f"default"
             )
         return SettlePlan(**supplied)
 
@@ -2919,6 +2922,12 @@ class SettleOutcome:
     deviation_by_channel: dict[int, "WellVerdict"] = field(default_factory=dict)
     #: F6 S5: judged wells the erratic rule set aside in the last window.
     set_aside: list[int] = field(default_factory=list)
+    #: The stop floor this phase ran under, and the rounds whose window settled
+    #: before it and so did not stop the phase. Their presence in a record marks
+    #: rounds-from-start semantics (2026-12-16): before that, ``min_hold_s`` was
+    #: slept before round 0 and neither key was written.
+    min_hold_s: float | None = None
+    floor_held_rounds: list[int] = field(default_factory=list)
 
     @property
     def settled(self) -> bool:
@@ -2955,6 +2964,8 @@ class SettleOutcome:
                 for ch, wv in self.deviation_by_channel.items()
             },
             "set_aside": list(self.set_aside),
+            "min_hold_s": self.min_hold_s,
+            "floor_held_rounds": list(self.floor_held_rounds),
         }
 
     def well_word(self, channel: int) -> "WellVerdict | None":
@@ -3035,10 +3046,19 @@ async def drive_settle_phase(
 
     The loop the spec describes, and nothing else:
 
-    1. hold ``min_hold_s`` **before** the first round (the bulk of a cure);
-    2. measure every channel in scope every ``round_period_s``;
-    3. stop as soon as :class:`SettleTracker` says the trailing window settled;
-    4. stop unconditionally at ``max_hold_s``, whatever the tracker says.
+    1. measure round 0 as soon as the phase starts — no wait before it;
+    2. measure every channel in scope again ``round_period_s`` after each round;
+    3. stop as soon as :class:`SettleTracker` says the trailing window settled,
+       but **never before** ``min_hold_s`` has elapsed: a window that settles
+       earlier is recorded in ``floor_held_rounds`` and the rounds go on;
+    4. stop at the first round end past ``max_hold_s``, whatever the tracker
+       says. The last sleep is clipped to the deadline and one round may start
+       *at* it, so a phase can outlast ``max_hold_s`` by one round.
+
+    ``min_hold_s`` is a floor on the *stop*, never a wait (operator ruling
+    2026-12-16) — the semantics ``workflows/equilibration.py`` and
+    ``tools/eis_validate_hold.py`` already had. ``min_hold_s == max_hold_s``
+    therefore gives a fixed-length trace with no early stop.
 
     Everything time-shaped is injected (``measure_round`` / ``sleep`` / ``now``)
     so the phase is testable end-to-end against fabricated rounds — no rig, no
@@ -3111,11 +3131,11 @@ async def drive_settle_phase(
 
     start = now()
     deadline = start + float(plan.max_hold_s)
-    await sleep(float(plan.min_hold_s))
 
     last_raws: dict[int, Any] = {}
     n_rounds = 0
     settled_early = False
+    floor_held_rounds: list[int] = []
     while True:
         raws = dict(await measure_round(n_rounds))
         n_rounds += 1
@@ -3136,8 +3156,10 @@ async def drive_settle_phase(
         if on_round is not None:
             on_round(n_rounds - 1, check)
         if tracker.settled:
-            settled_early = True
-            break
+            if now() - start >= float(plan.min_hold_s):
+                settled_early = True
+                break
+            floor_held_rounds.append(n_rounds - 1)
         remaining = deadline - now()
         if remaining <= 0:
             break
@@ -3173,6 +3195,8 @@ async def drive_settle_phase(
                     if tracker.last_rate is not None else {}),
         deviation_by_channel=dict(tracker.last.by_well) if tracker.last else {},
         set_aside=list(tracker.last.set_aside) if tracker.last else [],
+        min_hold_s=float(plan.min_hold_s),
+        floor_held_rounds=floor_held_rounds,
     )
     logger.info("campaign_settle_verdict", channels=list(channels),
                 **outcome.as_dict())
@@ -5204,8 +5228,11 @@ async def run_autonomous_campaign(
 
             A nested executor is sound here: the run lock is re-entrant per
             process (a workflow that nests another is unaffected), and the outer
-            executor has already returned by the time this runs.
+            executor has already returned by the time this runs. Pause and Abort
+            reach it through ``settle_control`` (Q4): an aborted sweep raises
+            ``AbortedError`` and the trial is not told.
             """
+            await settle_control.gate("confirmation")
             wf = _stamp_re_connection(
                 build_confirmation_workflow(spec, channel, attempt), re_connection)
             if wf is None:
@@ -5218,7 +5245,8 @@ async def run_autonomous_campaign(
             executor.on_step_complete = (
                 lambda step, idx, total, result, *_: captured.update(
                     {step.name: result}))
-            await executor.run(wf)
+            await settle_control.run("confirmation", executor,
+                                     lambda ex: ex.run(wf))
             # Keep the tag index in step with what ran, so anything reading tags
             # sees the confirm marking rather than an unknown step name.
             trial_step_tags.update(wf.metadata.get(_MEASUREMENT_TAGS_KEY) or {})
@@ -5315,6 +5343,9 @@ async def run_autonomous_campaign(
         # optimiser fed a σ off a still-drying film cannot tell a better
         # formulation from one that was measured later.
         settle_verdicts: list[dict[str, Any]] = []
+        #: The phase in flight (channels, clock, start, rounds, paused_before), so
+        #: an abort can say where it landed. Empty outside a settle phase.
+        settle_phase: dict[str, Any] = {}
 
         def _primary_channels(step_results: dict[str, Any]) -> dict[int, str]:
             """``{channel: step name}`` for this trial's objective-bearing sweeps.
@@ -5342,7 +5373,12 @@ async def run_autonomous_campaign(
         async def _settle_round(
             round_channels: list[int], round_index: int
         ) -> dict[int, Any]:
-            """One round: re-read every channel in scope. No cast, no new well."""
+            """One round: re-read every channel in scope. No cast, no new well.
+
+            Gated and attached through ``settle_control``: a pause holds before
+            the round or at its next well, an abort refuses the next well.
+            """
+            await settle_control.gate("settle_round", round_index)
             wf = _stamp_re_connection(
                 build_settle_round_workflow(spec, round_channels, round_index),
                 re_connection)
@@ -5362,7 +5398,8 @@ async def run_autonomous_campaign(
                     {step.name: result}))
             started = _now_iso()
             try:
-                await executor.run(wf)
+                await settle_control.run("settle_round", executor,
+                                         lambda ex: ex.run(wf))
             finally:
                 # Bounded even on failure: a round that died halfway still wrote
                 # whatever conditions rows it got to, and those are the honest
@@ -5408,16 +5445,21 @@ async def run_autonomous_campaign(
                 return None
             return round_rh_median([row[0] for row in rows])
 
-        def _record_settle(outcome: SettleOutcome, round_channels: list[int]) -> None:
+        def _record_settle(outcome: SettleOutcome, round_channels: list[int],
+                           paused_s: float = 0.0) -> None:
             """Say which of the three outcomes this was — and keep saying it.
 
             The event stream dies with the process, so the verdict also goes to a
             sidecar beside the run: a σ taken at ``ceiling`` is a weaker claim
             than one taken at ``settled``, and a reader months later must be able
-            to tell which one the campaign recorded.
+            to tell which one the campaign recorded. ``paused_s`` (operator
+            holds, excluded from ``held_s``) is written only when there were any,
+            as on the adopt path.
             """
             payload = {"iteration": loop.iteration,
                        "channels": list(round_channels), **outcome.as_dict()}
+            if paused_s > 0:
+                payload["paused_s"] = paused_s
             settle_verdicts.append(payload)
             emit("settle_verdict", **payload)
             try:
@@ -5475,11 +5517,23 @@ async def run_autonomous_campaign(
             because a film equilibrated slowly is the failure mode P0–P1 exists
             to prevent. What the ceiling changes is the *claim*, and the claim is
             recorded.
+
+            **An abort is not an outcome.** Pause and Abort reach every round,
+            sleep and the production read through ``settle_control``; an abort
+            raises ``AbortedError`` out of here with no verdict written
+            (``_equilibrate_then_label`` records ``settle_aborted``).
             """
+            import asyncio
+            import time
+
             targets = _primary_channels(step_results)
             if not targets:
                 return step_results
             round_channels = sorted(targets)
+            settle_clock = settle_control.unpaused(time.monotonic)
+            settle_phase.update(channels=list(round_channels), clock=settle_clock,
+                                start=settle_clock(), rounds=0,
+                                paused_before=settle_control.paused_s())
             watch_basis = SettleBasisWatch(lambda **kw: emit(
                 "settle_basis_changed", iteration=loop.iteration, **kw))
 
@@ -5498,6 +5552,7 @@ async def run_autonomous_campaign(
                 spelled the same way as *"judged and not settled"* is how a reader
                 concludes a phase was evaluated when it was not.
                 """
+                settle_phase["rounds"] = round_index + 1
                 emit("settle_round", iteration=loop.iteration,
                      channels=list(round_channels), round=round_index,
                      judged=check is not None,
@@ -5515,7 +5570,13 @@ async def run_autonomous_campaign(
                 r1_bound_ohms=settle_r1_bound_ohms(),
                 rh_for_round=_settle_round_rh,
                 on_round=_on_settle_round,
+                # Paused seconds come off min_hold/max_hold/held_s (Q2), and an
+                # abort cuts the inter-round sleep within one watcher poll.
+                sleep=lambda s: settle_control.sleep(asyncio.sleep, s),
+                now=settle_clock,
             )
+            paused_s = round(
+                settle_control.paused_s() - settle_phase["paused_before"], 1)
             # T11.33: every well's BOARD certification, and its own word / slope
             # / bound where the criterion computed one, ride onto the production
             # row through the step's tags — the same funnel `fixture_id`,
@@ -5532,20 +5593,27 @@ async def run_autonomous_campaign(
             # settle round carries makes that substitution wrong.
             from softae.workflows.workflow_executor import WorkflowExecutor
 
+            await settle_control.gate("production_read")
             try:
-                raws = await take_production_read(
-                    spec, round_channels, measurement=production_measurement,
-                    executor=WorkflowExecutor(manager, data_store=data_store,
-                                              run_id=run_id),
-                    sample_uuid_by_channel=trial_sample_uuids,
-                    extra_tags_by_channel=settle_tags_by_channel,
-                    re_connection=re_connection)
+                raws = await settle_control.run(
+                    "production_read",
+                    WorkflowExecutor(manager, data_store=data_store, run_id=run_id),
+                    lambda executor: take_production_read(
+                        spec, round_channels, measurement=production_measurement,
+                        executor=executor,
+                        sample_uuid_by_channel=trial_sample_uuids,
+                        extra_tags_by_channel=settle_tags_by_channel,
+                        re_connection=re_connection))
+            except AbortedError:
+                # Not a failed read, and no fallback to the last settle round:
+                # the trial is dropped, never told (Q5).
+                raise
             except Exception as exc:
                 # A read that RAISES is a failed read, and gets the same answer as
                 # one that returns `None` — per channel, labelled, below. Letting
                 # it propagate would be far worse than it looks: this runs under
-                # `AutonomousLoop._post_measure`, which catches everything and
-                # returns the results untouched, so the trial would keep its stale
+                # `AutonomousLoop._post_measure`, which catches everything but an
+                # abort and returns the results untouched, so the trial would keep its stale
                 # pre-settle sweep, `_record_settle` would never run, no verdict
                 # would reach `settle.json`, and `rh_escalation` would never see
                 # this phase — all of it announced by one `trial_measured_hook_
@@ -5584,7 +5652,7 @@ async def run_autonomous_campaign(
                                    "reading is its last settle round")
                 if raw is not None:
                     step_results[name] = raw
-            _record_settle(outcome, round_channels)
+            _record_settle(outcome, round_channels, paused_s=paused_s)
             # Last, and it matters: the park this may raise must land *after* the
             # batch is measured and its verdict written, which is what siting the
             # check here — on `on_trial_measured`, after `_record_settle` — buys
@@ -5595,8 +5663,25 @@ async def run_autonomous_campaign(
         async def _equilibrate_then_label(
             step_results: dict[str, Any]
         ) -> dict[str, Any]:
-            """Settle first, gate second — the gate must judge the recorded sweep."""
-            return await _confirm_and_label(await _equilibrate(step_results))
+            """Settle first, gate second — the gate must judge the recorded sweep.
+
+            An abort anywhere in the two leaves one ``settle_aborted`` record —
+            where it landed and how long the phase had held — and no verdict.
+            """
+            settle_phase.clear()
+            try:
+                return await _confirm_and_label(await _equilibrate(step_results))
+            except AbortedError:
+                if settle_phase:
+                    emit("settle_aborted", iteration=loop.iteration,
+                         channels=settle_phase["channels"],
+                         stage=settle_control.stage, round=settle_control.round,
+                         rounds_completed=settle_phase["rounds"],
+                         held_s=round(settle_phase["clock"]()
+                                      - settle_phase["start"], 1),
+                         paused_s=round(settle_control.paused_s()
+                                        - settle_phase["paused_before"], 1))
+                raise
 
         loop = AutonomousLoop(
             optimizer=optimizer,
@@ -5625,6 +5710,10 @@ async def run_autonomous_campaign(
             sample_uuid_for=sample_uuid_for,
             cast_only=cast_only,
         )
+        # Pause and Abort for the reads `on_trial_measured` runs outside the
+        # trial executor: settle rounds, the production read and confirmation
+        # sweeps (campaign_settle_control_spec.md). State stays the loop's.
+        settle_control = LoopSettleControl(loop, emit)
 
         if resume_plan is not None:
             # Continue the iteration count rather than restarting it. With

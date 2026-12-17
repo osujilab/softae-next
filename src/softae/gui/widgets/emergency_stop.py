@@ -35,12 +35,18 @@ as always alive by design, so against a cross-host campaign there is no process
 id here to check and none to stop.
 
 And what holds the rig decides it too. Rung 4 terminates a process, and it is
-offered against a **campaign** and nothing else
+offered against the controllable runs declared in
+:data:`~softae.gui.estop_kinds.LADDER_KINDS` — a campaign, an adoption read, a
+hand-cast read, the hand-cast chain — and nothing else
 (:func:`~softae.gui.estop_ladder.reachable_rungs`): a ``gui:`` holder is another
 softae window, which parks the rig when it is closed and publishes no event
 stream to judge it by, so terminating it is both unnecessary and unjudgeable.
 That case gets :data:`LABEL_OTHER_WINDOW` and a tooltip that names the act which
 works — the other window's own E-Stop — rather than a refusal.
+
+The label is the launch-time promise; the **press** reads the lock again
+(:func:`~softae.gui.estop_target.resolve_press_target`), so the ladder is aimed
+at whatever holds the rig when the button is pressed, not when the window opened.
 """
 
 from __future__ import annotations
@@ -52,13 +58,14 @@ import structlog
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QPushButton, QMessageBox
 
+from softae.gui.estop_kinds import LADDER_KINDS, kind_noun
 from softae.gui.estop_ladder import (
-    KIND_CAMPAIGN,
     KIND_GUI,
     holder_kind,
     reachable_rungs,
 )
 from softae.gui.launch_mode import OWNER_MODE, LaunchMode
+from softae.gui.widgets.rig_owner import campaign_identity
 
 if TYPE_CHECKING:
     from softae.server.manager import InstrumentManager
@@ -146,11 +153,12 @@ def _label_for(mode: LaunchMode, rungs: tuple[int, ...], kind: str) -> str:
     return LABEL_REQUEST_ONLY
 
 
-def _campaign_name(campaign: tuple[str, str] | None) -> str:
+def _campaign_name(campaign: tuple[str, str] | None, noun: str = "campaign") -> str:
     if not campaign:
         return "another process"
     name, run_id = campaign
-    return f"{name or 'a campaign'} (run {run_id})" if run_id else (name or "a campaign")
+    who = name or f"a {noun}"
+    return f"{who} (run {run_id})" if run_id else who
 
 
 def attached_tooltip(
@@ -171,20 +179,22 @@ def attached_tooltip(
     the act that *does* stop the rig. A limit with no route out of it is what
     sends an operator looking for a way to kill the holder.
     """
-    who = _campaign_name(campaign)
     if kind == KIND_GUI:
         return TOOLTIP_GUI_HOLDER
-    if kind != KIND_CAMPAIGN:
+    if kind not in LADDER_KINDS:
         where = " on another machine" if cross_host else ""
         return (
-            f"The rig is held by a process{where} that is not a campaign: it "
-            "publishes no event stream and reads no control file, so there is "
-            "nothing to request and nothing to judge it by — and this window "
-            "does not know whether it parks the rig when it stops.\n\n"
+            f"The rig is held by a process{where} that is not a campaign or a "
+            "campaign read: it publishes no event stream and reads no control "
+            "file, so there is nothing to request and nothing to judge it by — "
+            "and this window does not know whether it parks the rig when it "
+            "stops.\n\n"
             "So this button offers nothing here. Terminating a process instead "
             "of stopping it leaves the rig un-parked. Stop it where it runs, or "
             "park the rig by hand at the instruments."
         )
+    noun = kind_noun(kind)
+    who = _campaign_name(campaign, noun)
     if not rungs:
         return (
             f"The rig is held by {who} on another machine, and it published no "
@@ -194,7 +204,7 @@ def attached_tooltip(
     if cross_host:
         return (
             f"Asks {who} to abort, and waits for it to acknowledge.\n\n"
-            "That campaign is on ANOTHER MACHINE. Its rig lock reads as alive by "
+            f"That {noun} is on ANOTHER MACHINE. Its rig lock reads as alive by "
             "design, so there is no process id here to check and none to stop, "
             "and its instruments are on a computer this one cannot reach. This "
             "button can request a stop and confirm the request was read — it "
@@ -202,18 +212,18 @@ def attached_tooltip(
         )
     if rungs == (4,):
         return (
-            "The rig is held by a CAMPAIGN that published no run directory, so "
-            "there is no event stream to follow and no control file to write: "
-            "there is nothing to request.\n\nThe only act left is taking the rig "
-            "— breaking the lock, stopping that one process id and parking from "
-            "here. It is manual, it is confirmed, and this window will never do "
-            "it on its own."
+            f"The rig is held by a {noun.upper()} that published no run "
+            "directory, so there is no event stream to follow and no control "
+            "file to write: there is nothing to request.\n\nThe only act left is "
+            "taking the rig — breaking the lock, stopping that one process id "
+            "and parking from here. It is manual, it is confirmed, and this "
+            "window will never do it on its own."
         )
     return (
         f"Asks {who} to abort, then follows what it does.\n\n"
         "This window opened no instrument session, so it cannot park the rig "
         "itself. It writes the abort, waits for the acknowledgement (15 s), then "
-        "waits for the park (120 s), showing the elapsed time and the campaign's "
+        f"waits for the park (120 s), showing the elapsed time and the {noun}'s "
         "newest event throughout. If the park never arrives it OFFERS to take the "
         "rig — it never does so on a timer."
     )
@@ -349,9 +359,10 @@ class EmergencyStopButton(QPushButton):
     def holder_kind(self) -> str:
         """The holder's ``what`` kind. ``""`` in owner mode, or when unreadable.
 
-        Only ``campaign`` reaches rung 4, so this is the fact that decides
-        whether a press can ever terminate anything — answerable, like the label
-        and the tooltip, without pressing.
+        Only a kind in :data:`~softae.gui.estop_kinds.LADDER_KINDS` reaches
+        rung 4, so this is the fact that decides whether a press can ever
+        terminate anything — answerable, like the label and the tooltip, without
+        pressing.
         """
         return self._holder_kind
 
@@ -397,13 +408,20 @@ class EmergencyStopButton(QPushButton):
             self._dialog = None
 
     def _build_ladder(self):
-        from softae.gui.estop_ladder import EstopLadder, default_ladder_collaborators
+        """Aim the ladder at whatever holds the rig **now** (spec A2, defect P4).
 
-        mode = self._launch_mode
+        The launch-time mode fixed the label; it does not fix the target. A
+        window opened while a CLI was still at its prompts saw no run directory,
+        and the run has published one since.
+        """
+        from softae.gui.estop_ladder import EstopLadder, default_ladder_collaborators
+        from softae.gui.estop_target import resolve_press_target
+
+        target = resolve_press_target()
         return EstopLadder(
-            mode.run_dir, lock=mode.holder, cross_host=self._cross_host,
-            campaign=mode.campaign, manager=self._manager,
-            **default_ladder_collaborators(),
+            target.run_dir, lock=target.lock, cross_host=_cross_host(target.lock),
+            campaign=campaign_identity(target.lock) if target.run_dir else None,
+            manager=self._manager, **default_ladder_collaborators(),
         )
 
     def _build_dialog(self, ladder, *, parent=None):

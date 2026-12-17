@@ -833,21 +833,24 @@ def ack_answers_request(ack: dict[str, Any], request: Any) -> bool:
     would resolve a press against somebody else's answer, which is the failure
     mode this whole channel exists to remove.
 
-    **The subtlety.** An ack normally quotes the ``seq`` of the request it
-    answers, and that is the only thing worth matching on. The exception is
-    :meth:`ControlWatcher._ack` called with no request at all — the
-    :data:`CONTROL_UNREADABLE` case, where the file could not be parsed and so
-    *has* no seq to quote. That ack is matched by outcome instead, which is sound
-    only because the caller snapshots its cursor **before** it writes: there is
-    one ``control.json`` per run directory, ours is the newest thing written to
-    it, and an ``unreadable`` recorded after our write is about our write.
-    Dropping it for carrying no seq would silently swallow exactly the answer the
-    operator most needs — that the campaign never read what they asked for.
+    **The subtlety.** An ack normally quotes the request it answers — its
+    ``action`` and ``seq`` — and the quoted ``seq`` is the only thing worth
+    matching on. The exception is :meth:`ControlWatcher._ack` called with no
+    request at all — the file-level :data:`CONTROL_UNREADABLE` case, where the
+    file could not be parsed and so *has* no seq to quote. It is told apart by
+    quoting no ``action`` (as :func:`unanswered_request` tells it), **not** by a
+    missing ``seq``: on disk it still carries one, the narrator's own stream
+    counter, which says nothing about any request. That ack is matched by outcome
+    instead, which is sound only because the caller snapshots its cursor
+    **before** it writes: there is one ``control.json`` per run directory, ours
+    is the newest thing written to it, and an ``unreadable`` recorded after our
+    write is about our write. Dropping it would silently swallow exactly the
+    answer the operator most needs — that the campaign never read what they
+    asked for.
     """
-    seq = ack.get("seq")
-    if seq is None:
+    if "action" not in ack:
         return ack.get("outcome") == CONTROL_UNREADABLE
-    return seq == getattr(request, "seq", None)
+    return ack.get("seq") == getattr(request, "seq", None)
 
 
 def unanswered_request(run_dir: str | Path) -> ControlRequest | None:

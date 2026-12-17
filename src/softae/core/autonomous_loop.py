@@ -13,8 +13,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from contextlib import contextmanager
 from enum import Enum, auto
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 import structlog
 
@@ -346,6 +347,14 @@ class AutonomousLoop:
         self._resume_event.set()
         self._abort_requested = False
         self._abort_reason: str | None = None
+        # Set by `abort()` and never cleared: what a wait outside any executor
+        # (a settle phase's inter-round sleep) races against. `_resume_event`
+        # cannot serve — `resume()` sets it too.
+        self._abort_event = asyncio.Event()
+        # Whether `_executor` was registered by `attached(reads_only=True)`: a
+        # settle round, production read or confirmation sweep — no dispense, no
+        # stage motion — which a Pause reaches at once, with no pose gate.
+        self._executor_reads_only = False
         # True only between entering and leaving `run()`. An Abort that arrives
         # outside that window has nothing to stop and must not park — see
         # :meth:`abort`.
@@ -574,6 +583,11 @@ class AutonomousLoop:
         """Whether a pause has been *requested*. Not the same as *held*."""
         return self._pause_requested
 
+    @property
+    def abort_requested(self) -> bool:
+        """Whether an Abort has been requested. Latched for the rest of the run."""
+        return self._abort_requested
+
     def pause(self, reason: str = "") -> str:
         """Stop issuing new steps and hold at the next safe interruption.
 
@@ -594,7 +608,9 @@ class AutonomousLoop:
         qualifies, because a trial's teardown has run by then. So a Pause during
         an eight-hour anneal takes effect when the anneal ends. That is the
         specified behaviour: an operator who wants a long hold cut short wants
-        Abort.
+        Abort. A **reads-only** executor (registered through :meth:`attached`)
+        is the exception: it drives no motion, so it is paused at once and holds
+        at its next step boundary with no pose read.
 
         Unbounded on purpose. Every other wait in this loop has a ceiling
         because "nobody answered" is indistinguishable from "still working"; a
@@ -612,6 +628,11 @@ class AutonomousLoop:
         logger.warning("loop_pause_requested", iteration=self._iteration,
                        reason=reason or "operator request")
         self._notify_pause("requested", reason or "operator request")
+        if self._executor_reads_only and self._executor is not None:
+            try:
+                self._executor.pause()
+            except Exception:
+                logger.warning("executor_pause_failed", exc_info=True)
         return CONTROL_APPLIED
 
     def resume(self) -> str:
@@ -695,7 +716,49 @@ class AutonomousLoop:
         # holding.
         self._resume_event.set()
         self._approval_event.set()
+        self._abort_event.set()
         return CONTROL_APPLIED
+
+    # ── Hooks for workflows the loop does not run itself ────────────────
+    #
+    # The settle phase, the production read and the confirmation sweeps run
+    # inside `on_trial_measured`, on executors this loop never built. These
+    # four are the whole surface they need to be pausable and abortable
+    # (`campaign_settle_control.LoopSettleControl` is their one consumer).
+
+    @contextmanager
+    def attached(self, executor: Any, *, reads_only: bool = False) -> Iterator[Any]:
+        """Make *executor* the one Pause and Abort reach, for the block.
+
+        **Refuses before registering if an Abort is already requested.**
+        ``WorkflowExecutor.abort()`` acts only on a RUNNING or PAUSED executor,
+        and one that has not started is IDLE, so an abort that landed before
+        the run cannot be delivered *to* it — the only refusal that holds is
+        not starting it. The previous handle is restored on exit.
+        """
+        if self._abort_requested:
+            raise AbortedError(
+                f"campaign aborted before the workflow started "
+                f"({self._abort_reason or 'operator abort'})")
+        previous = (self._executor, self._executor_reads_only)
+        self._executor, self._executor_reads_only = executor, bool(reads_only)
+        try:
+            yield executor
+        finally:
+            self._executor, self._executor_reads_only = previous
+
+    async def wait_resumed(self) -> None:
+        """Wait while a Pause is outstanding; return at once on Abort or a terminal state."""
+        while (
+            self._pause_requested
+            and not self._abort_requested
+            and self._state not in TERMINAL_STATES
+        ):
+            await self._resume_event.wait()
+
+    async def wait_aborted(self) -> None:
+        """Return once an Abort has been requested — at once if it already was."""
+        await self._abort_event.wait()
 
     # ── Control internals ───────────────────────────────────────────────
 
@@ -834,12 +897,7 @@ class AutonomousLoop:
             self._paused = True
             logger.warning("loop_paused_between_cycles", iteration=self._iteration)
             self._notify_pause("holding", "before the next cycle")
-        while (
-            self._pause_requested
-            and not self._abort_requested
-            and self._state not in TERMINAL_STATES
-        ):
-            await self._resume_event.wait()
+        await self.wait_resumed()
 
     # ── Main loop ───────────────────────────────────────────────────────
 
@@ -1083,12 +1141,6 @@ class AutonomousLoop:
             continue_on_error=self._continue_on_error,
             max_channel_retries=self._max_channel_retries,
         )
-        # The trial's executor, reachable for as long as the trial lasts. Held
-        # on `self` rather than only as a local because a control request
-        # arrives on another task and has to reach *this* executor — without
-        # this, Pause and Abort could decline the next trial and nothing else.
-        self._executor = executor
-
         # Executor passes (step, idx, total, result, elapsed); accept extras so
         # this stays robust to callback-signature growth.
         def _step_done(step, idx, total, result, *_) -> None:
@@ -1131,18 +1183,16 @@ class AutonomousLoop:
         executor.on_step_recover = _recovered
         executor.on_step_skipped = _skipped
 
-        try:
-            # An Abort that landed in the window between building this executor
-            # and starting it would otherwise be lost: `abort()` reached the
-            # previous trial's executor (or none), and this one starts fresh.
-            if self._abort_requested:
-                executor.abort()
+        # The trial's executor is reachable on `self` for as long as the trial
+        # lasts, because a control request arrives on another task and has to
+        # reach *this* executor. An Abort that landed before it started is
+        # refused by `attached` raising `AbortedError`, so it never runs:
+        # calling `executor.abort()` here instead was a no-op (O1), since an
+        # IDLE executor ignores it and `run()` then sets RUNNING. The handle is
+        # dropped when the trial ends: a stale one would let the *next* trial be
+        # paused by a request aimed at this one.
+        with self.attached(executor):
             await executor.run(trial_wf)
-        finally:
-            # Dropped as soon as the trial ends. A stale handle would let the
-            # *next* trial be paused by a request aimed at this one — or, worse,
-            # let `resume()` release an executor that no longer exists.
-            self._executor = None
         return await self._post_measure(results)
 
     async def _post_measure(self, results: dict[str, Any]) -> dict[str, Any]:
@@ -1159,6 +1209,11 @@ class AutonomousLoop:
         something that is not a results mapping, leaves the trial exactly as it
         was: this is an observation seam, and a campaign must not die because the
         thing watching it did.
+
+        **An abort is not the hook failing.** ``AbortedError`` propagates to the
+        round's own ``except AbortedError`` and its park: swallowed here, the
+        trial would be told its stale pre-settle sweep after the operator had
+        stopped the run.
         """
         if self.on_trial_measured is None:
             return results
@@ -1167,6 +1222,8 @@ class AutonomousLoop:
             if inspect.isawaitable(out):
                 out = await out
             return out if isinstance(out, dict) else results
+        except AbortedError:
+            raise
         except Exception as exc:
             logger.warning("trial_measured_hook_failed",
                            iteration=self._iteration, exc_info=True)
@@ -1330,8 +1387,19 @@ class AutonomousLoop:
             try:
                 self._set_state(LoopState.EXECUTING)
                 await self._run_workflow(self._equilibration_builder())
+            except AbortedError:
+                logger.warning("equilibration_aborted", board=new_board)
             except Exception:
                 logger.warning("equilibration_failed", exc_info=True)
+        if self._abort_requested:
+            # O2: an exchange an Abort landed in is not a completed exchange —
+            # whether the equilibration raised `AbortedError`, failed some other
+            # way under the hold flags the abort set, or the abort came at the
+            # prompt. Returning True here let the round suggest, allocate and
+            # cast. STOPPED + False is the round paths' own abort exit, and
+            # `_run` parks after the loop.
+            self._set_state(LoopState.STOPPED)
+            return False
         return True
 
     def _sample_uuid(self, channel: int) -> str | None:

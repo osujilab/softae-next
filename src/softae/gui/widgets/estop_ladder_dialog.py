@@ -65,7 +65,8 @@ POLL_MS = 1000
 #: offer without matching prose, and so the takeover's label can never read as
 #: the mild one.
 ACT_WAIT = "Keep waiting for the park"
-ACT_TAKE_OVER = "TAKE THE RIG — break the lock and terminate the campaign"
+#: A template: ``{noun}`` is the holder's kind word ("campaign", "chain"…).
+ACT_TAKE_OVER = "TAKE THE RIG — break the lock and terminate the {noun}"
 
 
 class EstopLadderDialog(QDialog):
@@ -108,7 +109,7 @@ class EstopLadderDialog(QDialog):
         self._ladder = ladder
         self._schedule = schedule or self._default_schedule
         self._confirm = confirm or self._ask_to_confirm
-        self.setWindowTitle("Emergency Stop — the campaign owns the rig")
+        self.setWindowTitle(f"Emergency Stop — the {ladder.noun} owns the rig")
         self.setMinimumWidth(640)
 
         layout = QVBoxLayout(self)
@@ -161,8 +162,8 @@ class EstopLadderDialog(QDialog):
                 QMessageBox.critical(
                     self, "Emergency Stop",
                     f"The abort could NOT be written ({exc.__class__.__name__}: "
-                    f"{exc}).\n\nThe campaign has not been asked to stop. If the "
-                    "rig must stop now, stop the campaign at its own terminal.")
+                    f"{exc}).\n\nThe {self._ladder.noun} has not been asked to "
+                    "stop. If the rig must stop now, stop it at its own terminal.")
                 self._render()
                 return False
         self._render()
@@ -193,7 +194,7 @@ class EstopLadderDialog(QDialog):
 
     def _apply_act_button(self) -> None:
         if self._ladder.may_take_over:
-            self._btn_act.setText(ACT_TAKE_OVER)
+            self._btn_act.setText(ACT_TAKE_OVER.format(noun=self._ladder.noun))
             self._btn_act.setStyleSheet(
                 "QPushButton { background-color: #d32f2f; color: white; "
                 "font-weight: bold; padding: 8px; }")
@@ -217,9 +218,9 @@ class EstopLadderDialog(QDialog):
         limit = ""
         if ladder.cross_host:
             limit = (
-                "<br><b>This campaign is on another machine.</b> Its rig lock "
-                "reads as alive by design — there is no process id here to check "
-                "and none to stop — so this window can ask it to abort and "
+                f"<br><b>This {ladder.noun} is on another machine.</b> Its rig "
+                "lock reads as alive by design — there is no process id here to "
+                "check and none to stop — so this window can ask it to abort and "
                 "nothing more."
             )
         return (
@@ -272,9 +273,10 @@ class EstopLadderDialog(QDialog):
             f"{described}\n\n"
             "Before you confirm, read the two facts above: what that process "
             "said it was running, and when it started. They are the only "
-            "evidence that the process id still belongs to the campaign — the "
-            "operating system reuses process ids, so a number left by a run that "
-            "already died can point at something else entirely.\n\n"
+            "evidence that the process id still belongs to the "
+            f"{self._ladder.noun} — the operating system reuses process ids, "
+            "so a number left by a run that already died can point at something "
+            "else entirely.\n\n"
             "This will terminate that one process id and nothing else, then open "
             "the instruments here and park them."
         )
@@ -282,7 +284,7 @@ class EstopLadderDialog(QDialog):
     def _ask_to_confirm(self, pid: int, evidence: str) -> bool:
         """Type the PID back. A Yes/No would not carry the evidence."""
         typed, ok = QInputDialog.getText(
-            self, "Take the rig from the campaign?",
+            self, f"Take the rig from the {self._ladder.noun}?",
             f"{evidence}\n\nType {pid} to confirm:")
         if not ok:
             return False

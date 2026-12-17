@@ -71,7 +71,8 @@ class Rig:
     """One read on the mock rig, with control requests scripted at named points.
 
     ``hooks`` maps a point to a callable taking this rig: ``("event", type, phase)``
-    (sync, inside ``on_event``), ``("sleep", n)`` after the n-th settle sleep and
+    (sync, inside ``on_event``), ``("sleep", n)`` after the n-th settle sleep (which
+    follows round n-1: rounds start with the phase, no pre-round wait) and
     ``("step", name)`` after a workflow step (both async). Each fires once.
     Steps, setpoint writes, parks and the run's events share one ordered :attr:`log`.
     """
@@ -266,7 +267,7 @@ def test_adopt_pre_existing_control_request_ignored(tmp_path, store, chemistry, 
 
 def test_adopt_mock_pause_during_settle_no_setpoint_write_resume_continues_round_index(
         tmp_path, store, chemistry, rig):
-    rig.hooks[("sleep", 2)] = _pause
+    rig.hooks[("sleep", 1)] = _pause
     rig.hooks[("event", actl.PAUSE_EVENT, "holding")] = _resume_on_hold()
     _run_a_id, result = _read(tmp_path, store, chemistry, rig)
 
@@ -285,7 +286,7 @@ def test_adopt_mock_pause_during_settle_no_setpoint_write_resume_continues_round
 
 def test_adopt_mock_pause_excluded_from_settle_clock_paused_s_recorded(
         tmp_path, store, chemistry, rig):
-    rig.hooks[("sleep", 2)] = _pause
+    rig.hooks[("sleep", 1)] = _pause
     rig.hooks[("event", actl.PAUSE_EVENT, "holding")] = _resume_on_hold(PAUSE_S)
     _run_a_id, result = _read(tmp_path, store, chemistry, rig)
 
@@ -297,6 +298,32 @@ def test_adopt_mock_pause_excluded_from_settle_clock_paused_s_recorded(
     # phase past its 3000 s ceiling at the first round after it.
     assert verdict["held_s"] == pytest.approx(rig.clock.t - PAUSE_S)
     assert verdict["n_rounds"] >= 3
+
+
+def test_adopt_settle_paused_seconds_do_not_count_toward_min_hold(
+        tmp_path, store, chemistry, rig):
+    """Rounds from the start (2026-12-16): the 1500 s stop floor is on the UNPAUSED clock.
+
+    Rounds take no fake time here, so round k ends at 240·k unpaused seconds. A
+    1000 s pause after round 0 would put the raw clock past the floor at round 3
+    (1720 s); the unpaused clock reaches it only at round 7 (1680 s).
+    """
+    held_for_s, min_hold_s, gap_s = 1000.0, 1500.0, 240.0
+    rig.hooks[("sleep", 1)] = _pause
+    rig.hooks[("event", actl.PAUSE_EVENT, "holding")] = _resume_on_hold(held_for_s)
+    _run_a_id, result = _read(tmp_path, store, chemistry, rig)
+
+    assert result.status == "done"
+    verdict = rig.of("settle_verdict")[0]
+    assert verdict["paused_s"] == pytest.approx(held_for_s)
+    assert verdict["min_hold_s"] == pytest.approx(min_hold_s)
+    assert verdict["settle_outcome"] == "settled"
+    assert verdict["held_s"] == pytest.approx(rig.clock.t - held_for_s)
+    assert verdict["held_s"] >= min_hold_s > verdict["held_s"] - gap_s
+    assert verdict["n_rounds"] == 8
+    # Round 3 settled with the RAW clock already past the floor, and was held.
+    assert 3 * gap_s + held_for_s >= min_hold_s
+    assert 3 in verdict["floor_held_rounds"]
 
 
 def test_adopt_mock_pause_during_production_read_lands_between_channels(
@@ -338,7 +365,13 @@ def _read_aborted(tmp_path, store, chemistry, rig: Rig, stage: str, **kw):
 
 def test_adopt_mock_abort_during_settle_parks_status_aborted(
         tmp_path, store, chemistry, rig):
-    rig.hooks[("sleep", 2)] = _abort
+    """Also the spec's ``..._abort_in_first_sleep_reports_settle_round_stage``.
+
+    The first settle sleep follows round 0 (no pre-round wait since 2026-12-16), so
+    an abort in it reports ``settle_round`` with one round measured. Under the
+    pre-round sleep the same hook reported ``conditions`` with none (run 110019Z).
+    """
+    rig.hooks[("sleep", 1)] = _abort
     _read_aborted(tmp_path, store, chemistry, rig, "settle_round")
     assert [e["round"] for e in rig.of("settle_round")] == [0]
     assert not [m for m in store.query_measurements(run_id=_run_b(store))
@@ -383,9 +416,9 @@ def test_adopt_abort_note_has_no_checkpoint_promise():
 
 def test_handcast_read_mock_pause_resume_abort_via_control_json(
         tmp_path, store, chemistry, rig):
-    rig.hooks[("sleep", 2)] = _pause
+    rig.hooks[("sleep", 1)] = _pause
     rig.hooks[("event", actl.PAUSE_EVENT, "holding")] = _resume_on_hold(PAUSE_S)
-    rig.hooks[("sleep", 3)] = _abort
+    rig.hooks[("sleep", 2)] = _abort
     _read_aborted(tmp_path, store, chemistry, rig, "settle_round", via_run_read=True)
     acks = [(a["action"], a["outcome"]) for a in rig.of("control_ack")]
     assert acks == [("pause", "applied"), ("resume", "applied"), ("abort", "applied")]
@@ -416,8 +449,8 @@ def test_handcast_measure_cli_mock_pause_resume_abort_via_control_json_exits_fai
 
         r.resumer = asyncio.ensure_future(_resume())   # the gate holds this task's caller
 
-    rig.hooks[("sleep", 2)] = _pause_then_resume_when_held
-    rig.hooks[("sleep", 3)] = _abort
+    rig.hooks[("sleep", 1)] = _pause_then_resume_when_held
+    rig.hooks[("sleep", 2)] = _abort
     sheet = write_sheet(tmp_path / "s.toml", sheet_text(PLAIN_WELLS))
     rc = cli.main(["measure", str(sheet), "--project", str(project), "--mock", "--yes",
                    "--head-up", "--re-untied"])

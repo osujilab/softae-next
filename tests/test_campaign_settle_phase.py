@@ -117,6 +117,41 @@ def _rounds(clock: FakeClock, script):
     return measure_round
 
 
+class TimedClock(FakeClock):
+    """A :class:`FakeClock` on which a round takes ``round_s`` seconds.
+
+    ``FakeClock`` measures in zero time, a shape production never produces: a
+    real round of 16 wells on Extended is ~1 930 s. The rounds-from-start
+    semantics are about *when* rounds fall against ``min_hold_s`` and
+    ``max_hold_s``, so these tests need rounds that move the clock. ``log``
+    keeps rounds and sleeps in one order, so "the first sleep follows round 0"
+    is an assertion rather than an inference.
+    """
+
+    def __init__(self, round_s: float) -> None:
+        super().__init__()
+        self.round_s = float(round_s)
+        self.sleeps: list[float] = []
+        self.log: list[tuple[str, float]] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(float(seconds))
+        self.log.append(("sleep", float(seconds)))
+        await super().sleep(seconds)
+
+
+def _timed_rounds(clock: TimedClock, script):
+    """A ``measure_round`` that records when each round starts, then spends ``round_s``."""
+
+    async def measure_round(index: int):
+        clock.measured_at.append(clock.t)
+        clock.log.append(("round", clock.t))
+        clock.t += clock.round_s
+        return {ch: index for ch in script}
+
+    return measure_round
+
+
 def _flat_after(n_moving: int, channels=(1, 2, 3, 4), *, r1_ohms=4000.0):
     """Fits that drift for *n_moving* rounds and are then flat to within noise."""
 
@@ -287,18 +322,18 @@ def test_a_settle_round_can_never_enter_the_objective_by_itself():
 
 @pytest.mark.asyncio
 async def test_flat_rounds_stop_at_settled_and_never_before_the_floor():
-    clock = FakeClock()
+    clock = TimedClock(round_s=30.0)
     plan = _plan(min_hold_s=100.0, round_period_s=50.0)
     outcome, _last = await drive_settle_phase(
         plan, channels=[1, 2, 3, 4],
-        measure_round=_rounds(clock, (1, 2, 3, 4)),
+        measure_round=_timed_rounds(clock, (1, 2, 3, 4)),
         fits_from=_flat_after(2),
         r1_bound_ohms=RAILED_R1_OHMS,
         sleep=clock.sleep, now=clock.now,
     )
     assert outcome.outcome == SETTLE_SETTLED and outcome.settled
-    # The floor is held BEFORE the first round, not averaged into the hold.
-    assert min(clock.measured_at) >= plan.min_hold_s
+    # Rounds start with the phase (ruling 2026-12-16); the floor gates the STOP.
+    assert clock.measured_at[0] == 0.0
     assert outcome.held_s >= plan.min_hold_s
     # Three consecutive flat rounds after two moving ones — no earlier.
     assert outcome.n_rounds == 5
@@ -820,3 +855,169 @@ async def test_settle_mode_announces_a_rate_plans_criterion_and_band(
 
     assert event["criterion"] == SETTLE_CRITERION_RATE
     assert event["rate_tol_dec_per_h"] == pytest.approx(CREEP_BAND_DEC_PER_H)
+
+
+# ── Rounds start when conditions are met (operator ruling 2026-12-16) ────────
+#
+# Spec: docs/SubAgent docs/settle_rounds_from_start_spec.md. `min_hold_s` used to
+# be slept BEFORE round 0; it is now the earliest the phase may stop on a
+# settled window. Every test below runs on a clock where a round takes the
+# measured 16-well round (1 927 s) and the gap is the shipped 240 s, because the
+# question is where rounds fall against the floor and the ceiling.
+
+#: Measured duration of one 16-well Extended round (spec §2.2).
+ROUND_S = 1927.0
+#: The shipped gap slept after each round.
+GAP_S = 240.0
+#: Effective cadence: one round plus the gap (spec §8 D4).
+CADENCE_S = ROUND_S + GAP_S
+
+
+def _round_end(i: int) -> float:
+    return i * CADENCE_S + ROUND_S
+
+
+async def _drive_timed(fits_from, *, on_round=None, **plan_over):
+    clock = TimedClock(round_s=ROUND_S)
+    plan = _plan(round_period_s=GAP_S, **plan_over)
+    outcome, _last = await drive_settle_phase(
+        plan, channels=[1, 2, 3, 4],
+        measure_round=_timed_rounds(clock, (1, 2, 3, 4)),
+        fits_from=fits_from,
+        r1_bound_ohms=RAILED_R1_OHMS, sleep=clock.sleep, now=clock.now,
+        on_round=on_round,
+    )
+    return outcome, clock, plan
+
+
+@pytest.mark.asyncio
+async def test_drive_settle_phase_first_round_at_phase_start_no_pre_round_sleep():
+    outcome, clock, plan = await _drive_timed(
+        _flat_after(0), min_hold_s=1500.0, max_hold_s=14_400.0)
+
+    assert clock.measured_at[0] == 0.0
+    assert clock.log[0] == ("round", 0.0), "something ran before round 0"
+    assert clock.log[1] == ("sleep", GAP_S), "the first sleep must follow round 0"
+    assert plan.min_hold_s not in clock.sleeps
+    # The 1 500 s floor sits inside round 0, so it never binds at the shipped
+    # values: the first possible verdict (round 2) is the stop.
+    assert outcome.outcome == SETTLE_SETTLED
+    assert outcome.n_rounds == 3
+    assert outcome.held_s == pytest.approx(_round_end(2))
+    assert outcome.floor_held_rounds == []
+
+
+@pytest.mark.asyncio
+async def test_drive_settle_phase_settled_window_before_min_hold_does_not_stop():
+    """Flat from round 0, so the window settles at round 2 — and is held through."""
+    min_hold = 6 * CADENCE_S                     # round 5 ends just short of it
+    outcome, clock, plan = await _drive_timed(
+        _flat_after(0), min_hold_s=min_hold, max_hold_s=20_000.0)
+
+    assert outcome.outcome == SETTLE_SETTLED
+    assert outcome.held_s >= plan.min_hold_s
+    # Rounds 2..5 settled before the floor and were recorded, not obeyed.
+    assert outcome.floor_held_rounds == [2, 3, 4, 5]
+    assert all(_round_end(i) < plan.min_hold_s for i in outcome.floor_held_rounds)
+    assert outcome.n_rounds == 7
+
+
+@pytest.mark.asyncio
+async def test_drive_settle_phase_stops_at_first_settled_window_after_min_hold():
+    min_hold = 3 * CADENCE_S + 1.0               # between round 2's end and round 3's
+    outcome, clock, plan = await _drive_timed(
+        _flat_after(0), min_hold_s=min_hold, max_hold_s=14_400.0)
+
+    assert outcome.outcome == SETTLE_SETTLED
+    first_end_past_floor = next(i for i in range(20) if _round_end(i) >= min_hold)
+    assert first_end_past_floor == 3
+    assert outcome.n_rounds == first_end_past_floor + 1
+    assert outcome.held_s == pytest.approx(_round_end(first_end_past_floor))
+    assert outcome.floor_held_rounds == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fits_from, expected", [
+    (_flat_after(0), SETTLE_SETTLED),
+    (_never_settles(), SETTLE_CEILING),
+], ids=["flat", "never_settles"])
+async def test_drive_settle_phase_min_hold_equals_max_hold_gives_fixed_round_count(
+        fits_from, expected):
+    """The regression test for the 6 h sheet (`min = max = 21 600`).
+
+    Under the pre-round sleep that sheet measured ONE round and recorded
+    ``not_evaluable``. Now it is a fixed-length trace: 9 full cadences, a sleep
+    clipped to the deadline, and one round that starts at it — 11 rounds over
+    23 527 s, never stopping early.
+    """
+    outcome, clock, plan = await _drive_timed(
+        fits_from, min_hold_s=21_600.0, max_hold_s=21_600.0)
+
+    assert outcome.n_rounds == 11
+    assert outcome.held_s == pytest.approx(23_527.0)
+    assert outcome.outcome == expected
+    assert outcome.outcome != SETTLE_NOT_EVALUABLE
+    assert clock.measured_at[-1] == pytest.approx(plan.max_hold_s)
+    if expected == SETTLE_SETTLED:
+        assert outcome.floor_held_rounds == list(range(2, 10))
+
+
+@pytest.mark.asyncio
+async def test_drive_settle_phase_min_hold_zero_matches_legacy_sequence():
+    """With no floor the sequence is exactly what the pre-round sleep of 0 s gave."""
+    outcome, clock, _plan_ = await _drive_timed(
+        _flat_after(2), min_hold_s=0.0, max_hold_s=14_400.0)
+
+    assert outcome.outcome == SETTLE_SETTLED
+    assert outcome.n_rounds == 5
+    assert clock.measured_at == [i * CADENCE_S for i in range(5)]
+    assert clock.sleeps == [GAP_S] * 4
+    assert outcome.floor_held_rounds == []
+
+
+@pytest.mark.asyncio
+async def test_drive_settle_phase_rate_first_verdict_at_window_round_regardless_of_min_hold(
+        monkeypatch):
+    """The rate regressor starts at round 0's end, not at ``min_hold_s`` + a round."""
+    from softae.analysis import equilibration
+
+    times: list[float | None] = []
+    real_observe = equilibration.SettleTracker.observe
+
+    def _observe(self, fits, **kw):
+        times.append(kw.get("t_s"))
+        return real_observe(self, fits, **kw)
+
+    monkeypatch.setattr(equilibration.SettleTracker, "observe", _observe)
+    checks: list = []
+    outcome, _clock, _plan_ = await _drive_timed(
+        _creeping(), min_hold_s=1500.0, max_hold_s=20_000.0,
+        criterion=SETTLE_CRITERION_RATE, rate_tol_dec_per_h=CREEP_BAND_DEC_PER_H,
+        on_round=lambda _i, check: checks.append(check))
+
+    assert times[0] == pytest.approx(ROUND_S)
+    assert times[:7] == pytest.approx([_round_end(i) for i in range(7)])
+    first_verdict = next(i for i, c in enumerate(checks) if c is not None)
+    assert first_verdict == 6
+    assert outcome.participating == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_settle_outcome_as_dict_carries_min_hold_and_floor_held_rounds():
+    outcome, _clock, plan = await _drive_timed(
+        _flat_after(0), min_hold_s=3 * CADENCE_S + 1.0, max_hold_s=14_400.0)
+    record = outcome.as_dict()
+
+    assert record["min_hold_s"] == pytest.approx(plan.min_hold_s)
+    assert record["floor_held_rounds"] == [2]
+    json.dumps(record)                           # settle.json must be able to hold it
+    # A record built without the driver carries the "unknown" spelling, not 0.
+    bare = wiring.SettleOutcome(outcome=SETTLE_SETTLED, n_rounds=3, held_s=1.0).as_dict()
+    assert bare["min_hold_s"] is None and bare["floor_held_rounds"] == []
+
+
+def test_settle_plan_label_shipped_plan_byte_identical():
+    """Pins ``run_plan_digest``: a reworded label warns every resumed campaign."""
+    assert (SettlePlan(round_period_s=240.0, min_hold_s=1500.0,
+                       max_hold_s=14_400.0).label()
+            == "\u22644h, \u226525min, every 4min")

@@ -876,7 +876,7 @@ class TestTheDialogNeverActsOnItsOwnTimer:
             clock.advance(10.0)
             widget._tick()
 
-        assert widget._btn_act.text() == dlg.ACT_TAKE_OVER
+        assert widget._btn_act.text() == dlg.ACT_TAKE_OVER.format(noun="campaign")
         assert breaker.calls == [] and terminator.calls == []
 
     def test_the_takeover_button_does_nothing_without_the_confirmation(
@@ -939,7 +939,7 @@ class TestTheDialogNeverActsOnItsOwnTimer:
 
         assert widget.begin() is True          # nothing to write, and it says so
         assert widget._btn_act.isHidden() is True
-        assert widget._btn_act.text() != dlg.ACT_TAKE_OVER
+        assert not widget._btn_act.text().startswith("TAKE THE RIG")
         assert widget._lbl_note.text() == NOTE_HOLDER_IS_A_WINDOW
         assert "Another softae window" in widget._lbl_head.text()
         assert "none" in widget._lbl_head.text()

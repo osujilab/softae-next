@@ -145,10 +145,14 @@ class SettlePlan:
     The three durations are **required** and have no defaults, because none of
     them can be invented safely:
 
-    * ``min_hold_s`` is the cure and belongs to the recipe — a wrong one measures
-      a wet film;
+    * ``min_hold_s`` is the earliest the phase may **stop** on a settled window,
+      and belongs to the recipe. It is never a wait: rounds start as soon as the
+      phase does, and a window that settles sooner is recorded and held through
+      (``min_hold_s == max_hold_s`` gives a fixed-length trace). The cure is the
+      ANNEAL phase's catalog task, not this;
     * ``max_hold_s`` is the ceiling that guarantees the phase terminates at all;
-    * ``round_period_s`` is instrument time spent per sample.
+    * ``round_period_s`` is the gap slept after each round, so the cadence is
+      one round plus this.
 
     The four settle parameters default to the values measured on
     ``20260811T023757Z_equilibration_characterization`` and are imported from
@@ -579,8 +583,9 @@ class RunPlan:
         for phase in self.phases:
             if phase.kind is PhaseKind.EQUILIBRATE and phase.settle is None:
                 raise ValueError(
-                    "EQUILIBRATE requires a SettlePlan — min_hold_s is the cure "
-                    "time and belongs to the recipe, so there is no safe default"
+                    "EQUILIBRATE requires a SettlePlan — min_hold_s (the earliest "
+                    "the phase may stop) and max_hold_s belong to the recipe, so "
+                    "there is no safe default"
                 )
             if phase.kind is not PhaseKind.EQUILIBRATE and phase.settle is not None:
                 raise ValueError(

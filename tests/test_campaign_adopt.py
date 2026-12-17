@@ -65,7 +65,9 @@ kind = "equilibrate"
 scope = "per_batch"
   [run_plan.phases.settle]
   round_period_s = 240.0
-  min_hold_s = 1500.0
+  # Two periods: the first judged window (round 2) clears the floor, so a read
+  # costs three rounds. Rounds start with the phase; 1500 s would cost eight.
+  min_hold_s = 480.0
   max_hold_s = 3000.0
   settle_tol_rel = 0.2
   [run_plan.phases.conditions]

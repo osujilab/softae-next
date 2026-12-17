@@ -430,7 +430,7 @@ def test_chain_pause_resume_during_settle(tmp_path, monkeypatch, fake_clock, che
             fake_clock.t += 5_000.0                                  # held for 5000 s
             op.request(run_dir, "resume")
 
-        op.hooks[("sleep", 2)] = _pause
+        op.hooks[("sleep", 1)] = _pause
         op.hooks[("on_hold",)] = _resume_after
         rc = run_chain(tmp_path, project)
     out = capsys.readouterr().out
@@ -506,7 +506,7 @@ def test_chain_abort_during_read_parks_status_aborted_prints_read_recovery(
         async def _abort(run_dir):
             await op.answered(run_dir, op.request(run_dir, "abort"))
 
-        op.hooks[("sleep", 2)] = _abort
+        op.hooks[("sleep", 1)] = _abort
         rc = run_chain(tmp_path, project)
     out = capsys.readouterr().out
     assert rc == cli.EXIT_FAILED, out[-3000:]

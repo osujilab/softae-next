@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,11 @@ from softae.core.campaign_events import (
     CONTROL_PRE_EXISTING,
     CONTROL_STALE,
     CONTROL_UNREADABLE,
+    CampaignNarrator,
     ControlWatcher,
+    ack_answers_request,
     read_control_request,
+    read_events,
     write_control_request,
 )
 from softae.core.data_store import DataStore
@@ -344,6 +348,55 @@ class TestControlWatcher:
         write_control_request(tmp_path, "pause")
         assert await _until(lambda: seen == ["pause"])
         await watcher.aclose()
+
+
+class TestAckAnswersRequest:
+    """The one matching rule the Pause/Abort bar and the E-Stop share, on the shape
+    production writes: the watcher's ack through the narrator, which stamps its own
+    stream ``seq`` on every record. A file-level ``unreadable`` ack quotes no request,
+    so the ``seq`` it carries is the stream's, not the request's."""
+
+    @staticmethod
+    def _narrated(run_dir, handlers):
+        narrator = CampaignNarrator(run_dir, heartbeat_s=0)
+        for i in range(3):              # the stream's seq moves past the request's
+            narrator.record("state", {"i": i})
+        watcher = ControlWatcher(run_dir, handlers=handlers,
+                                 on_ack=lambda ack: narrator.record("control_ack", ack))
+        return narrator, watcher
+
+    @staticmethod
+    def _acks(run_dir) -> list[dict]:
+        return [e for e in read_events(run_dir)[0] if e.get("type") == "control_ack"]
+
+    def test_ack_answers_request_file_level_unreadable_with_narrator_seq_matches(
+            self, tmp_path):
+        narrator, watcher = self._narrated(tmp_path, {"abort": lambda req: CONTROL_APPLIED})
+        request = write_control_request(tmp_path, "abort")
+        (tmp_path / CONTROL_FILENAME).write_text('{"seq": 1, "act', encoding="utf-8")
+        watcher.poll_once()
+        narrator.close()
+        [ack] = self._acks(tmp_path)
+        assert ack["outcome"] == CONTROL_UNREADABLE and "action" not in ack
+        assert isinstance(ack["seq"], int) and ack["seq"] != request.seq
+        assert ack_answers_request(ack, request)
+
+    @pytest.mark.parametrize("handled", [True, False])
+    def test_ack_answers_request_quoted_ack_other_seq_no_match(self, tmp_path, handled):
+        """Positive control: an ack that quotes a request answers that request only.
+        ``handled=False`` is the watcher's own quoted ``unreadable`` (no handler for
+        the action; no shipped watcher has a partial set), which a rule keyed on the
+        outcome alone would match."""
+        handlers = {"abort": lambda req: CONTROL_APPLIED} if handled else {}
+        narrator, watcher = self._narrated(tmp_path, handlers)
+        theirs = write_control_request(tmp_path, "abort")
+        watcher.poll_once()
+        narrator.close()
+        [ack] = self._acks(tmp_path)
+        assert ack["action"] == "abort" and ack["seq"] == theirs.seq
+        assert ack["outcome"] == (CONTROL_APPLIED if handled else CONTROL_UNREADABLE)
+        assert ack_answers_request(ack, theirs)
+        assert not ack_answers_request(ack, replace(theirs, seq=theirs.seq + 1))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
