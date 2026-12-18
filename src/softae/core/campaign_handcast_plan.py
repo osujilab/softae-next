@@ -10,7 +10,7 @@ half is :mod:`softae.core.campaign_handcast`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -64,6 +64,16 @@ class HandcastPlan:
     extra: Any = None                  # campaign_adopt_sources.SourcePlan | None
     cure_anneal: Any = None            # AnnealRecord | None
     run_unknown: bool = False
+    #: ``[handcast.reread]`` (reread spec §3.2): the named reads' sources, each a
+    #: ``SourcePlan`` against its own spec, and the wells those reads read before
+    #: (spectated in run B's settle, §3.4). Empty without the block.
+    rereads: tuple[Any, ...] = ()
+    reread_channels: tuple[int, ...] = ()
+    #: §11: every well run B reads in one settle role (``settle_roles.ResolvedRoles``),
+    #: ``None`` when the resolver refused. *roles_provisional*: the cure campaign's
+    #: wells are not known yet, so run B's plan resolves them again.
+    roles: Any = None
+    roles_provisional: bool = False
 
     @property
     def ok(self) -> bool:
@@ -89,6 +99,8 @@ class HandcastPlan:
         lines += self._well_table()
         lines.append("")
         lines += self._sequence_lines()
+        lines += self._reread_lines()
+        lines += self._roles_lines()
         for w in self.warnings:
             lines.append(f"WARNING: {w}")
         for r in self.refusals:
@@ -116,7 +128,54 @@ class HandcastPlan:
             rows += [f"   {w.channel:>3} rig  {w.sample_uuid}  pred {w.predicted_thickness_um:.4g}"
                      f"  {', '.join(f'{k}={v}' for k, v in w.params.items())}"
                      for w in self.extra.wells]
+        return rows + self._reread_rows()
+
+    def _reread_rows(self) -> list[str]:
+        """The re-read sources' wells and run B's total (spec §3.2); ``[]`` without one."""
+        if self.sheet.reread is None:
+            return []
+        wells = sorted(((p.source, w) for p in self.rereads for w in p.wells),
+                       key=lambda sw: sw[1].channel)
+        again = set(self.reread_channels)
+        rows = [f"   {len(again)} re-read (read before by {list(self.sheet.reread.reads)}) "
+                f"from run(s) {[p.source.run_id for p in self.rereads]}:"]
+        rows += [f"   {w.channel:>3} {s.method or '?':<4} {w.sample_uuid}  pred "
+                 f"{w.predicted_thickness_um:.4g}  from {s.run_id}"
+                 + ("" if w.channel in again else "  (never read: first read, gates)")
+                 for s, w in wells]
+        rig = len(self.extra.wells) if self.extra is not None else 0
+        first = len(wells) - len(again)
+        rows.append(f"   run B reads {len(self.wells) + rig + len(wells)} well(s): "
+                    f"{len(self.wells)} hand, {rig} rig, {len(again)} re-read"
+                    + (f", {first} first read from re-read sources" if first else ""))
         return rows
+
+    def _reread_lines(self) -> list[str]:
+        """The RE-READ block, printed above every warning and refusal (spec §3.2)."""
+        r = self.sheet.reread
+        if r is None:
+            return []
+        lines = [f"RE-READ: wells {list(self.reread_channels)} from {list(r.reads)}"
+                 + (f"; reason: {r.reason}" if r.reason else "")]
+        lines += [f"   ALTERED ch{a.electrode} at {a.at or '?'}: {a.note} (read; not poolable)"
+                  for a in r.altered]
+        return lines
+
+    def _roles_lines(self) -> list[str]:
+        """§11: the ROLES line once a roles section or a spectated well exists."""
+        if self.roles is None:
+            return (["ROLES: not resolved (see the refusals below)"]
+                    if self.sheet.roles is not None else [])
+        if self.sheet.roles is None and not self.roles.spectated:
+            return []
+        text = self.roles.describe()
+        if not self.roles_provisional:
+            return [f"ROLES: {text}"]
+        # The cure campaign's wells are not known yet, and unlisted they gate by default.
+        gating, rest = text.split("; ", 1)
+        known = "" if gating == "gating none" else f"{gating[len('gating '):]} and "
+        return ["ROLES (the cure campaign's wells are not known yet; checked again at the "
+                f"read): gating {known}the cure campaign's unlisted wells; {rest}"]
 
     def _run_a_lines(self) -> list[str]:
         if self.route != ROUTE_RUN:
@@ -160,13 +219,153 @@ class HandcastPlan:
                          f"start, no early stop before {st.min_hold_s:g} s, gap "
                          f"{st.round_period_s:g} s, max_hold {st.max_hold_s:g} s, "
                          f"tol {st.settle_tol_rel:g}")
-        if self.settle_exclude:
-            lines.append(f"   reference wells {sorted(self.settle_exclude)}: measured every "
+        references = self.roles.reference if self.roles is not None else self.settle_exclude
+        if references:
+            lines.append(f"   reference wells {sorted(references)}: measured every "
                          "round and in the production read, EXCLUDED from the settle "
                          "criterion (Q11)")
+        if self.roles is not None and self.roles.spectated:
+            lines.append(f"   spectated wells {sorted(self.roles.spectated)}: "
+                         f"{spectate_words(self.sheet.spectate_every)[1]}")
         preset = getattr(self.production_measurement, "preset", None)
         lines.append(f"   production read on '{preset}'; objective {self.objective}")
         return lines
+
+
+def spectate_words(every: Any) -> tuple[str, str]:
+    """``(short, full)``: the spectated wells' cadence in words (spec §3.4, §10).
+
+    0 (the default, ruling 2026-12-17): settle round 0 and the production read only.
+    N >= 1: round 0, then every Nth round. Never "every 0th round".
+    """
+    gate = "NOT in the settle gate"
+    if isinstance(every, bool) or not isinstance(every, int) or every < 0:
+        words = f"at a refused cadence ({every!r})"
+        return words, f"{words}, {gate}"
+    if every == 0:
+        return ("measured at the start of settle and at the production read only",
+                f"measured at the start of settle (round 0) and at the production read "
+                f"only, {gate}")
+    if every == 1:
+        nth, rounds = "every round", "0, 1, 2, ..."
+    else:
+        suffix = ("th" if every % 100 in (11, 12, 13)
+                  else {1: "st", 2: "nd", 3: "rd"}.get(every % 10, "th"))
+        nth, rounds = f"every {every}{suffix} round", f"0, {every}, {2 * every}, ..."
+    return (f"spectated {nth}",
+            f"spectated {nth} (rounds {rounds}), {gate}; all read in the production read")
+
+
+def _reread_plan(sheet: HandcastSheet, data_store: Any,
+                 extra: Any) -> tuple[dict[str, Any], list[str]]:
+    """§3.2: the named reads, expanded before run A exists. Writes nothing.
+
+    The steps of lane R1's ``plan_rereads``, which takes run A's source plan (not
+    yet in existence) only for its board and run id: the board is the sheet's, and
+    the cure (*extra*, when ``--with-run`` gave one) is not planned twice. Admission
+    is scoped to the named reads; the wells they read before are the spectated ones.
+    """
+    if sheet.reread is None:
+        return {}, []
+    from softae.core.campaign_adopt_plan import already_measured_refusal
+    from softae.core.campaign_adopt_reread import (
+        expand_reads,
+        plan_reread_source,
+        recast_refusals,
+    )
+    from softae.core.campaign_adopt_sources import _merge_refusals
+    from softae.core.handcast_sheet import altered_refusals
+
+    reads = sheet.reread.reads
+    priors, refusals = expand_reads(data_store, reads, board_id=sheet.board_id)
+    refusals += recast_refusals(data_store, priors, sheet.board_id)
+    taken = {extra.source.run_id} if extra is not None else set()
+    plans = []
+    for run_id in dict.fromkeys(r for p in priors for r in p.sources):
+        if run_id in taken:
+            continue
+        plan, why = plan_reread_source(sheet.spec, data_store, run_id)
+        refusals += why
+        if plan is not None:
+            plans.append(plan)
+    refusals += _merge_refusals(*([extra] if extra is not None else []), *plans)
+    refusals += already_measured_refusal(
+        data_store, set().union(*(p.occupancy_uuids for p in plans)), admitted=reads)
+    before = set().union(*(p.uuids for p in priors))
+    channels = tuple(sorted(w.channel for p in plans for w in p.wells
+                            if w.sample_uuid in before))
+    if priors:                      # an unexpanded read leaves nothing to check against
+        refusals += altered_refusals(sheet, channels)
+    return {"rereads": tuple(plans), "reread_channels": channels}, refusals
+
+
+@dataclass(frozen=True)
+class _PlannedWell:
+    """What :func:`~softae.core.settle_roles.resolve_roles` reads of a well before run A."""
+
+    channel: int
+    reread_of: tuple[str, ...] = ()
+
+
+def _planned_wells(sheet: HandcastSheet, extra: Any, rereads: tuple[Any, ...],
+                   reread_channels: tuple[int, ...]) -> dict[int, _PlannedWell]:
+    """Every well run B would read that is known now: the sheet's, the cure's, the re-read."""
+    again = set(reread_channels)
+    wells = {ch: _PlannedWell(ch) for ch in sheet.electrodes}
+    wells.update({w.channel: _PlannedWell(w.channel)
+                  for w in (extra.wells if extra is not None else ())})
+    wells.update({w.channel: _PlannedWell(w.channel, ("re-read",) if w.channel in again else ())
+                  for p in rereads for w in p.wells})
+    return wells
+
+
+def _roles_plan(sheet: HandcastSheet, extra: Any, rereads: tuple[Any, ...],
+                reread_channels: tuple[int, ...]
+                ) -> tuple[dict[str, Any], list[str], list[str]]:
+    """§11: run B's wells, each in one settle role, by run B's own resolver.
+
+    ``(HandcastPlan fields, refusals, warnings)``. Before the cure campaign has cast
+    (the chain route, or a cure sheet without ``--with-run``) its wells are unknown:
+    the listed wells are taken as part of the read, the campaign's unlisted wells gate by
+    default, and "no well gates" is left to run B's plan, which resolves the roles again —
+    the page says so. A roles section the
+    sheet's own validation refuses is not resolved (its refusal is already on the page).
+    """
+    from softae.core.handcast_sheet import roles_refusals
+    from softae.core.settle_roles import RolesRefused, resolve_roles
+
+    known = extra is not None or sheet.cure_campaign is None
+    declared = None if sheet.roles is None else sheet.roles.groups
+    if roles_refusals(sheet):
+        return {}, [], []
+    wells = _planned_wells(sheet, extra, rereads, reread_channels)
+    if not known and declared:
+        wells.update({ch: _PlannedWell(ch) for vs in declared.values() for ch in vs
+                      if ch not in wells})
+    allow = bool(sheet.roles.allow_no_gating) if sheet.roles is not None else False
+    try:
+        roles = resolve_roles(wells.values(), declared, hand_references=sheet.reference_channels,
+                              allow_no_gating=allow or not known)
+    except RolesRefused as exc:
+        return {"roles_provisional": not known}, [str(exc)], []
+    fields = {"roles": replace(roles, allow_no_gating=allow), "roles_provisional": not known}
+    if roles.gating or declared is not None or not known:
+        return fields, [], []
+    return fields, [], [_no_gating_warning(roles)]
+
+
+def _no_gating_warning(roles: Any) -> str:
+    """No roles section and no well gates: a warning, never a refusal (as before §11).
+
+    The settle then stops only at ``max_hold_s`` and records ``not_evaluable`` (no well
+    was ever judged), not ``ceiling`` (``equilibration.SettleTracker.outcome``).
+    """
+    if not roles.spectated:
+        return ("every well is a reference: no well gates the settle, so it holds to "
+                "max_hold_s and records not_evaluable")
+    return (f"no well gates the settle: wells {sorted(roles.reference)} are references and "
+            f"wells {sorted(roles.spectated)} are spectated; it holds to max_hold_s and "
+            "records not_evaluable")
 
 
 def _board_refusals(sheet: HandcastSheet, data_store: Any, channels: list[int]) -> list[str]:
@@ -265,7 +464,9 @@ def _cure_plan(sheet: HandcastSheet, data_store: Any, route: str, with_run: str 
     if clash:
         refusals.append(f"electrode(s) {clash} are both on the sheet and cast by campaign "
                         f"run {with_run}")
-    refusals += already_measured_refusal(data_store, extra.occupancy_uuids)
+    refusals += already_measured_refusal(
+        data_store, extra.occupancy_uuids,
+        admitted=sheet.reread.reads if sheet.reread is not None else ())
     record, cure_refusals, warnings = cure_record(
         extra, hand_cast_ended_at=sheet.cast_ended_at, sheet_anneal=sheet.anneal is not None,
         ended_utc=ended_utc, note=None)
@@ -458,6 +659,8 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
                                                     anneal_ended_utc)
     refusals += cure_refusals
     warnings += cure_warnings
+    reread, reread_refusals = _reread_plan(sheet, data_store, cure.get("extra"))
+    refusals += reread_refusals
     settle, production, read_refusals = _read_settings(spec)
     refusals += read_refusals
     objective, objective_refusals = _objective(spec)
@@ -466,13 +669,15 @@ def plan_handcast(sheet: HandcastSheet, data_store: Any, *, route: str = ROUTE_M
     if confound is not None and confound.verdict == "confounded":
         warnings.append(f"thickness is confounded with channel (r = "
                         f"{confound.correlation:+.3f})")
-    if sheet.reference_channels and sheet.reference_channels == set(sheet.electrodes):
-        warnings.append("every well is a reference: the settle gate has no participant "
-                        "and runs to its ceiling")
+    roles, roles_refused, roles_warnings = _roles_plan(
+        sheet, cure.get("extra"), reread.get("rereads", ()),
+        reread.get("reread_channels", ()))
+    refusals += roles_refused
+    warnings += roles_warnings
     return HandcastPlan(
         route=route, sheet=sheet, wells=res.wells, labels=res.labels,
         board_id=sheet.board_id, settle=settle, production_measurement=production,
         conditions=measure_conditions(spec), confound=confound,
         final_check=handcast_final_check(spec, data_store, str(sheet.path), tasks),
         refusals=tuple(refusals), warnings=tuple(warnings), objective=objective, **anneal,
-        **cure)
+        **cure, **reread, **roles)

@@ -8,10 +8,31 @@ solutions as parts of catalog stocks (``[solutions.<key>]``), the wells
 the file as a whole (``handcast`` is not a spec field), so it cannot be launched as a
 campaign by mistake.
 
+``[handcast.reread]`` (``reread_joint_read_spec.md`` §3.2, ruled 2026-12-17) asks, BY
+NAME, for the wells of finished reads to be read again in run B: ``reads``, a
+``reason``, ``spectate_every`` and optional ``[[handcast.reread.altered]]`` wells. No
+flag can stand in for it.
+
+``[handcast.roles]`` (§11, ruled 2026-12-17) names each well's settle role per run:
+``gating``, ``reference`` and ``spectated`` (lists of electrodes, each optional; an
+unlisted well takes its default — a sheet ``role = "reference"`` is a reference, a
+re-read well is spectated, every other well gates), ``allow_no_gating`` (the explicit
+opt-in to a read no well gates) and ``spectate_every``. It needs no re-read: a plain
+read may spectate a fresh well. The roles themselves are resolved against the read's
+wells by :func:`~softae.core.settle_roles.resolve_roles`, on the page and at the run.
+
+``spectate_every`` — the cadence of whichever wells are spectated (§10: 0, the
+default, = settle round 0 and the production read only; N = also rounds N, 2N, ...) —
+may be stated under either section: ``[handcast.reread]`` keeps it for the sheets
+written before §11, ``[handcast.roles]`` because spectating no longer needs a re-read.
+Stated in both, the two must agree. :attr:`HandcastSheet.spectate_every` is the value.
+
 :func:`load_sheet` raises :class:`SheetLoadError` only for a file that cannot be read
-as a sheet at all (exit 2). Everything about the *values* is a refusal string from
-:func:`validate_sheet` / :func:`resolve_wells`, so the operator sees every problem on
-one page rather than one per attempt.
+as a sheet at all (exit 2) — including an unknown key under ``[handcast]`` or its
+re-read or roles tables, because a misspelt ``[handcast.reread]`` would otherwise be read,
+silently, as no re-read at all (spec K5). Everything about the *values* is a refusal
+string from :func:`validate_sheet` / :func:`resolve_wells`, so the operator sees every
+problem on one page rather than one per attempt.
 """
 
 from __future__ import annotations
@@ -38,6 +59,17 @@ ROLE_SAMPLE = "sample"
 #: A reference well is measured every settle round and in the production read but is
 #: kept out of the settle criterion (operator ruling Q11, 2026-12-14).
 ROLE_REFERENCE = "reference"
+#: The keys each table may carry; any other refuses the file (spec K5).
+HANDCAST_KEYS = frozenset({"board_id", "board_label", "operator", "cast_started_at",
+                           "cast_ended_at", "target_tolerance_pct", "anneal", "cure",
+                           "reread", "roles"})
+REREAD_KEYS = frozenset({"reads", "reason", "spectate_every", "altered"})
+ALTERED_KEYS = frozenset({"electrode", "at", "note", "evidence_measurement_ids"})
+ROLE_GROUPS = ("gating", "reference", "spectated")
+ROLES_KEYS = frozenset({*ROLE_GROUPS, "allow_no_gating", "spectate_every"})
+#: Spectated wells' settle cadence (spec §10, ruling 2026-12-17): 0 = settle round 0 and
+#: the production read only (the default); N >= 1 = rounds 0, N, 2N, ... (spec §3.4).
+DEFAULT_SPECTATE_EVERY = 0
 
 
 class SheetLoadError(SpecLoadError):
@@ -83,6 +115,57 @@ class AnnealReport:
 
 
 @dataclass(frozen=True)
+class AlteredWell:
+    """``[[handcast.reread.altered]]``: a re-read well whose film the operator changed.
+
+    It is read, kept out of the settle gate like every re-read well, and marked not
+    poolable (spec §3.5). Values are checked by :func:`reread_refusals`.
+    """
+
+    electrode: int
+    at: str
+    note: str
+    evidence_measurement_ids: Any = ()
+
+    def statement(self) -> dict[str, Any]:
+        """The value of ``Reread.altered[electrode]`` (lane R1's shape)."""
+        return {"at": self.at, "note": self.note,
+                "evidence_measurement_ids": list(self.evidence_measurement_ids)}
+
+
+@dataclass(frozen=True)
+class SheetReread:
+    """``[handcast.reread]``: the finished reads whose wells run B reads again."""
+
+    reads: tuple[str, ...]
+    reason: str = ""
+    spectate_every: Any = None                # as written; None = not stated here
+    altered: tuple[AlteredWell, ...] = ()
+
+    @property
+    def altered_channels(self) -> tuple[int, ...]:
+        return tuple(a.electrode for a in self.altered)
+
+    def to_reread(self) -> Any:
+        """The request as :func:`~softae.core.campaign_adopt_plan.plan_adoption` takes it."""
+        from softae.core.campaign_adopt_reread import Reread
+
+        return Reread(reads=self.reads, reason=self.reason,
+                      altered={a.electrode: a.statement() for a in self.altered})
+
+
+@dataclass(frozen=True)
+class SheetRoles:
+    """``[handcast.roles]`` as written: values are checked by :func:`roles_refusals`."""
+
+    #: Only the groups the section names: ``{"gating": [...], ...}`` — exactly what
+    #: ``resolve_roles`` / ``run_adoption(roles=)`` take as *declared*.
+    groups: dict[str, Any]
+    allow_no_gating: Any = False
+    spectate_every: Any = None                # None = not stated here
+
+
+@dataclass(frozen=True)
 class HandcastSheet:
     path: Path
     sha256: str
@@ -100,6 +183,10 @@ class HandcastSheet:
     #: ``[handcast.cure] campaign``: the campaign that cures this board (single-read
     #: spec §2.3). Exclusive with :attr:`anneal`; the run id is passed in (``--with-run``).
     cure_campaign: str | None = None
+    #: ``[handcast.reread]``; ``None``: no re-read, and every behaviour is as before.
+    reread: SheetReread | None = None
+    #: ``[handcast.roles]``; ``None``: every well takes its default role (§11).
+    roles: SheetRoles | None = None
 
     @property
     def electrodes(self) -> list[int]:
@@ -108,6 +195,20 @@ class HandcastSheet:
     @property
     def reference_channels(self) -> frozenset[int]:
         return frozenset(w.electrode for w in self.wells if w.role == ROLE_REFERENCE)
+
+    @property
+    def spectate_every(self) -> Any:
+        """The spectated wells' cadence: ``[handcast.roles]``'s, else ``[handcast.reread]``'s,
+        else :data:`DEFAULT_SPECTATE_EVERY` (a disagreement is refused by validation)."""
+        for stated in (self.roles, self.reread):
+            if stated is not None and stated.spectate_every is not None:
+                return stated.spectate_every
+        return DEFAULT_SPECTATE_EVERY
+
+    @property
+    def settle_declared(self) -> bool:
+        """A re-read or a roles section: run B's settle call carries cadence (and roles)."""
+        return self.reread is not None or self.roles is not None
 
 
 @dataclass(frozen=True)
@@ -173,6 +274,61 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _strict(table: Mapping[str, Any], allowed: frozenset[str], where: str, p: Path) -> None:
+    """K5: a key the sheet does not know refuses the file, never reads as absent."""
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise SheetLoadError(f"{p}: [{where}] has unknown key(s) {unknown}; it takes "
+                             f"{sorted(allowed)} (a misspelt key would otherwise be read "
+                             "as absent)")
+
+
+def _altered(entry: Any, p: Path) -> AlteredWell:
+    if not isinstance(entry, dict):
+        raise SheetLoadError(f"{p}: [[handcast.reread.altered]] must be a table per well")
+    _strict(entry, ALTERED_KEYS, "handcast.reread.altered", p)
+    electrode = entry.get("electrode")
+    if isinstance(electrode, bool) or not isinstance(electrode, int):
+        raise SheetLoadError(f"{p}: [[handcast.reread.altered]] electrode must be an "
+                             f"integer, got {electrode!r}")
+    return AlteredWell(electrode=electrode, at=_text(entry.get("at")),
+                       note=str(entry.get("note", "")),
+                       evidence_measurement_ids=entry.get("evidence_measurement_ids", []))
+
+
+def _reread(block: Any, p: Path) -> SheetReread | None:
+    """``[handcast.reread]``; ``None`` when the sheet asks for no re-read."""
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        raise SheetLoadError(f"{p}: [handcast.reread] must be a table")
+    _strict(block, REREAD_KEYS, "handcast.reread", p)
+    reads = block.get("reads", [])
+    if not isinstance(reads, list) or not all(isinstance(r, str) for r in reads):
+        raise SheetLoadError(f"{p}: [handcast.reread] reads must be a list of run ids "
+                             f"(strings), got {reads!r}")
+    altered = block.get("altered", [])
+    if not isinstance(altered, list):
+        raise SheetLoadError(f"{p}: [handcast.reread] altered must be an array of tables "
+                             "([[handcast.reread.altered]])")
+    return SheetReread(reads=tuple(r.strip() for r in reads),
+                       reason=str(block.get("reason", "")),
+                       spectate_every=block.get("spectate_every"),
+                       altered=tuple(_altered(a, p) for a in altered))
+
+
+def _roles(block: Any, p: Path) -> SheetRoles | None:
+    """``[handcast.roles]``; ``None`` when the sheet declares no roles."""
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        raise SheetLoadError(f"{p}: [handcast.roles] must be a table")
+    _strict(block, ROLES_KEYS, "handcast.roles", p)
+    return SheetRoles(groups={g: block[g] for g in ROLE_GROUPS if g in block},
+                      allow_no_gating=block.get("allow_no_gating", False),
+                      spectate_every=block.get("spectate_every"))
+
+
 def load_sheet(path: str | Path) -> HandcastSheet:
     """Parse the file and its ``[spec]``. Values are checked later, as refusals."""
     import tomllib
@@ -184,6 +340,9 @@ def load_sheet(path: str | Path) -> HandcastSheet:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise SheetLoadError(f"could not read hand-cast sheet {p}: {exc}") from exc
     head = _table(data, "handcast", str(p))
+    _strict(head, HANDCAST_KEYS, "handcast", p)
+    reread = _reread(head.get("reread"), p)
+    roles = _roles(head.get("roles"), p)
     sols = _table(data, "solutions", str(p))
     wells = data.get("wells")
     if not isinstance(wells, list) or not wells:
@@ -212,7 +371,7 @@ def load_sheet(path: str | Path) -> HandcastSheet:
         cast_ended_at=_text(head.get("cast_ended_at")),
         tolerance_pct=float(head.get("target_tolerance_pct", 2.0)),
         anneal=_anneal(head.get("anneal")), solutions=solutions, wells=sheet_wells,
-        spec=spec, cure_campaign=_cure(head.get("cure")))
+        spec=spec, cure_campaign=_cure(head.get("cure")), reread=reread, roles=roles)
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -290,8 +449,103 @@ def validate_sheet(sheet: HandcastSheet, *, now: datetime | None = None,
                    "cured once, by the campaign or by hand — keep one")
     if sheet.cure_campaign == "":
         out.append("[handcast.cure] names no campaign (campaign = \"<campaign name>\")")
+    if sheet.reread is not None and sheet.cure_campaign is None:
+        out.append("[handcast.reread] needs [handcast.cure]: a re-read is read beside its "
+                   "campaign cure, in the same settle and read")
+    out += reread_refusals(sheet, now=now)
+    out += roles_refusals(sheet)
     out += _validate_wells(sheet)
     return out
+
+
+def _cadence_refusal(every: Any, where: str) -> list[str]:
+    if isinstance(every, bool) or not isinstance(every, int) or every < 0:
+        return [f"[{where}] spectate_every must be an integer >= 0 (0: spectated wells "
+                "measured at the start of settle and at the production read only; N: also "
+                f"on settle rounds N, 2N, ...), got {every!r}"]
+    return []
+
+
+def roles_refusals(sheet: HandcastSheet) -> list[str]:
+    """``[handcast.roles]``'s own values, store-free (``read`` applies them too).
+
+    Which wells the groups may name is the resolver's question, asked against the
+    read's wells (:func:`~softae.core.settle_roles.resolve_roles`). ``[]`` without the
+    section — except a cadence stated in both sections, which is checked here.
+    """
+    out: list[str] = []
+    r = sheet.roles
+    if r is not None:
+        for group, values in r.groups.items():
+            if not isinstance(values, list) or any(
+                    isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
+                out.append(f"[handcast.roles] {group} must be a list of electrode numbers, "
+                           f"got {values!r}")
+        if not isinstance(r.allow_no_gating, bool):
+            out.append("[handcast.roles] allow_no_gating must be true or false, got "
+                       f"{r.allow_no_gating!r}")
+        if r.spectate_every is not None:
+            out += _cadence_refusal(r.spectate_every, "handcast.roles")
+    stated = [s.spectate_every for s in (sheet.reread, r) if s is not None]
+    if len(stated) == 2 and None not in stated and stated[0] != stated[1]:
+        out.append(f"spectate_every is given in both [handcast.reread] ({stated[0]!r}) and "
+                   f"[handcast.roles] ({stated[1]!r}); state it once, or the same in both")
+    return out
+
+
+def reread_refusals(sheet: HandcastSheet, *, now: datetime | None = None) -> list[str]:
+    """``[handcast.reread]``'s own values: the cadence and each altered statement.
+
+    Store-free, so ``read`` (which plans from the store, not from the sheet's
+    validation) applies them too. ``[]`` without the block.
+    """
+    r = sheet.reread
+    if r is None:
+        return []
+    now = now or datetime.now(timezone.utc)
+    out: list[str] = []
+    if r.spectate_every is not None:
+        out += _cadence_refusal(r.spectate_every, "handcast.reread")
+    seen: set[int] = set()
+    for a in r.altered:
+        tag = f"[handcast.reread] altered well {a.electrode}"
+        if a.electrode in seen:
+            out.append(f"{tag}: stated twice; state each well once")
+        seen.add(a.electrode)
+        if a.at:
+            _time(a.at, f"{tag}: at", now, out)
+        else:
+            out.append(f"{tag}: at (when the film was altered, ISO with offset) is required")
+        if not a.note.strip():
+            out.append(f"{tag}: note (what was done to the film) is required")
+        ids = a.evidence_measurement_ids
+        if not isinstance(ids, list) or any(isinstance(i, bool) or not isinstance(i, int)
+                                            for i in ids):
+            out.append(f"{tag}: evidence_measurement_ids must be a list of measurement ids "
+                       f"(integers), got {ids!r}")
+    return out
+
+
+def altered_refusals(sheet: HandcastSheet, reread_channels: Any, *,
+                     read: Any = None) -> list[str]:
+    """Altered wells must be re-read wells (ruling 2026-12-17).
+
+    An alteration is stated against an earlier read, so only a well read before can
+    carry one; that is also what keeps it out of the settle gate (spec §3.4).
+    *reread_channels* comes from the store (the named reads' wells). *read*, when
+    given, limits the check to wells the plan reads: one it does not read at all is
+    refused by the adoption plan itself.
+    """
+    if sheet.reread is None:
+        return []
+    stray = set(sheet.reread.altered_channels) - {int(c) for c in reread_channels}
+    if read is not None:
+        stray &= {int(c) for c in read}
+    if not stray:
+        return []
+    return [f"[handcast.reread] altered well(s) {sorted(stray)} are not re-read wells "
+            f"({sorted(int(c) for c in reread_channels)}): an alteration is stated against "
+            "an earlier read, so only a well read before can carry one"]
 
 
 def _validate_wells(sheet: HandcastSheet) -> list[str]:

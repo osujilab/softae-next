@@ -1082,6 +1082,11 @@ EXCLUDED_ABOVE_CEILING = "above_ceiling"
 #: A well the caller removed from the settle on purpose (S2) -- a hand-cast
 #: reference well -- told apart from a sweep that never ran.
 EXCLUDED_REFERENCE = "reference"
+#: A re-read well measured on a sparser cadence and never in the gate (ruling
+#: 2026-12-17, ``reread_joint_read_spec`` sec. 3.4). Not :data:`EXCLUDED_REFERENCE`:
+#: that names a material role measured every round, this a sample on a schedule.
+#: Its own sparser series gets a *spectator* word, which is never stored here.
+EXCLUDED_SPECTATED = "spectated"
 #: Ruling D1: the share of a round's finite points above the ceiling at which a
 #: well is ``above_ceiling``. A failed fit needs only one point over.
 ABOVE_CEILING_MIN_SHARE = 0.10
@@ -1428,6 +1433,15 @@ class WellPolicy:
     """
 
     reference_channels: frozenset[int] = frozenset()
+    #: Wells measured on a sparser cadence and kept out of the gate
+    #: (:data:`EXCLUDED_SPECTATED`). Disjoint from *reference_channels*.
+    spectated_channels: frozenset[int] = frozenset()
+
+    def __post_init__(self) -> None:
+        overlap = set(self.reference_channels) & set(self.spectated_channels)
+        if overlap:
+            raise ValueError(f"channel(s) {sorted(overlap)} are both reference and "
+                             f"spectated; a well has one settle role")
 
 
 @dataclass(frozen=True)
@@ -1596,7 +1610,8 @@ class WellVerdict:
                                         one
     :data:`EXCLUDED_ABOVE_CEILING`      policy only: into z_max      no
     :data:`EXCLUDED_REFERENCE`          policy only: caller removed  no
-    :data:`WELL_DRIFTING`               deviation, policy only       **yes**
+    :data:`EXCLUDED_SPECTATED`          policy only: sparser read    no
+    :data:`WELL_DRIFTING`              deviation, policy only       **yes**
     :data:`WELL_ERRATIC`                deviation, policy only       within D4
     ==================================  ==========================  ============
 
@@ -1806,17 +1821,20 @@ def _round_above_ceiling(fit: RoundFit) -> bool:
 
 def _policy_exclusion(channel: int, fits: Sequence[RoundFit],
                       policy: WellPolicy | None) -> str:
-    """The two words only a :class:`WellPolicy` speaks, or ``""``.
+    """The words only a :class:`WellPolicy` speaks, or ``""``.
 
     Asked over the whole window, before :func:`_exclusion`, so it wins over
     ``absent`` / ``sigma_null``: the caller's own removal is the most specific
     fact, and a well into the ceiling is a more useful word than the failed fit
-    the ceiling caused.
+    the ceiling caused. A spectated well's unmeasured rounds are therefore never
+    read as ``absent``.
     """
     if policy is None:
         return ""
     if int(channel) in policy.reference_channels:
         return EXCLUDED_REFERENCE
+    if int(channel) in policy.spectated_channels:
+        return EXCLUDED_SPECTATED
     if any(_round_above_ceiling(fit) for fit in fits):
         return EXCLUDED_ABOVE_CEILING
     return ""
@@ -2241,7 +2259,8 @@ def settle_check(
 
     *policy* (:class:`WellPolicy`) is the campaign/adopt path's, and ``None``
     leaves every verdict exactly as it was. Given one, the exclusion words are
-    tried in this order: ``reference``, ``above_ceiling`` (whole window), then
+    tried in this order: ``reference``, ``spectated``, ``above_ceiling`` (whole
+    window), then
     ``absent``, ``sigma_null``, ``railed_R1``, ``mixed_basis``, ``zero_mean``;
     every well gets a :class:`WellVerdict` with its own deviation; and the
     erratic set-aside of :func:`_policy_settle_check` decides.
@@ -2829,8 +2848,8 @@ def rate_check(
     routing power; the selector that would call it is a later stage.
 
     *policy* (:class:`WellPolicy`, ``None`` = today exactly) adds the
-    ``reference`` and ``above_ceiling`` exclusions, asked over the whole window
-    before the consensus rule, and lets a failed-fit round be forgiven like any
+    ``reference``, ``spectated`` and ``above_ceiling`` exclusions, asked over the
+    whole window before the consensus rule, and lets a failed-fit round be forgiven like any
     other shape disagreement instead of being read as absent. The erratic
     set-aside is the deviation criterion's and does not apply here.
     """
@@ -2864,10 +2883,13 @@ def rate_check(
         # Asked over the WHOLE window rather than over the survivors, because
         # the survivors are no longer known yet at this point -- and a window
         # carrying no shape at all can never exclude, so "nothing disagreed"
-        # would be the same token as "nothing was asked".
+        # would be the same token as "nothing was asked". Spectated wells are
+        # left out, so their presence cannot change the gating wells' verdict.
+        spectated = policy.spectated_channels if policy is not None else frozenset()
         consensus_unavailable = not any(
             _shape_recorded(fit)
-            for fits in by_channel.values() for fit in fits)
+            for ch, fits in by_channel.items() if ch not in spectated
+            for fit in fits)
 
     excluded: dict[int, str] = {}
     for channel, fits in by_channel.items():

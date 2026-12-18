@@ -329,3 +329,123 @@ def test_run_summary_write_stale_tmp_files_refused_names_each_writes_nothing(tmp
     assert all(str(path) in str(exc.value) for path in stale)
     assert all(path.read_text(encoding="utf-8") == "crash leftover" for path in stale)
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(p.name for p in stale)
+
+
+# ── a re-read with spectated wells (reread_joint_read_spec sec. 3.4-3.6) ─────
+
+FIRST_READ = "20261216T150556Z_batch1hand_adopt"
+ANNEAL_1, ANNEAL_2 = "20261216T074245Z_batch1", "20261217T090000Z_batch2"
+SPECTATED = (1, 2, 3, 4)
+#: sha256 of the reference run's summary pair, rendered by HEAD ``ca0a16b``'s renderer
+#: with a fixed stamp: a run without a re-read must stay byte-identical.
+REFERENCE_MD_SHA256 = "ef5e8a855ef002d17da016900235263b12f593abcab0bfc753afd43993bb11a2"
+REFERENCE_CSV_SHA256 = "c920cb59c339aaabdeb6b27585f370785bcbd983ac399d487271af315913138a"
+
+
+def _write_run_json(root: Path, name: str, value) -> None:
+    (root / "runs" / ref.RUN_ID / name).write_text(json.dumps(value), encoding="utf-8")
+
+
+def _spectated_settle() -> list[dict]:
+    settle = json.loads(json.dumps(ref.SETTLE_JSON))
+    words = {1: "drifting", 2: "settled", 3: "drifting", 4: None}
+    settle[0].update(
+        n_rounds=7, excluded={"5": "absent", **{str(ch): "spectated" for ch in SPECTATED}},
+        spectate_every=2,
+        spectated_by_channel={str(ch): {"rounds": [0, 2, 4, 6], "window_rounds": [2, 4, 6],
+                                        "spectator_word": words[ch], "deviation_rel": None,
+                                        "reason": "spectator, not a gate verdict"}
+                              for ch in SPECTATED})
+    return settle
+
+
+def _reread_adoption(*, altered: bool = True) -> dict:
+    adoption = json.loads(json.dumps(ref.ADOPTION_JSON))
+    adoption["reread"] = {"reads": [FIRST_READ], "reason": "joint read"}
+    for well in adoption["wells"]:
+        again = well["channel"] in SPECTATED
+        well.update(reread_of=[FIRST_READ] if again else [], prior_measurement_ids=[],
+                    anneals=[{"run": ANNEAL_1}, {"run": ANNEAL_2}] if again
+                    else [{"run": ANNEAL_2}],
+                    altered=None, poolable=True)
+    if altered:
+        adoption["wells"][1].update(
+            altered={"at": "2026-12-17T10:00:00-05:00", "note": "strip removed",
+                     "evidence_measurement_ids": [5094, 5095]}, poolable=False)
+    return adoption
+
+
+def test_summary_spectated_wells_one_note_rounds_and_words(root):
+    _write_run_json(root, "settle.json", _spectated_settle())
+    summary = _collect(root)
+    rows = list(csv.DictReader(io.StringIO(rs.render_pair(summary, "hook")[1])))
+
+    spectated_notes = [n for n in summary.notes if "spectated" in n]
+    assert spectated_notes == [
+        "Wells 1-4 spectated every 2nd round (rounds 0, 2, 4, 6), not in the settle gate; "
+        "spectator words: drifting 1, 3; no word 4; settled 2."]
+    assert any(n.startswith("Well 5 excluded from settle (absent)") for n in summary.notes)
+    assert [r["settle_excluded"] for r in rows[:5]] == ["spectated"] * 4 + ["absent"]
+
+
+def test_summary_spectated_every_zero_note_start_and_production_read(root):
+    """Spec sec. 10: the default cadence reads as two measurements, never a 0th round."""
+    settle = _spectated_settle()
+    settle[0].update(spectate_every=0, spectated_by_channel={
+        str(ch): {"rounds": [0], "window_rounds": [], "spectator_word": None,
+                  "deviation_rel": None, "reason": "spectator, not a gate verdict"}
+        for ch in SPECTATED})
+    _write_run_json(root, "settle.json", settle)
+
+    spectated_notes = [n for n in _collect(root).notes if "spectated" in n]
+    assert spectated_notes == [
+        "Wells 1-4 spectated at the start of settle and at the production read only "
+        "(round 0), not in the settle gate; one settle point by design, no spectator word."]
+
+
+def test_summary_declared_roles_note_from_resolved_record(root):
+    """Spec sec. 11: the roles note is the resolved record's, not derived from
+    ``reread_of`` -- here no well is a re-read, yet well 3 is spectated."""
+    adoption = json.loads(json.dumps(ref.ADOPTION_JSON))
+    adoption["settle_roles"] = {"gating": [1, 2, 5], "reference": [4], "spectated": [3],
+                                "listed": [3], "allow_no_gating": False}
+    _write_run_json(root, "adoption.json", adoption)
+
+    notes = [n for n in _collect(root).notes if n.startswith("Settle roles")]
+    assert notes == ["Settle roles, as declared for this run: gating 1-2, 5; reference 4; "
+                     "spectated 3; listed in the roles section: 3."]
+
+
+def test_summary_reread_and_pool_columns_rendered(root):
+    _write_run_json(root, "adoption.json", _reread_adoption())
+    summary = _collect(root)
+    lines = table_lines(summary)
+    rows = list(csv.DictReader(io.StringIO(rs.render_pair(summary, "hook")[1])))
+
+    assert lines[0].startswith("| Well | Read | Pool | PAA")
+    assert lines[2].startswith("| 1 | re-read (anneal 2) | yes |")
+    assert lines[3].startswith("| 2 | re-read (anneal 2) | no — altered |")
+    assert lines[6].startswith("| 5 | first | yes |")
+    assert [(r["read"], r["pool"]) for r in rows[:2]] == [
+        ("re-read (anneal 2)", "yes"), ("re-read (anneal 2)", "no — altered")]
+    assert (f"Wells 1-4 re-read; first read `{FIRST_READ}`; anneals recorded by runs: "
+            f"`{ANNEAL_1}` then `{ANNEAL_2}`.") in summary.notes
+    assert any(n.startswith("By-sample queries must split on run") for n in summary.notes)
+    altered = [n for n in summary.notes if n.startswith("Well 2: altered")]
+    assert len(altered) == 1 and "5094, 5095" in altered[0] and "not poolable" in altered[0]
+    # No altered well: the Pool column is not rendered.
+    _write_run_json(root, "adoption.json", _reread_adoption(altered=False))
+    assert table_lines(_collect(root))[0].startswith("| Well | Read | PAA")
+
+
+def test_summary_without_reread_byte_identical(root):
+    import hashlib
+    from datetime import datetime, timezone
+
+    from softae.core.run_summary_render import render_csv, render_markdown
+
+    summary = _collect(root)
+    md = render_markdown(summary, origin="hook", version="X",
+                         generated_at=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert hashlib.sha256(md.encode()).hexdigest() == REFERENCE_MD_SHA256
+    assert hashlib.sha256(render_csv(summary).encode()).hexdigest() == REFERENCE_CSV_SHA256

@@ -22,7 +22,9 @@ import structlog
 from softae.analysis.equilibration import WELL_ERRATIC
 from softae.core import run_summary_sources as sources
 from softae.core.run_summary_render import (
+    altered_note,
     composition_header,
+    read_label,
     render_csv,
     render_markdown,
     run_notes,
@@ -94,6 +96,10 @@ class WellSummary:
     notes: list[str] = field(default_factory=list)
     #: ``hand`` / ``rig`` from a multi-source ``adoption.json``; ``""`` otherwise.
     method: str = ""
+    #: A re-read run only (``adoption.json`` ``reread``): ``first`` / ``re-read (anneal N)``.
+    read: str = ""
+    #: A re-read run with an altered well only: ``yes`` / ``no — altered``.
+    pool: str = ""
 
     @property
     def kind(self) -> str | None:
@@ -347,6 +353,28 @@ def _settle_excluded(settle: list[dict]) -> dict[int, str]:
     return out
 
 
+def _apply_reread(wells: list[WellSummary], adoption: dict | None) -> None:
+    """A re-read's Read and Pool cells and each altered well's note (spec sec. 3.5-3.6).
+
+    A no-op unless ``adoption.json`` carries ``reread``, so every other summary is
+    unchanged. Pool is filled only when some well is altered.
+    """
+    if not adoption or not adoption.get("reread"):
+        return
+    records = {_int_field(w, "channel", f"adoption.json wells[{i}]"): w
+               for i, w in enumerate(adoption.get("wells") or [])}
+    any_altered = any(r.get("altered") for r in records.values())
+    for well in wells:
+        record = records.get(well.channel)
+        if record is None:
+            continue
+        well.read = read_label(record)
+        if any_altered:
+            well.pool = "no — altered" if record.get("altered") else "yes"
+        if record.get("altered"):
+            well.notes.append(altered_note(record["altered"]))
+
+
 def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_id: str, *,
                         catalog: Any = None, catalog_source: str | None = None) -> RunSummary:
     """Everything the summary states, read from the store and the run directory."""
@@ -376,6 +404,7 @@ def collect_run_summary(conn: sqlite3.Connection, project_dir: Path | str, run_i
         path = loader.data_root() / "chemicals.csv"
         catalog, catalog_source = ChemicalCatalog.load_csv(path), str(path)
     wells = _build_wells(doe_rows, cast, events)
+    _apply_reread(wells, adoption)
     z_max, z_reason = sources.read_z_max(run_dir)
     incomplete = {ch for ch, _e in _event_channels(events, "production_read_incomplete")}
     certified_run = any(r["certification"] is not None for r in rows)

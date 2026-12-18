@@ -12,6 +12,10 @@ The anneal record for every well is the campaign run's own ``anneal_hold_started
 ended without a reported end; a hand cast that ended after the campaign's ramp
 began is refused (those wells were not on the board for the whole cure).
 
+A re-read (``reread_joint_read_spec.md`` §3.3) adds any number of ``reread``
+sources — the runs whose wells the named reads adopted, hand-cast or rig — beside
+the one cure; the merge checks every pair (:mod:`softae.core.campaign_adopt_reread`).
+
 Read-only, like :mod:`softae.core.campaign_adopt_plan`, which imports this module
 lazily inside :func:`~softae.core.campaign_adopt_plan.plan_adoption`.
 """
@@ -37,7 +41,9 @@ from softae.core.campaign_adopt_plan import (
 )
 from softae.core.campaign_events import events_path, read_events
 
-ROLE_PRIMARY, ROLE_EXTRA = "primary", "extra"
+#: ``extra`` is the campaign cure (the stored word predates re-reads and is kept);
+#: ``reread`` is a run whose wells a named, finished read adopted before.
+ROLE_PRIMARY, ROLE_EXTRA, ROLE_REREAD = "primary", "extra", "reread"
 METHOD_HAND, METHOD_RIG = "hand", "rig"
 #: ``experiments.workflow_mode`` → the method a well of that run was cast by.
 _METHOD_BY_MODE = {"campaign_handcast": METHOD_HAND, "autonomous": METHOD_RIG}
@@ -140,10 +146,16 @@ def plan_source(spec: Any, data_store: Any, run_id: str, *,
 
 
 def source_spec(data_store: Any, run_id: str) -> tuple[Any, str | None]:
-    """``(spec, None)`` from the run's own ``provenance.json``, else ``(None, refusal)``."""
+    """``(spec, None)`` from the run's own ``provenance.json`` — or, for a hand-cast
+    registration, which has none, the ``[spec]`` of its sheet copy
+    ``handcast_source.toml`` — else ``(None, refusal)``."""
+    from softae.core.campaign_handcast import HANDCAST_SOURCE
     from softae.core.campaign_spec_io import spec_from_dict
 
     path = data_store.run_dir(run_id) / PROVENANCE
+    sheet = data_store.run_dir(run_id) / HANDCAST_SOURCE
+    if not path.exists() and sheet.exists():
+        return _sheet_spec(sheet, run_id)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))["spec"]
         return spec_from_dict(data, source=f"{path} [spec]"), None
@@ -151,6 +163,20 @@ def source_spec(data_store: Any, run_id: str) -> tuple[Any, str | None]:
         return None, f"run {run_id} has no {PROVENANCE}, so its own spec cannot be read"
     except Exception as exc:  # noqa: BLE001 - any unloadable spec is a refusal, named
         return None, (f"run {run_id}'s {PROVENANCE} spec cannot be loaded: "
+                      f"{type(exc).__name__}: {exc}")
+
+
+def _sheet_spec(path: Path, run_id: str) -> tuple[Any, str | None]:
+    """The ``[spec]`` of a hand run's byte copy of its sheet, parsed as ``load_sheet`` does."""
+    import tomllib
+
+    from softae.core.campaign_spec_io import spec_from_dict
+
+    try:
+        data = tomllib.loads(path.read_bytes().decode("utf-8"))
+        return spec_from_dict(data["spec"], source=f"{path} [spec]"), None
+    except Exception as exc:  # noqa: BLE001 - any unloadable spec is a refusal, named
+        return None, (f"run {run_id}'s {path.name} spec cannot be loaded: "
                       f"{type(exc).__name__}: {exc}")
 
 
@@ -278,41 +304,69 @@ def _stamped(plan: SourcePlan) -> tuple[AdoptedWell, ...]:
     return tuple(_one(w) for w in plan.wells)
 
 
-def _merge_refusals(primary: SourcePlan, extra: SourcePlan) -> list[str]:
-    """S3: two sources, one board, disjoint channels, distinct sample ids."""
+def _pair_refusals(a: SourcePlan, b: SourcePlan) -> list[str]:
+    """S3 for one pair: one board, disjoint channels, distinct sample ids."""
     out = []
-    if primary.source.board_id != extra.source.board_id:
-        out.append(f"sources on different boards: {primary.source.run_id} on "
-                   f"{primary.source.board_id}, {extra.source.run_id} on "
-                   f"{extra.source.board_id}")
-    clash = sorted(set(primary.source.channels) & set(extra.source.channels))
+    if a.source.board_id != b.source.board_id:
+        out.append(f"sources on different boards: {a.source.run_id} on "
+                   f"{a.source.board_id}, {b.source.run_id} on {b.source.board_id}")
+    clash = sorted(set(a.source.channels) & set(b.source.channels))
     if clash:
-        out.append(f"channel(s) {clash} are cast by both {primary.source.run_id} and "
-                   f"{extra.source.run_id}")
-    dup = sorted(primary.occupancy_uuids & extra.occupancy_uuids)
+        out.append(f"channel(s) {clash} are cast by both {a.source.run_id} and "
+                   f"{b.source.run_id}")
+    dup = sorted(a.occupancy_uuids & b.occupancy_uuids)
     if dup:
         out.append(f"sample id(s) {dup} belong to both sources")
     return out
 
 
+def _merge_refusals(*plans: SourcePlan) -> list[str]:
+    """S3 over every pair of sources, and at most one cure (``reread`` §3.3)."""
+    out = [r for i, a in enumerate(plans) for b in plans[i + 1:] for r in _pair_refusals(a, b)]
+    cures = [p.source.run_id for p in plans if p.source.role == ROLE_EXTRA]
+    if len(cures) > 1:
+        out.append(f"more than one cure source {cures}: one read follows one cure, "
+                   "and every other source is a re-read")
+    return out
+
+
+def _cure_count_refusal(extra_runs: Sequence[str], reread: Any) -> str:
+    if reread is not None and not extra_runs:
+        return ("a re-read is read with its campaign cure ([handcast.cure] / --with-run): "
+                "exactly one cure source, got none")
+    return f"one extra source is supported (the campaign cure); got {list(extra_runs)}"
+
+
 def merge_extra_sources(spec: Any, data_store: Any, primary: SourcePlan,
                         extra_runs: Sequence[str], *, refusals: list[str],
-                        anneal_ended_utc: str | None, anneal_note: str | None
-                        ) -> dict[str, Any]:
-    """S1-S6: the ``AdoptionPlan`` fields of a multi-source plan (*refusals* prefixes)."""
+                        anneal_ended_utc: str | None, anneal_note: str | None,
+                        reread: Any = None) -> dict[str, Any]:
+    """S1-S6: the ``AdoptionPlan`` fields of a multi-source plan (*refusals* prefixes).
+
+    *reread* (``campaign_adopt_reread.Reread``) adds the named reads' sources, admits
+    only the ids those reads measured, and gives every well its anneal history.
+    """
     refusals = list(refusals) + list(primary.refusals)
     if len(extra_runs) != 1:
         return dict(board_id=primary.source.board_id, wells=primary.wells,
-                    refusals=tuple(refusals + [f"one extra source is supported (the "
-                                               f"campaign cure); got {list(extra_runs)}"]))
+                    refusals=tuple(refusals + [_cure_count_refusal(extra_runs, reread)]))
     extra, extra_refusals, unknown = plan_extra(spec, data_store, extra_runs[0])
     refusals += extra_refusals
     if extra is None:
         return dict(board_id=primary.source.board_id, wells=primary.wells,
                     refusals=tuple(refusals), run_unknown=unknown)
-    refusals += _merge_refusals(primary, extra)
-    refusals += already_measured_refusal(data_store,
-                                         primary.occupancy_uuids | extra.occupancy_uuids)
+    rereads: list[SourcePlan] = []
+    priors: tuple = ()
+    if reread is not None:
+        from softae.core.campaign_adopt_reread import plan_rereads
+        rereads, priors, more = plan_rereads(spec, data_store, reread,
+                                             primary=primary, cure=extra)
+        refusals += more
+    plans = (primary, extra, *rereads)
+    refusals += _merge_refusals(*plans)
+    refusals += already_measured_refusal(
+        data_store, set().union(*(p.occupancy_uuids for p in plans)),
+        admitted=reread.reads if reread is not None else ())
     hand = _stamped(primary)
     ends = [w.cast_ended_at for w in hand if _aware(w.cast_ended_at) is not None]
     anneal, anneal_refusals, warnings = cure_record(
@@ -322,11 +376,20 @@ def merge_extra_sources(spec: Any, data_store: Any, primary: SourcePlan,
     refusals += anneal_refusals
     sources = (primary.source,
                replace(extra.source, anneal=anneal,
-                       anneal_started_at=_ts(extra.events, "anneal_started")))
-    wells = tuple(sorted(hand + _stamped(extra), key=lambda w: w.channel))
-    return dict(board_id=primary.source.board_id, wells=wells, anneal=anneal,
-                sources=sources, anneal_run_id=extra.source.run_id,
-                refusals=tuple(refusals), warnings=tuple(warnings))
+                       anneal_started_at=_ts(extra.events, "anneal_started")),
+               *(p.source for p in rereads))
+    wells = tuple(sorted(hand + _stamped(extra) + tuple(w for p in rereads
+                                                         for w in _stamped(p)),
+                         key=lambda w: w.channel))
+    fields = dict(board_id=primary.source.board_id, wells=wells, anneal=anneal,
+                  sources=sources, anneal_run_id=extra.source.run_id,
+                  warnings=tuple(warnings))
+    if reread is not None:
+        from softae.core.campaign_adopt_reread import annotate_wells
+        fields["wells"], fields["reread"], more = annotate_wells(
+            data_store, wells, reread, priors=priors, plans=plans, anneal=anneal)
+        refusals += more
+    return {**fields, "refusals": tuple(refusals)}
 
 
 def thickness_lookup(plan: Any, factory: Callable[[str], Callable]) -> tuple[Callable, dict]:

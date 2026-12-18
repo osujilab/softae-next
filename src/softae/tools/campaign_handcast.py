@@ -161,7 +161,9 @@ def _build(args: Any, sheet: Any, store: Any) -> tuple[Any, Any, str]:
     plan = core.plan_read(sheet, store, args.run, anneal_ended_utc=args.anneal_ended_utc,
                           anneal_note=args.anneal_note, with_run=args.with_run)
     fc = handcast_final_check(sheet.spec, store, str(sheet.path))
-    return plan, fc, (f"{plan.describe()}\n   settle-excluded reference wells: "
+    roles = core.roles_line(sheet, plan)  # the plan and measure pages carry it already
+    return plan, fc, (f"{plan.describe()}\n" + (f"{roles}\n" if roles else "")
+                      + "   settle-excluded reference wells: "
                       f"{sorted(sheet.reference_channels) or 'none'}\n\n"
                       f"{render_final_check(fc)}")
 

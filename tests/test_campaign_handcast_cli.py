@@ -273,3 +273,56 @@ def test_cli_parser_measure_and_read_share_head_flags():
                  ["read", "s", "--project", "p", "--run", "r", "--head-up"]):
         args = parser.parse_args(argv)
         assert args.head_up or args.head_down
+
+
+# ── the ROLES line (spec §11): once on every page that shows a read ──────────
+
+ROLES_SECTION = "\n[handcast.roles]\nspectated = [3]\n"
+
+
+def _read_page(tmp_path, chemistry, project, text: str) -> str:
+    """``read``'s page for *text*, after run A registered it (the CLI's own ``_build``)."""
+    from types import SimpleNamespace
+
+    from softae.core.handcast_sheet import load_sheet
+    from tests.test_adopt_reread import register
+
+    sheet = load_sheet(write_sheet(tmp_path / "read.toml", text))
+    with DataStore(project) as store:
+        run_a = register(sheet, store, chemistry, None)
+        args = SimpleNamespace(command="read", run=run_a, anneal_ended_utc=None,
+                               anneal_note=None, with_run=None)
+        return cli._build(args, sheet, store)[2]
+
+
+def test_cli_read_page_roles_line_printed_once(tmp_path, chemistry, project, capsys):
+    """A roles section: the read page carries ROLES once, as the plan page (``measure``'s
+    page too: both are ``_page(plan)``) does before run A exists."""
+    text = sheet_text(wells=PLAIN_WELLS) + ROLES_SECTION
+    line = ("ROLES: gating 1-2, 4; reference none; spectated 3; listed in the roles "
+            "section: 3")
+    sheet = write_sheet(tmp_path / "plan.toml", text)
+    assert cli.main(["plan", str(sheet), "--project", str(project)]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.count("ROLES") == 1 and line in out, out
+    page = _read_page(tmp_path, chemistry, project, text)
+    assert page.count("ROLES") == 1 and line in page, page
+
+
+def test_cli_read_page_no_settle_section_unchanged(tmp_path, chemistry, project):
+    """Neither section: the read page is exactly the pre-§11 page, no ROLES line."""
+    from softae.core import campaign_handcast as core
+    from softae.core.campaign_handcast_plan import handcast_final_check
+    from softae.core.final_check import render_final_check
+    from softae.core.handcast_sheet import load_sheet
+
+    page = _read_page(tmp_path, chemistry, project, sheet_text(wells=PLAIN_WELLS))
+    sheet = load_sheet(tmp_path / "read.toml")
+    with DataStore(project) as store:
+        runs = [r["run_id"] for r in store.query_runs() if r["workflow_mode"] == HANDCAST_MODE]
+        plan = core.plan_read(sheet, store, runs[0])
+        fc = handcast_final_check(sheet.spec, store, str(sheet.path))
+    before = (f"{plan.describe()}\n   settle-excluded reference wells: "
+              f"{sorted(sheet.reference_channels) or 'none'}\n\n{render_final_check(fc)}")
+    assert "ROLES" not in page
+    assert page == before

@@ -25,10 +25,11 @@ from __future__ import annotations
 import json
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 import structlog
 
+from softae.analysis.settle_spectate import SpectatePlan
 from softae.core.autonomous_wiring import (
     CellCapacitanceLookup,
     SettleBasisWatch,
@@ -159,6 +160,70 @@ async def _run_workflow(manager: Any, data_store: Any, run_id: str, wf: Any) -> 
     return captured
 
 
+def _spectate_every(every: int) -> int:
+    """*every*, validated (``reread_joint_read_spec`` sec. 10: an integer >= 0)."""
+    try:
+        return SpectatePlan(frozenset(), every).every
+    except ValueError as exc:
+        raise AdoptionRefused(str(exc)) from None
+
+
+def _resolve_roles(plan: AdoptionPlan, roles: Any, settle_exclude: frozenset[int],
+                   allow_no_gating: bool) -> Any:
+    """Each well's settle role (sec. 11), through the plan page's own resolver."""
+    from softae.core.settle_roles import RolesRefused, resolve_roles
+
+    try:
+        return resolve_roles(plan.wells, roles, hand_references=settle_exclude,
+                             allow_no_gating=allow_no_gating)
+    except RolesRefused as exc:
+        raise AdoptionRefused(str(exc)) from None
+
+
+def _well_tags(plan: AdoptionPlan) -> dict[int, dict[str, str]]:
+    """Per-channel row tags a re-read adds: ``thermal_history`` (sec. 3.1). ``{}`` otherwise."""
+    if getattr(plan, "reread", None) is None:
+        return {}
+    from softae.core.campaign_adopt_reread import thermal_history_json
+
+    return {w.channel: {"thermal_history": thermal_history_json(w)} for w in plan.wells}
+
+
+def _not_poolable_reasons(plan: AdoptionPlan) -> dict[int, str]:
+    """Altered wells' ``invalid_reason`` (sec. 3.5): every row they get in this run."""
+    return {w.channel: (f"not_poolable: altered {w.altered.get('at', 'at an unstated time')} "
+                        f"({w.altered.get('note', 'no note')})")
+            for w in plan.wells if getattr(w, "altered", None)}
+
+
+def _stamp_channel_tags(wf: Any, tags_by_channel: dict[int, dict[str, str]]) -> None:
+    """Add *tags_by_channel* to each channel-bearing step (as ``_stamp_sample_uuids``)."""
+    if wf is None or not tags_by_channel:
+        return
+    by_channel = {str(ch): tags for ch, tags in tags_by_channel.items()}
+
+    def _stamp(step: Any) -> Any:
+        tags = by_channel.get(str(step.tags.get("channel", "")))
+        return step.with_tags(**tags) if tags else step
+
+    wf.setup = [_stamp(s) for s in wf.setup]
+    wf.loop_steps = [_stamp(s) for s in wf.loop_steps]
+    wf.teardown = [_stamp(s) for s in wf.teardown]
+
+
+def _mark_not_poolable(data_store: Any, run_id: str, reasons: dict[int, str]) -> None:
+    """Mark this run's rows of each altered well. Never raises: it runs in ``finally``."""
+    if not reasons:
+        return
+    try:
+        for row in data_store.query_measurements(run_id=run_id):
+            reason = reasons.get(int(row.get("channel") or 0))
+            if reason and row.get("invalid_reason") != reason:
+                data_store.set_measurement_invalid(int(row["measurement_id"]), reason)
+    except Exception:
+        logger.warning("adopt_not_poolable_mark_failed", run_id=run_id, exc_info=True)
+
+
 class ConditionsNotReached(RuntimeError):
     """An approach wait ended without the chamber arriving. Parks the run."""
 
@@ -245,6 +310,7 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
                            sleep: Any = None, now: Any = None,
                            settle_exclude: frozenset[int] = frozenset(),
                            control: AdoptionControl | None = None,
+                           spectate: Any = None,
                            ) -> tuple[Any, dict[int, Any]]:
     """A6 second half + A7. MIRRORS ``_equilibrate`` minus the loop bookkeeping.
 
@@ -255,6 +321,10 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     *control* (§2.5b) gates each round and the read, cuts a sleep on abort, and
     takes its paused seconds off the settle clock; ``settle.json`` records them as
     ``paused_s`` when there were any.
+
+    *spectate* (:class:`~softae.analysis.settle_spectate.SpectatePlan`, sec. 3.4):
+    re-read wells measured only on its rounds, after the others, and never in the
+    gate; every well is still in the production read. ``None``: today's path.
     """
     import asyncio
     import time
@@ -268,14 +338,20 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     channels = plan.channels
     uuids = plan.sample_uuid_by_channel
     window: dict[int, tuple[str, str]] = {}
+    well_tags, not_poolable = _well_tags(plan), _not_poolable_reasons(plan)
+
+    def _measured(i: int) -> list[int]:
+        return list(channels) if spectate is None else spectate.round_channels(i, channels)
 
     async def _round(i: int) -> dict[int, Any]:         # MIRRORS _settle_round
         await control.gate("settle_round", i)
-        wf = _stamp_re_connection(build_settle_round_workflow(spec, channels, i),
+        measured = _measured(i)
+        wf = _stamp_re_connection(build_settle_round_workflow(spec, measured, i),
                                   analysis.re_connection)
         if wf is None:
             return {}
         _stamp_sample_uuids(wf, uuids)
+        _stamp_channel_tags(wf, well_tags)
         started = _now_iso()
         try:
             captured = await _run_workflow(manager, data_store, run_id, wf)
@@ -285,7 +361,8 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
             raise
         finally:
             window[int(i)] = (started, _now_iso())
-        return {ch: captured.get(settle_step_name(ch, i)) for ch in channels}
+            _mark_not_poolable(data_store, run_id, not_poolable)
+        return {ch: captured.get(settle_step_name(ch, i)) for ch in measured}
 
     def _rh(i: int) -> float | None:                    # MIRRORS _settle_round_rh
         bounds = window.get(int(i))
@@ -310,13 +387,18 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         r1_bound_ohms=settle_r1_bound_ohms(), rh_for_round=_rh,
         on_round=lambda i, check: emit(
             "settle_round", channels=list(channels), round=i, judged=check is not None,
+            **({} if spectate is None else {"measured": _measured(i)}),
             **(asdict(check) if check is not None else {})),
         sleep=lambda s: control.sleep(base_sleep, s),
         now=control.unpaused(now or time.monotonic),
-        reference_channels=sorted(settle_exclude))
+        reference_channels=sorted(settle_exclude), spectate=spectate)
     paused_s = round(control.paused_s() - paused_before, 1)
 
-    tags = settle_relay_tags(outcome, channels, reference_channels=sorted(settle_exclude))
+    tags = settle_relay_tags(outcome, channels, reference_channels=sorted(settle_exclude),
+                             spectated_channels=() if spectate is None
+                             else sorted(spectate.channels))
+    for ch, extra in well_tags.items():
+        tags[ch] = {**tags.get(ch, {}), **extra}
     await control.gate("production_read")
     try:
         with control.attached(WorkflowExecutor(manager, data_store=data_store,
@@ -331,12 +413,15 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
         raws = {}
         emit("production_read_failed", channels=list(channels),
              error=f"{type(exc).__name__}: {exc}")
+    finally:
+        _mark_not_poolable(data_store, run_id, not_poolable)
     control.check("production_read")       # an abort during the last well
     control.end()
     for ch in channels:                                 # MIRRORS the labelled fallback
         if raws.get(ch) is None and last_raws.get(ch) is not None:
             raws[ch] = last_raws[ch]
-            emit("production_read_incomplete", channel=ch, fell_back_to="last_settle_round")
+            emit("production_read_incomplete", channel=ch,
+                 fell_back_to=_fallback_round(outcome, ch))
     payload = {"channels": list(channels), **outcome.as_dict()}   # MIRRORS _record_settle
     if settle_exclude:
         payload["settle_excluded_references"] = sorted(settle_exclude)
@@ -349,6 +434,15 @@ async def _settle_and_read(plan: AdoptionPlan, spec: Any, analysis: _Analysis, *
     except Exception:
         logger.warning("adopt_settle_sidecar_failed", run_id=run_id, exc_info=True)
     return outcome, raws
+
+
+def _fallback_round(outcome: Any, channel: int) -> str:
+    """Which settle round a production fallback took: a spectated well's newest
+    spectrum may predate the last round, and then the event names its round."""
+    record = outcome.spectated.get(int(channel))
+    if record is None or not record.rounds or record.rounds[-1] == outcome.n_rounds - 1:
+        return "last_settle_round"
+    return f"settle_round_{record.rounds[-1]}"
 
 
 def _extract(well: AdoptedWell, raw: Any, analysis: _Analysis, emit: Callable) -> Any:
@@ -402,7 +496,8 @@ def _record_well(data_store: Any, run_id: str, well: AdoptedWell, obs: Any,
     return summary
 
 
-def _start_run(spec: Any, plan: AdoptionPlan, data_store: Any) -> str:
+def _start_run(spec: Any, plan: AdoptionPlan, data_store: Any, spectate: Any = None,
+               roles: Any = None) -> str:
     """A3: a NEW run row, ``mode="campaign_adopt"``, carrying the adoption record.
 
     ``experiments`` has no metadata column, so the record rides in the row's
@@ -419,6 +514,11 @@ def _start_run(spec: Any, plan: AdoptionPlan, data_store: Any) -> str:
         config_hash = ""
     snapshot, _source, _reason = config_snapshot()
     record = adoption_record(plan)
+    if spectate is not None:
+        record["settle_spectated"] = {"channels": sorted(spectate.channels),
+                                      "every": spectate.every}
+    if roles is not None and roles.declared:
+        record["settle_roles"] = roles.as_record()
     run_id = data_store.start_run(
         f"{spec.name}_adopt", snapshot, mode=ADOPT_MODE,
         pcb_name=resolve_pcb(spec.pcb_name)[0], eis_preset=spec.measurement.preset,
@@ -527,6 +627,9 @@ async def run_adoption(
     settle_exclude: frozenset[int] = frozenset(),
     re_connection: str | None = None,
     control: AdoptionControl | None = None,
+    spectate_every: int = 0,
+    roles: Mapping[str, Sequence[int]] | None = None,
+    allow_no_gating: bool = False,
 ) -> AdoptionResult:
     """A3-A9 on a CONNECTED manager. Refuses a plan with refusals before writing.
 
@@ -538,8 +641,9 @@ async def run_adoption(
     run again. A well whose extractor raises is recorded unmeasured and the run
     ends ``partial`` (R2).
 
-    *settle_exclude* (Q11): channels measured like every other well but kept out of
-    the settle criterion; an excluded channel the plan does not adopt is refused.
+    *settle_exclude* (Q11): the hand sheet's ``role = "reference"`` wells, measured like
+    every other well but kept out of the settle criterion; an excluded channel the plan
+    does not adopt is refused.
 
     *re_connection* is the launch's RE-jumper label (``launch_jumper``): tagged on
     every settle-round and production step and used in their analysis. ``None``
@@ -550,6 +654,19 @@ async def run_adoption(
     the row ``aborted``, emits ``run_finished`` and raises :class:`AdoptionAborted`
     carrying ``run_id`` and ``adopted_from`` for the caller's recovery line.
     *control* lets a caller pass one in (already paused, say); ``None`` makes one.
+
+    *roles* (``reread_joint_read_spec`` sec. 11): the sheet's roles section, resolved
+    by :func:`~softae.core.settle_roles.resolve_roles` with *settle_exclude* as the hand
+    references and *allow_no_gating* as its opt-in; ``None`` gives the defaults (a
+    re-read well is spectated, a sheet reference is a reference, every other well
+    gates). A declared section is recorded as ``adoption.json["settle_roles"]``; a
+    resolution the resolver refuses is refused here before a write.
+
+    *spectate_every* (sec. 3.4, 10): spectated wells never gate the settle. ``0`` (the
+    default) measures them in settle round 0 and at the production read only; ``N >=
+    1`` also on rounds ``N, 2N, ...``. Anything but an integer ``>= 0`` is refused
+    before a write. ``settle.json`` and ``adoption.json`` record the cadence. A read
+    with no spectated well ignores it, and every path is unchanged.
     """
     import time
 
@@ -563,6 +680,10 @@ async def run_adoption(
     if not settle_exclude <= set(plan.channels):
         raise AdoptionRefused(f"settle_exclude {sorted(settle_exclude - set(plan.channels))} "
                               "names channel(s) this adoption does not read")
+    every = _spectate_every(spectate_every)
+    resolved = _resolve_roles(plan, roles, settle_exclude, allow_no_gating)
+    settle_exclude = resolved.reference
+    spectate = SpectatePlan(resolved.spectated, every) if resolved.spectated else None
 
     emit = _Emitter(on_event)
     control = control or AdoptionControl()
@@ -574,7 +695,7 @@ async def run_adoption(
     temp = manager.get("temp_controller")
     _temp_event = lambda t, p: emit(t, **p)  # noqa: E731 - the D8 hook, as the campaign
     try:
-        run_id = _start_run(spec, plan, data_store)
+        run_id = _start_run(spec, plan, data_store, spectate, resolved)
         temp.run_id, temp.data_store, temp.on_event = run_id, data_store, _temp_event
         conditions_pub = _open_run(spec, plan, manager=manager, data_store=data_store,
                                    run_id=run_id, emit=emit, rig_claim=rig_claim)
@@ -585,7 +706,7 @@ async def run_adoption(
         outcome, raws = await _settle_and_read(
             plan, spec, analysis, manager=manager, data_store=data_store, run_id=run_id,
             emit=emit, sleep=sleep, now=now, settle_exclude=settle_exclude,
-            control=control)
+            control=control, spectate=spectate)
 
         result = AdoptionResult(run_id=run_id, status="done", settle=outcome.as_dict())
         for well in plan.wells:                          # A8 + A9

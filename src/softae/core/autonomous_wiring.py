@@ -40,6 +40,7 @@ import structlog
 
 if TYPE_CHECKING:  # annotation-only; the settle criterion is imported on use
     from softae.analysis.equilibration import RoundFit, WellVerdict
+    from softae.analysis.settle_spectate import SpectatePlan, SpectatorRecord
     from softae.core.composition_axes import CompositionAxis
     from softae.core.deposit_target import DepositTargetSpec
 
@@ -2928,6 +2929,12 @@ class SettleOutcome:
     #: slept before round 0 and neither key was written.
     min_hold_s: float | None = None
     floor_held_rounds: list[int] = field(default_factory=list)
+    #: Spectated wells (ruling 2026-12-17): the cadence, and one
+    #: :class:`~softae.analysis.settle_spectate.SpectatorRecord` per well. ``None``
+    #: / empty when the phase spectated nothing, and then :meth:`as_dict` writes
+    #: neither key, so a record without spectated wells is unchanged.
+    spectate_every: int | None = None
+    spectated: dict[int, "SpectatorRecord"] = field(default_factory=dict)
 
     @property
     def settled(self) -> bool:
@@ -2936,6 +2943,14 @@ class SettleOutcome:
         return self.outcome == SETTLE_SETTLED
 
     def as_dict(self) -> dict[str, Any]:
+        record = self._gate_dict()
+        if self.spectate_every is not None:
+            record["spectate_every"] = self.spectate_every
+            record["spectated_by_channel"] = {
+                str(ch): rec.as_dict() for ch, rec in sorted(self.spectated.items())}
+        return record
+
+    def _gate_dict(self) -> dict[str, Any]:
         return {
             "settle_outcome": self.outcome,
             "n_rounds": self.n_rounds,
@@ -2984,6 +2999,11 @@ class SettleOutcome:
         line = (f"{self.outcome}: {self.n_rounds} round(s) over "
                 f"{self.held_s:.0f}s, {len(self.participating)} channel(s) "
                 f"participating, {len(self.excluded)} excluded")
+        if self.spectate_every is not None:
+            from softae.analysis.settle_spectate import cadence_words
+
+            line += (f", {len(self.spectated)} spectated "
+                     f"({cadence_words(self.spectate_every)})")
         if self.rh_stability_pct is not None:
             spread = ("unreadable" if self.rh_spread_pct is None
                       else f"{self.rh_spread_pct:.2f}%RH")
@@ -2996,7 +3016,8 @@ class SettleOutcome:
 
 
 def settle_relay_tags(outcome: SettleOutcome, channels: Sequence[int], *,
-                      reference_channels: Sequence[int] = ()) -> dict[int, dict[str, str]]:
+                      reference_channels: Sequence[int] = (),
+                      spectated_channels: Sequence[int] = ()) -> dict[int, dict[str, str]]:
     """The T11.33 relay: each well's settle words, as production-step tags.
 
     One copy for the campaign (``_equilibrate``) and adopt/hand-cast
@@ -3004,15 +3025,21 @@ def settle_relay_tags(outcome: SettleOutcome, channels: Sequence[int], *,
     ``well_verdict`` the well's own (:meth:`SettleOutcome.well_word`), and the
     rate pair rides only where a rate was computed. String-valued because
     ``WorkflowStep.with_tags`` is; ``router.py`` parses the numbers back.
+
+    A spectated well's ``well_verdict`` is the gate's ``spectated``; its
+    spectator word stays in ``settle.json`` and never rides here.
     """
-    from softae.analysis.equilibration import EXCLUDED_REFERENCE
+    from softae.analysis.equilibration import EXCLUDED_REFERENCE, EXCLUDED_SPECTATED
 
     reference = {int(ch) for ch in reference_channels}
+    spectated = {int(ch) for ch in spectated_channels}
     tags: dict[int, dict[str, str]] = {}
     for ch in channels:
         ch_tags = {"certification": outcome.outcome}
         if int(ch) in reference:
             ch_tags["settle_excluded"] = EXCLUDED_REFERENCE
+        elif int(ch) in spectated:
+            ch_tags["settle_excluded"] = EXCLUDED_SPECTATED
         verdict = outcome.well_word(ch)
         if verdict is not None:
             ch_tags["well_verdict"] = verdict.word
@@ -3036,6 +3063,7 @@ async def drive_settle_phase(
     now: Callable[[], float] | None = None,
     on_round: Callable[[int, Any], None] | None = None,
     reference_channels: Sequence[int] = (),
+    spectate: "SpectatePlan | None" = None,
 ) -> tuple[SettleOutcome, dict[int, Any]]:
     """Hold, measure, ask, stop — and return the round the campaign should score.
 
@@ -3043,6 +3071,13 @@ async def drive_settle_phase(
     (F6, rulings 2026-12-15): this is the campaign/adopt path, the one the policy
     is for. *reference_channels* are wells the caller removed from the settle on
     purpose; they are reported ``reference`` rather than ``absent``.
+
+    *spectate* (ruling 2026-12-17) names wells the gate calls ``spectated``. The
+    caller's ``measure_round`` decides which wells a round reads
+    (:meth:`SpectatePlan.round_channels`); this records which spectated wells
+    returned a spectrum, gives each a spectator record at the end, and fills a
+    spectated well missing from the last round's raws from its newest spectrum.
+    ``None`` is today's phase exactly.
 
     The loop the spec describes, and nothing else:
 
@@ -3125,8 +3160,9 @@ async def drive_settle_phase(
         # boundary that crosses them.
         rate_tol_per_hour=(None if plan.rate_tol_dec_per_h is None
                            else rate_tol_ln_per_hour(plan.rate_tol_dec_per_h)),
-        policy=WellPolicy(reference_channels=frozenset(
-            int(ch) for ch in reference_channels)),
+        policy=WellPolicy(
+            reference_channels=frozenset(int(ch) for ch in reference_channels),
+            spectated_channels=(frozenset() if spectate is None else spectate.channels)),
     )
 
     start = now()
@@ -3136,11 +3172,17 @@ async def drive_settle_phase(
     n_rounds = 0
     settled_early = False
     floor_held_rounds: list[int] = []
+    spectated_rounds: dict[int, list[int]] = {}   # well -> rounds it returned a spectrum
+    newest_spectated: dict[int, Any] = {}         # well -> its newest spectrum
     while True:
         raws = dict(await measure_round(n_rounds))
         n_rounds += 1
         if raws:
             last_raws = raws
+        for ch in (() if spectate is None else spectate.channels):
+            if raws.get(ch) is not None:
+                spectated_rounds.setdefault(ch, []).append(n_rounds - 1)
+                newest_spectated[ch] = raws[ch]
         check = tracker.observe(
             fits_from(raws),
             rh_median_pct=(None if rh_for_round is None
@@ -3198,6 +3240,16 @@ async def drive_settle_phase(
         min_hold_s=float(plan.min_hold_s),
         floor_held_rounds=floor_held_rounds,
     )
+    if spectate is not None:
+        from softae.analysis.settle_spectate import spectator_records
+
+        outcome = replace(outcome, spectate_every=spectate.every,
+                          spectated=spectator_records(
+                              tracker.rounds, spectate, spectated_rounds,
+                              n_rounds=plan.settle_n_rounds, tol_rel=plan.settle_tol_rel,
+                              r1_bound_ohms=r1_bound_ohms))
+        last_raws = {**last_raws, **{ch: raw for ch, raw in newest_spectated.items()
+                                     if last_raws.get(ch) is None}}
     logger.info("campaign_settle_verdict", channels=list(channels),
                 **outcome.as_dict())
     return outcome, last_raws

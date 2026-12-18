@@ -277,15 +277,29 @@ def plan_read(sheet: HandcastSheet, data_store: Any, run_a: str, *,
     edited since registration must not quietly change which wells hold the gate.
     A board cured by a campaign (``[handcast.cure]``) is read with that campaign
     run's wells as the extra source (*with_run*, defaulting to run A's record).
+    The sheet's ``[handcast.reread]`` (reread spec §3.2) also reads again the wells
+    of the finished reads it names, and its ``[handcast.roles]`` (§11) is resolved
+    over the wells planned here, as run B will resolve it; without either section the
+    plan is exactly as before.
     """
+    from softae.core.handcast_sheet import altered_refusals, reread_refusals, roles_refusals
+
     cured_by, link_refusals = (_cured_by(data_store, run_a, with_run, sheet)
                                if data_store.run_outcome(run_a) is not None else (None, []))
+    asked = sheet.reread
     plan = adopt.plan_adoption(sheet.spec, data_store, run_a,
                                anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note,
-                               extra_runs=(cured_by,) if cured_by else ())
+                               extra_runs=(cured_by,) if cured_by else (),
+                               reread=asked.to_reread() if asked is not None else None)
     if plan.run_unknown:
         return plan
-    extra = list(link_refusals)
+    extra = list(link_refusals) + reread_refusals(sheet) + roles_refusals(sheet)
+    if asked is not None:
+        extra += altered_refusals(sheet, [w.channel for w in plan.wells if w.reread_of],
+                                  read=plan.channels)
+    if sheet.settle_declared and not roles_refusals(sheet):
+        _roles, why = resolved_roles(sheet, plan)
+        extra += why
     row = next((r for r in data_store.query_runs() if r["run_id"] == run_a), {})
     if row.get("workflow_mode") != HANDCAST_MODE:
         extra.append(f"run {run_a} is a {row.get('workflow_mode')!r} run, not a hand-cast "
@@ -314,11 +328,53 @@ async def run_read(sheet: HandcastSheet, adoption: Any, *, manager: Any, data_st
     *re_connection* is the launch's RE-jumper label (``None``: not asked, as before).
     *control* is :func:`~softae.core.campaign_adopt.run_adoption`'s (``None``: a fresh
     one); the chain hands one in, already paused when it carried a pause.
+    A ``[handcast.reread]`` or ``[handcast.roles]`` sheet passes ``spectate_every``
+    (the spectated wells' cadence, reread spec §3.4, §10), and a roles section its
+    groups and ``allow_no_gating`` (§11); with neither section the call is as before.
     """
     return await adopt.run_adoption(
         sheet.spec, adoption, manager=manager, data_store=data_store, on_event=on_event,
         sleep=sleep, now=now, settle_exclude=sheet.reference_channels,
-        re_connection=re_connection, control=control)
+        re_connection=re_connection, control=control, **settle_kwargs(sheet))
+
+
+def settle_kwargs(sheet: Any) -> dict[str, Any]:
+    """``run_adoption``'s cadence and roles for *sheet*; ``{}`` with neither section.
+
+    A sheet stand-in without the attributes (a test double) counts as neither.
+    """
+    if not getattr(sheet, "settle_declared", False):
+        return {}
+    out: dict[str, Any] = {"spectate_every": sheet.spectate_every}
+    if sheet.roles is not None:
+        out.update(roles=dict(sheet.roles.groups),
+                   allow_no_gating=sheet.roles.allow_no_gating)
+    return out
+
+
+def resolved_roles(sheet: HandcastSheet, plan: Any) -> tuple[Any, list[str]]:
+    """``(ResolvedRoles | None, refusals)``: *sheet*'s roles over run B's planned wells,
+    by the resolver ``run_adoption`` itself calls (§11)."""
+    from softae.core.settle_roles import RolesRefused, resolve_roles
+
+    kw = settle_kwargs(sheet)
+    try:
+        return resolve_roles(plan.wells, kw.get("roles"),
+                             hand_references=sheet.reference_channels,
+                             allow_no_gating=kw.get("allow_no_gating", False)), []
+    except RolesRefused as exc:
+        return None, [str(exc)]
+
+
+def roles_line(sheet: HandcastSheet, plan: Any) -> str | None:
+    """The ROLES line for ``read``'s page (§11); ``None`` when there is none to print:
+    no roles section and no spectated well, or a plan that refused."""
+    if not sheet.settle_declared or not plan.ok:
+        return None
+    roles, _why = resolved_roles(sheet, plan)
+    if roles is None or (sheet.roles is None and not roles.spectated):
+        return None
+    return f"ROLES: {roles.describe()}"
 
 
 class HandcastReadRefused(adopt.AdoptionRefused):

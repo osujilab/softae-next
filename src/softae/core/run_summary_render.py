@@ -12,7 +12,10 @@ import io
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from softae.analysis.equilibration import EXCLUDED_SPECTATED
+from softae.analysis.settle_spectate import cadence_words
 from softae.core.composition_axes import _slug  # the key's own slug rule
+from softae.core.settle_roles import describe_record
 
 if TYPE_CHECKING:  # pragma: no cover
     from softae.core.formulation import ChemicalCatalog
@@ -166,19 +169,24 @@ def param_value(summary: "RunSummary", well: "WellSummary", key: str) -> Any:
     return None
 
 
-def has_method(summary: "RunSummary") -> bool:
-    """The Method column renders only for a multi-source read (single-source unchanged)."""
-    return any(w.method for w in summary.wells)
+#: Columns that render only when some well fills them: (header, CSV name, attribute).
+#: Method is a multi-source read's; Read and Pool a re-read's (spec sec. 3.6).
+_OPTIONAL = (("Method", "method", "method"), ("Read", "read", "read"),
+             ("Pool", "pool", "pool"))
+
+
+def optional_columns(summary: "RunSummary") -> list[tuple[str, str, str]]:
+    return [c for c in _OPTIONAL if any(getattr(w, c[2]) for w in summary.wells)]
 
 
 def table_lines(summary: "RunSummary") -> list[str]:
-    method = has_method(summary)
-    heads = ["Well", *(["Method"] if method else []),
+    extra = optional_columns(summary)
+    heads = ["Well", *(head for head, _csv, _attr in extra),
              *(summary.headers[k] for k in summary.param_keys), "Conductivity (S/cm)",
              "Kind", "Above instrument ceiling?"]
     lines = [_row(heads), "|" + "---|" * len(heads)]
     for w in summary.wells:
-        lines.append(_row([w.well, *([w.method or DASH] if method else []),
+        lines.append(_row([w.well, *(getattr(w, attr) or DASH for _h, _c, attr in extra),
                            *(format_composition(k, param_value(summary, w, k))
                              for k in summary.param_keys),
                            format_sigma(w.reported, w.kind), kind_label(w.kind),
@@ -255,8 +263,13 @@ def run_notes(wells: list["WellSummary"], settle: list[dict], adoption: dict | N
         rh = "; RH-limited" if s.get("rh_limited") else ""
         notes.append(f"Settle: {s.get('settle_outcome')}, {s.get('n_rounds')} rounds, "
                      f"{float(s.get('held_s') or 0):.0f} s held{rh}.")
+        if s.get("spectated_by_channel"):
+            notes.append(spectated_note(s))
+    if adoption and adoption.get("settle_roles"):
+        notes.append("Settle roles, as declared for this run: "
+                     f"{describe_record(adoption['settle_roles'])}.")
     for w in wells:
-        if w.settle_excluded:
+        if w.settle_excluded and w.settle_excluded != EXCLUDED_SPECTATED:
             cert = f", yet its production read is certified `{w.certification}`" \
                 if w.certification else ""
             notes.append(f"Well {w.well} excluded from settle ({w.settle_excluded}){cert}.")
@@ -269,6 +282,8 @@ def run_notes(wells: list["WellSummary"], settle: list[dict], adoption: dict | N
         notes += source_notes(wells, adoption)
     elif adoption and adoption.get("adopted_from"):
         notes.append(f"Adopted from `{adoption['adopted_from']}`.")
+    if adoption and adoption.get("reread"):
+        notes += reread_notes(adoption)
     cal = _calibration_note(observed)
     notes += [cal] if cal else []
     notes += [f"{f'Well {w.well}' if w.channel else w.well.capitalize()}: {n}."
@@ -305,6 +320,70 @@ def source_notes(wells: list["WellSummary"], adoption: dict) -> list[str]:
             lead = (ramp - max(ends)).total_seconds() / 60.0
             text += f", {lead:.0f} min before the ramp"
     return notes + [text + "."]
+
+
+def well_ranges(channels: list[int]) -> str:
+    """``1-16`` / ``1-3, 5``: consecutive wells collapsed."""
+    runs: list[list[int]] = []
+    for ch in sorted(set(channels)):
+        if runs and ch == runs[-1][-1] + 1:
+            runs[-1].append(ch)
+        else:
+            runs.append([ch])
+    return ", ".join(f"{r[0]}-{r[-1]}" if len(r) > 1 else str(r[0]) for r in runs)
+
+
+def _well_word(channels: list[int]) -> str:
+    return ("Well " if len(channels) == 1 else "Wells ") + well_ranges(channels)
+
+
+def spectated_note(settle: dict) -> str:
+    """One note for every spectated well of a settle phase (spec sec. 3.4)."""
+    records = {int(ch): rec for ch, rec in settle["spectated_by_channel"].items()}
+    every = int(settle.get("spectate_every", 1))
+    head = f"{_well_word(list(records))} spectated {cadence_words(every)}"
+    if every == 0:
+        return (f"{head} (round 0), not in the settle gate; one settle point by design, "
+                f"no spectator word.")
+    planned = [i for i in range(int(settle.get("n_rounds") or 0)) if i % every == 0]
+    by_word: dict[str, list[int]] = {}
+    for ch, rec in records.items():
+        by_word.setdefault(rec.get("spectator_word") or "no word", []).append(ch)
+    words = "; ".join(f"{word} {well_ranges(chs)}" for word, chs in sorted(by_word.items()))
+    return (f"{head} (rounds {', '.join(map(str, planned))}), not in the settle gate; "
+            f"spectator words: {words}.")
+
+
+def read_label(record: dict) -> str:
+    """The Read cell: ``first``, or ``re-read (anneal N)`` with N the well's anneal count."""
+    if not record.get("reread_of"):
+        return "first"
+    return f"re-read (anneal {len(record.get('anneals') or [])})"
+
+
+def altered_note(altered: dict) -> str:
+    """An altered well's note: not poolable, and why (spec sec. 3.5)."""
+    ids = ", ".join(str(i) for i in altered.get("evidence_measurement_ids") or [])
+    evidence = f"; evidence measurement(s) {ids}" if ids else ""
+    return (f"altered {altered.get('at', 'at an unstated time')} "
+            f"({altered.get('note', 'no note')}); not poolable, σ printed with the cell "
+            f"constant unknown{evidence}")
+
+
+def reread_notes(adoption: dict) -> list[str]:
+    """A re-read: which wells, their first read, their recorded anneals; and the caveat."""
+    groups: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
+    for w in adoption.get("wells") or []:
+        if w.get("reread_of"):
+            key = (tuple(w["reread_of"]), tuple(str(a.get("run")) for a in w.get("anneals") or []))
+            groups.setdefault(key, []).append(int(w["channel"]))
+    notes = []
+    for (reads, anneals), channels in groups.items():
+        notes.append(f"{_well_word(channels)} re-read; first read "
+                     f"{', '.join(f'`{r}`' for r in reads)}; anneals recorded by runs: "
+                     f"{' then '.join(f'`{a}`' for a in anneals) or 'none'}.")
+    return notes + ["By-sample queries must split on run: this run re-reads sample ids "
+                    "that an earlier run also read."]
 
 
 def _utc_or_none(text: Any) -> datetime | None:
@@ -350,15 +429,15 @@ def csv_fields(well: "WellSummary", z_max_ohm: float | None) -> dict[str, Any]:
 def render_csv(summary: "RunSummary") -> str:
     """One row per well at full precision (``repr`` floats)."""
     keys = list(summary.param_keys)
-    method = has_method(summary)
+    extra = optional_columns(summary)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow([*CSV_HEAD, *(["method"] if method else []), *keys,
+    writer.writerow([*CSV_HEAD, *(name for _h, name, _a in extra), *keys,
                      *(f"{k}_label" for k in keys), *CSV_TAIL])
     for w in summary.wells:
         row = csv_fields(w, summary.z_max_ohm)
         writer.writerow([_cell(w.well), _cell(w.iteration), _cell(w.sample_uuid),
-                         *([_cell(w.method)] if method else []),
+                         *(_cell(getattr(w, attr)) for _h, _n, attr in extra),
                          *(_cell(param_value(summary, w, k)) for k in keys),
                          *(summary.headers[k] for k in keys),
                          *(_cell(row.get(name)) for name in CSV_TAIL)])

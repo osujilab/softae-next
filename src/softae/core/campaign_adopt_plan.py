@@ -57,7 +57,10 @@ class AdoptedWell:
 
     The four defaulted fields are set only on a multi-source plan
     (:mod:`softae.core.campaign_adopt_sources`): the run the well came from (its
-    thickness is that run's), ``"hand"`` or ``"rig"``, and its cast window.
+    thickness is that run's), ``"hand"`` or ``"rig"``, and its cast window. The last
+    three only on a re-read (:mod:`softae.core.campaign_adopt_reread`): the named
+    reads that read this sample before (empty for a first read), every recorded
+    anneal since its cast in time order, and the operator's alteration, if any.
     """
 
     channel: int
@@ -69,6 +72,9 @@ class AdoptedWell:
     method: str = ""
     cast_started_at: str | None = None
     cast_ended_at: str | None = None
+    reread_of: tuple[str, ...] = ()
+    anneals: tuple[dict[str, Any], ...] = ()
+    altered: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,8 @@ class AdoptionPlan:
     sources: tuple[Any, ...] = ()
     anneal_run_id: str | None = None
     warnings: tuple[str, ...] = ()
+    #: Re-read only: the request as planned (``campaign_adopt_reread.Reread``).
+    reread: Any = None
 
     @property
     def ok(self) -> bool:
@@ -194,6 +202,9 @@ class AdoptionPlan:
                 lines.append(f"   from campaign run {self.anneal_run_id}'s own hold "
                              f"events; applies to all {len(self.wells)} wells")
         lines.append("Not done: cast, anneal, optimizer tell, checkpoint, occupancy write.")
+        if self.reread is not None:
+            from softae.core.campaign_adopt_reread import describe_reread
+            lines += describe_reread(self)
         for w in self.warnings:
             lines.append(f"WARNING: {w}")
         for r in self.refusals:
@@ -206,7 +217,9 @@ def adoption_record(plan: AdoptionPlan) -> dict[str, Any]:
 
     A single-source record is unchanged. A multi-source one adds ``sources``,
     ``anneal_run_id`` and, per well, its source run, method and cast window; each
-    well's ``thickness_run_id`` is its own source.
+    well's ``thickness_run_id`` is its own source. A re-read adds ``reread`` and,
+    per well, ``reread_of``, ``prior_measurement_ids``, ``anneals``, ``altered`` and
+    ``poolable``; without one the record is byte-identical to before re-reads.
     """
     multi = bool(plan.sources)
 
@@ -218,6 +231,8 @@ def adoption_record(plan: AdoptionPlan) -> dict[str, Any]:
         if multi:
             row.update(source_run_id=plan.source_of(w.channel), method=w.method,
                        cast_started_at=w.cast_started_at, cast_ended_at=w.cast_ended_at)
+        if plan.reread is not None:
+            row.update(plan.reread.well_record(w))
         return row
 
     record = {
@@ -231,6 +246,8 @@ def adoption_record(plan: AdoptionPlan) -> dict[str, Any]:
                       anneal_run_id=plan.anneal_run_id)
         if record["anneal"] is not None:
             record["anneal"]["anneal_run_id"] = plan.anneal_run_id
+    if plan.reread is not None:
+        record["reread"] = plan.reread.as_record()
     return record
 
 
@@ -449,11 +466,21 @@ def _unfinished_adoptions(data_store: Any) -> set[str]:
             and not (r.get("status") == "done" and r.get("finished_at") is not None)}
 
 
+def spectra_runs(data_store: Any, sample_uuids: set[str]) -> dict[str, set[str]]:
+    """Each of *sample_uuids* carrying a spectrum -> the runs holding its spectra (R1:
+    an unfinished adoption's are not counted)."""
+    ignored = _unfinished_adoptions(data_store)
+    runs: dict[str, set[str]] = {}
+    for m in data_store.query_measurements():
+        uuid = m.get("sample_uuid")
+        if uuid in sample_uuids and m.get("run_id") not in ignored:
+            runs.setdefault(uuid, set()).add(m.get("run_id"))
+    return runs
+
+
 def _already_measured(data_store: Any, sample_uuids: set[str]) -> set[str]:
     """The adopted ids carrying a spectrum from any run but an unfinished adoption."""
-    ignored = _unfinished_adoptions(data_store)
-    return {m.get("sample_uuid") for m in data_store.query_measurements()
-            if m.get("run_id") not in ignored} & sample_uuids
+    return set(spectra_runs(data_store, sample_uuids))
 
 
 def _well_from_rows(occ: dict, formulations: list[dict], suggestions: dict[int, dict],
@@ -498,23 +525,47 @@ def _well_from_rows(occ: dict, formulations: list[dict], suggestions: dict[int, 
                        params=dict(params), predicted_thickness_um=float(reading)), []
 
 
-def already_measured_refusal(data_store: Any, sample_uuids: set[str]) -> list[str]:
-    """R1 over *sample_uuids* (one source's, or the union of every source's)."""
-    already = _already_measured(data_store, set(sample_uuids) - {None})
-    return ([f"{len(already)} adopted sample id(s) already carry spectra in this store "
-             "(a finished adoption, or another run's read)"] if already else [])
+def already_measured_refusal(data_store: Any, sample_uuids: set[str], *,
+                             admitted: Sequence[str] = ()) -> list[str]:
+    """R1 over *sample_uuids* (one source's, or the union of every source's).
+
+    *admitted* is a re-read's named reads (``reread_joint_read_spec`` §3.2): an id
+    whose every spectrum is from one of them passes
+    (:func:`~softae.core.campaign_adopt_reread.admitted_ids`); any other measured id
+    is still refused, naming the runs that hold its spectra. Empty: R1 unchanged.
+    """
+    ids = set(sample_uuids) - {None}
+    if not admitted:
+        already = _already_measured(data_store, ids)
+        return ([f"{len(already)} adopted sample id(s) already carry spectra in this store "
+                 "(a finished adoption, or another run's read)"] if already else [])
+    from softae.core.campaign_adopt_reread import admitted_ids
+
+    runs = spectra_runs(data_store, ids)
+    refused = set(runs) - admitted_ids(data_store, ids, admitted)
+    if not refused:
+        return []
+    others = sorted({r for uuid in refused for r in runs[uuid]} - set(admitted))
+    return [f"{len(refused)} adopted sample id(s) carry spectra from run(s) the re-read "
+            f"does not name: {others}; a re-read admits an id only when every spectrum "
+            f"it carries is from a named read ({list(admitted)})"]
 
 
 def plan_adoption(spec: Any, data_store: Any, dead_run_id: str, *,
                   anneal_ended_utc: str | None = None,
                   anneal_note: str | None = None,
-                  extra_runs: Sequence[str] = ()) -> AdoptionPlan:
+                  extra_runs: Sequence[str] = (),
+                  reread: Any = None) -> AdoptionPlan:
     """A1/A2: everything ``run`` would do, decided from the store. **Writes nothing.**
 
     *extra_runs* (``handcast_single_read_spec`` §2.2) adds the cast wells of other
     runs — today one cast-only campaign — each checked against its OWN spec, with
     the anneal record taken from the campaign run's own hold events
     (:mod:`softae.core.campaign_adopt_sources`).
+
+    *reread* (``campaign_adopt_reread.Reread``, ``reread_joint_read_spec`` §3.2) also
+    reads again the wells of the finished reads it names, beside the campaign cure;
+    ``None`` leaves every behaviour above unchanged.
     """
     from softae.core.campaign_adopt_sources import merge_extra_sources, plan_source
 
@@ -539,10 +590,10 @@ def plan_adoption(spec: Any, data_store: Any, dead_run_id: str, *,
         refusals.append("the spec carries no settle plan; adopt settles before it reads")
     primary = plan_source(spec, data_store, dead_run_id)
     settings = dict(settle=settle, production_measurement=production)
-    if extra_runs:
+    if extra_runs or reread is not None:
         return _plan(**settings, **merge_extra_sources(
             spec, data_store, primary, extra_runs, refusals=refusals,
-            anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note))
+            anneal_ended_utc=anneal_ended_utc, anneal_note=anneal_note, reread=reread))
     refusals += primary.refusals
     refusals += already_measured_refusal(data_store, primary.occupancy_uuids)
     anneal, anneal_refusals = _anneal_record(spec, primary.events, primary.run_dir,
